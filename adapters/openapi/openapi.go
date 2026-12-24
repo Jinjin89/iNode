@@ -25,6 +25,7 @@ type object = adapters.Object
 
 type operation struct {
 	method, path string
+	bodyType     string
 	parameters   object
 	security     []any
 }
@@ -113,6 +114,34 @@ func place(scheme any) (in, name, prefix string) {
 	return
 }
 
+func responseBody(op object) string {
+	responses, _ := op["responses"].(object)
+	bodyType := ""
+	for code, value := range responses {
+		if !(code == "2XX" || len(code) == 3 && code[0] == '2' && code[1] >= '0' && code[1] <= '9' && code[2] >= '0' && code[2] <= '9') {
+			continue
+		}
+		response, _ := value.(object)
+		content, _ := response["content"].(object)
+		if len(content) != 1 {
+			return "any"
+		}
+		media, ok := content["application/json"].(object)
+		if !ok {
+			return "any"
+		}
+		projected := adapters.Project(media["schema"])
+		if projected == "any" || bodyType != "" && bodyType != projected {
+			return "any"
+		}
+		bodyType = projected
+	}
+	if bodyType == "" {
+		return "any"
+	}
+	return bodyType
+}
+
 func load(ctx context.Context, source, base string) (*api, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -183,8 +212,9 @@ func load(ctx context.Context, source, base string) (*api, error) {
 					break
 				}
 			}
+			o.bodyType = responseBody(op)
 			inputs, about := adapters.Describe(object{"properties": o.parameters}, about)
-			a.nodes[key], a.operations[key] = object{"doc": about, "inputs": inputs, "outputs": object{"result": "object{status: number, body: any, files: list of file}"}, "no_outside_effect": method == "get" || method == "head"}, o
+			a.nodes[key], a.operations[key] = object{"doc": about, "inputs": inputs, "outputs": object{"result": "object{status: number, body: " + o.bodyType + ", files: list of file}"}, "no_outside_effect": method == "get" || method == "head"}, o
 		}
 	}
 	return a, nil
@@ -293,6 +323,11 @@ func (a *api) run(ctx context.Context, node string, inputs object, dir string) (
 		if content = string(data); strings.Contains(kind, "json") && len(data) > 0 {
 			if err := json.Unmarshal(data, &content); err != nil {
 				return nil, fmt.Errorf("the response is not the JSON its content type declares: %w", err)
+			}
+		} else if kind == "" && len(data) > 0 && o.bodyType != "any" && o.bodyType != "text" {
+			var parsed any
+			if json.Unmarshal(data, &parsed) == nil {
+				content = parsed
 			}
 		}
 	default:

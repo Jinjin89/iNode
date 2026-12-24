@@ -5,17 +5,20 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
 
 type pluginHost struct {
-	mu        sync.Mutex
-	ctx       context.Context
-	processes map[string]*pluginProcess
+	mu         sync.Mutex
+	ctx        context.Context
+	processes  map[string]*pluginProcess
+	generation uint64
 }
 
 type pluginReply struct {
@@ -27,10 +30,12 @@ type pluginReply struct {
 
 type pluginProcess struct {
 	mu, writer sync.Mutex
+	host       *pluginHost
 	name       string
 	cmd        *exec.Cmd
 	stdin      *os.File
 	done       chan struct{}
+	started    chan struct{}
 	ready      chan struct{}
 	pending    map[string]chan pluginReply
 	nodes      map[string]Node
@@ -43,10 +48,23 @@ type pluginProcess struct {
 	sequence   uint64
 }
 
+func (h *pluginHost) bump() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.generation++
+	h.mu.Unlock()
+}
+
 func (h *pluginHost) close() {
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	procs := make([]*pluginProcess, 0, len(h.processes))
 	for _, process := range h.processes {
+		procs = append(procs, process)
+	}
+	h.mu.Unlock()
+	for _, process := range procs {
 		<-process.ready
 		process.close()
 	}
@@ -57,11 +75,45 @@ func (h *pluginHost) launch(p *Project, plugin Plugin) *pluginProcess {
 	defer h.mu.Unlock()
 	r := h.processes[plugin.Name]
 	if r == nil {
-		r = &pluginProcess{name: plugin.Name, done: make(chan struct{}), ready: make(chan struct{}), pending: map[string]chan pluginReply{}, clean: func(v any) any { return v }}
+		r = &pluginProcess{host: h, name: plugin.Name, done: make(chan struct{}), started: make(chan struct{}), ready: make(chan struct{}), pending: map[string]chan pluginReply{}, clean: func(v any) any { return v }}
 		h.processes[plugin.Name] = r
+		h.generation++
 		go r.start(h.ctx, p, plugin)
 	}
 	return r
+}
+
+func (h *pluginHost) snapshot() string {
+	if h == nil {
+		return ""
+	}
+	h.mu.Lock()
+	gen := h.generation
+	names := keys(h.processes)
+	procs := make([]*pluginProcess, len(names))
+	for i, name := range names {
+		procs[i] = h.processes[name]
+	}
+	h.mu.Unlock()
+	var b strings.Builder
+	fmt.Fprintf(&b, "gen=%d\n", gen)
+	for i, name := range names {
+		state, msg := "starting", ""
+		r := procs[i]
+		select {
+		case <-r.ready:
+			r.mu.Lock()
+			if r.err != nil {
+				state, msg = "unavailable", r.err.Error()
+			} else {
+				state = "running"
+			}
+			r.mu.Unlock()
+		default:
+		}
+		fmt.Fprintf(&b, "%d:%s|%d:%s|%d:%s\n", len(name), name, len(state), state, len(msg), msg)
+	}
+	return b.String()
 }
 
 func (h *pluginHost) state(name string) (string, string) {
@@ -99,8 +151,17 @@ func (p *Project) attachProcess(r *pluginProcess) {
 	}
 }
 
+var safePluginEnv = []string{
+	"PATH", "HOME", "TMPDIR", "LANG", "LC_ALL",
+	"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+	"http_proxy", "https_proxy", "no_proxy", "all_proxy",
+	"SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+	"VIRTUAL_ENV", "UV_CACHE_DIR", "NPM_CONFIG_CACHE",
+}
+
 func (r *pluginProcess) start(ctx context.Context, p *Project, plugin Plugin) {
 	defer close(r.ready)
+	defer func() { r.host.bump() }()
 	ports, names := Ports{}, Values{}
 	for key, name := range plugin.Env {
 		ports[key], names[key] = Port{Type: Type{Name: "secret"}}, name
@@ -108,10 +169,28 @@ func (r *pluginProcess) start(ctx context.Context, p *Project, plugin Plugin) {
 	values, clean, err := p.secretInputs(names, ports)
 	r.clean = clean
 	r.secrets = map[string]string{}
+	overridden := map[string]bool{}
+	for _, key := range keys(values) {
+		overridden[strings.ToUpper(key)] = true
+	}
 	env := []string{}
-	for _, key := range []string{"PATH", "HOME", "TMPDIR", "LANG"} {
+	for _, key := range safePluginEnv {
+		if overridden[strings.ToUpper(key)] {
+			continue
+		}
 		if value, ok := os.LookupEnv(key); ok {
 			env = append(env, key+"="+value)
+			if strings.HasSuffix(strings.ToUpper(key), "_PROXY") {
+				if u, parseErr := url.Parse(value); parseErr == nil && u != nil && u.User != nil {
+					r.secrets[value] = "[redacted proxy]"
+					if userInfo := u.User.String(); userInfo != "" {
+						r.secrets[userInfo] = "[redacted proxy]"
+					}
+					if pass, ok := u.User.Password(); ok && pass != "" {
+						r.secrets[pass] = "[redacted proxy]"
+					}
+				}
+			}
 		}
 	}
 	for _, key := range keys(values) {
@@ -120,29 +199,66 @@ func (r *pluginProcess) start(ctx context.Context, p *Project, plugin Plugin) {
 			r.secrets[value] = "[secret " + plugin.Env[key] + "]"
 		}
 	}
+	if len(r.secrets) > 0 {
+		r.clean = secretScrubber(r.secrets)
+	}
 	if err == nil {
 		err = ctx.Err()
 	}
 	if err == nil {
-		args := []string{}
-		for _, arg := range plugin.Process.([]any) {
-			args = append(args, arg.(string))
+		raw := plugin.Process.([]any)
+		args := make([]string, len(raw))
+		for i, arg := range raw {
+			args[i] = arg.(string)
 		}
-		r.cmd = processCommand(context.WithoutCancel(ctx), p.pluginDir(plugin.Name), env, args...)
-		r.cmd.Stdout, r.cmd.Stderr, r.cmd.WaitDelay = r, &r.stderr, 250*time.Millisecond
-		var input *os.File
-		input, r.stdin, err = os.Pipe()
+		if len(plugin.Adapter) > 0 && len(args) >= 3 && args[0] == "inode" && args[2] == "--" {
+			kind, _ := plugin.Adapter["kind"].(string)
+			var matched *Adapter
+			for i := range Adapters {
+				if Adapters[i].Program == args[1] && Adapters[i].Kind == kind {
+					matched = &Adapters[i]
+					break
+				}
+			}
+			if matched == nil {
+				err = fmt.Errorf("unknown adapter program %q for kind %q", args[1], kind)
+			} else {
+				var exe string
+				exe, err = os.Executable()
+				if err == nil && matched.Resolve != nil {
+					var resolved []string
+					resolved, err = matched.Resolve(p.dir, args[3:])
+					if err == nil {
+						args = append([]string{exe, args[1], "--"}, resolved...)
+					}
+				} else if err == nil {
+					args[0] = exe
+				}
+			}
+		}
 		if err == nil {
-			r.cmd.Stdin = input
-			err = r.cmd.Start()
-			input.Close()
+			r.cmd = processCommand(context.WithoutCancel(ctx), p.pluginDir(plugin.Name), env, args...)
+			r.cmd.Stdout, r.cmd.Stderr, r.cmd.WaitDelay = r, &r.stderr, 250*time.Millisecond
+			var input *os.File
+			input, r.stdin, err = os.Pipe()
+			if err == nil {
+				r.cmd.Stdin = input
+				err = r.cmd.Start()
+				input.Close()
+			}
 		}
 	}
 	if err != nil {
 		r.fail(err)
 		close(r.done)
+		if r.started != nil {
+			close(r.started)
+		}
 		r.close()
 		return
+	}
+	if r.started != nil {
+		close(r.started)
 	}
 	go func() {
 		err := r.cmd.Wait()
@@ -180,8 +296,8 @@ func (r *pluginProcess) start(ctx context.Context, p *Project, plugin Plugin) {
 
 func (r *pluginProcess) fail(err error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.err != nil {
+		r.mu.Unlock()
 		return
 	}
 	status := "stopped"
@@ -200,6 +316,8 @@ func (r *pluginProcess) fail(err error) {
 		reply <- pluginReply{Error: r.err.Error()}
 		delete(r.pending, id)
 	}
+	r.mu.Unlock()
+	r.host.bump()
 }
 
 func (r *pluginProcess) close() {

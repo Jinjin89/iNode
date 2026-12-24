@@ -7,7 +7,7 @@ Everything you build in iNode is a **node**: named inputs, one job, named output
 - A **run** is cooking the recipe once. iNode keeps what went in and came out of every step, so you can look afterwards.
 - A **trigger** is like an alarm clock. It says, “When this happens, run that.”
 
-A **step** is one use of a node in a workflow. Optional inputs may be left empty.
+A **step** is one use of a node in a workflow. Optional step inputs can stay empty. Workflow inputs need a value or a default.
 
 A **box** is a slot on a step that holds another node for that step to call; a node in a box never runs by itself. `agent` holds a model and tools; the model calls them without asking you until it answers.
 
@@ -22,7 +22,7 @@ A **plugin** is a folder of more nodes.
 ```
 
 ## Try it
-Click or arrow to a step and Escape to go back; double-click its name to rename it. Press 1–5 to switch screens, ? or Ctrl/⌘+K for all shortcuts. Shift+click steps, **Make a node**, open it, then **Save as** to reuse it.
+Click or arrow to a step and Escape to go back; double-click its name to rename it. Press 1–5 to switch screens, ? or Ctrl/⌘+K for all shortcuts. Select one or more steps and click **Make a node** to turn them into a node (saving it optionally to reuse).
 
 **1. Start a project.**
 - Copy `examples/` to your own folder.
@@ -48,13 +48,13 @@ The step returns `HI`. You are now looking at a **run**, a read-only record.
 - Drag a line from the first step's `text` output to the second row's dot.
 - Add a second `text.upper` (press `/` to search for it).
 - Connect `text.join`'s output to the last step's `text` input.
-- Press **Run**.
+- Click a step and press **Run to here** to check progress right on the editing canvas (and optionally **Use this** on its inline result), or press **Run** for the full read-only run.
 - Click a step to see **Received** and **Returned**.
 
 The last step returns `HELLO HI`.
 
 **4. Make your own node.**
-- Press **Back to editing**.
+- If you ran the full workflow, press **Back to editing**.
 - Click the first step's `text` row.
 - Point at its field and choose **Ask for this when run**.
 - Click the last step's `text` output row and choose **Give this back**.
@@ -107,9 +107,9 @@ The workflow now gives back only the first greeting.
 - Switch the trigger off again.
 
 **8. Get more nodes.**
-- Open **Plugins**.
-- Enter `tiny_plugin`.
-- Click **Add plugin**.
+- Open **Plugins** (or run `inode search` on the command line).
+- Under **Available plugins**, find `tiny_plugin` and click **Add**.
+- For an unlisted source, enter its folder or URL and click **Add plugin** instead.
 - Read what the plugin says it accesses.
 - Click **Install plugin** to confirm.
 
@@ -123,8 +123,11 @@ inode nodes
 inode show text.upper
 # Check the workflow saved above.
 inode check welcome
-# Run it once.
+# Run it once, or only up to one step.
 inode run welcome text=cat
+inode run welcome --to join text=cat
+# Extract steps into a reusable node (saves greet.flow and prints the updated workflow referencing greet).
+inode extract welcome --steps upper,join --save greet
 # Call it once per word.
 inode run map 'over=[hi, yo]' do=welcome
 # Add a trigger, initially off.

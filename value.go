@@ -200,7 +200,11 @@ func match(value any, want Type, types map[string]Type) (bool, error) {
 		}
 		if v.Name == "object" || v.Name == "node" {
 			if v.Name == "node" && len(v.Fields) != len(want.Fields) {
-				return false, fmt.Errorf("open input count does not match %s; fill or expose one input", want)
+				advice := "fill or expose one input"
+				if len(v.Fields) < len(want.Fields) {
+					advice = "leave one input open"
+				}
+				return false, fmt.Errorf("open input count does not match %s; %s", want, advice)
 			}
 			return match(v.shape(), Type{Name: "object", Fields: want.Fields}, types)
 		}

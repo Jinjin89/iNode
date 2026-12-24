@@ -158,6 +158,9 @@ func TestAdapterVersionsAndCalls(t *testing.T) {
 			if nodes["echo"].(object)["doc"] != "Test echo" || !strings.Contains(nodes["media%2Erender"].(object)["doc"].(string), "\nMCP tool: media.render") || strings.Contains(nodes["enum"].(object)["doc"].(string), "Input schema:") {
 				t.Fatal("only escaped tool names need a name note; schemas must not be dumped")
 			}
+			if !strings.HasPrefix(nodes["echo"].(object)["outputs"].(object)["result"].(string), "object{text: text, response: object{") || nodes["optional"].(object)["outputs"].(object)["result"] != "object{text: text, response: object, files: list of file}" {
+				t.Fatalf("lifted text output type: %#v, %#v", nodes["echo"].(object)["outputs"], nodes["optional"].(object)["outputs"])
+			}
 			for _, call := range []struct {
 				id, node string
 				inputs   object
@@ -177,8 +180,8 @@ func TestAdapterVersionsAndCalls(t *testing.T) {
 				}
 				result := reply["outputs"].(object)["result"].(object)
 				response := result["response"].(object)
-				if call.id == "optional" && response["content"].([]any)[0].(object)["text"] != "{}" {
-					t.Fatalf("unset optional inputs sent: %#v", response)
+				if call.id == "optional" && (result["text"] != "{}" || response["content"].([]any)[0].(object)["text"] != "{}") {
+					t.Fatalf("unset optional inputs sent: %#v", result)
 				}
 				if call.id == "optional-filled" && response["content"].([]any)[0].(object)["text"] != `{"a.b": "path", "filter[name]": 0, "x": ""}` {
 					var args object
@@ -187,7 +190,7 @@ func TestAdapterVersionsAndCalls(t *testing.T) {
 						t.Fatalf("original parameter names/zero values: %#v", response)
 					}
 				}
-				if call.id == "one" && response["content"].([]any)[0].(object)["text"] != call.inputs["text"] {
+				if call.id == "one" && (result["text"] != call.inputs["text"] || response["content"].([]any)[0].(object)["text"] != call.inputs["text"]) {
 					t.Fatal("text was parsed or changed")
 				}
 				if call.id == "image" {
@@ -196,10 +199,16 @@ func TestAdapterVersionsAndCalls(t *testing.T) {
 					if err != nil || len(data) != 200000 {
 						t.Fatalf("binary: %d, %v", len(data), err)
 					}
+					if result["text"] != "large" {
+						t.Fatalf("media lifted text: %#v", result)
+					}
 					block := response["content"].([]any)[1].(object)
 					if block["file"] != float64(0) || block["data"] != nil || block["_meta"] != nil || response["_meta"] != nil {
 						t.Fatalf("media metadata: %#v", response)
 					}
+				}
+				if (call.id == "primitive" || call.id == "primitive-false" || call.id == "primitive-zero") && result["text"] != "" {
+					t.Fatalf("empty-content text should be empty string: %#v", result)
 				}
 				if call.id == "primitive-false" && response["structuredContent"] != false {
 					t.Fatal("lost false structured content")
@@ -238,7 +247,8 @@ func TestAdapterVersionsAndCalls(t *testing.T) {
 			expected := map[any]bool{"first": true, "second": true}
 			for range 2 {
 				reply := h.receive()
-				if !expected[reply["id"]] || reply["outputs"].(object)["result"].(object)["response"].(object)["content"].([]any)[0].(object)["text"] != reply["id"] {
+				result := reply["outputs"].(object)["result"].(object)
+				if !expected[reply["id"]] || result["text"] != reply["id"] || result["response"].(object)["content"].([]any)[0].(object)["text"] != reply["id"] {
 					t.Fatalf("out-of-order correlation: %#v", reply)
 				}
 				delete(expected, reply["id"])

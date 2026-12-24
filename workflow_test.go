@@ -71,7 +71,7 @@ func TestSaveWorkflow(t *testing.T) {
 	}
 	// Starting a draft uses the same checked snapshot, including its view.
 	var id string
-	json.Unmarshal(request(t, client, "run", flow, Values{}, "")[0], &id)
+	json.Unmarshal(request(t, client, "run", flow, Values{}, "", "")[0], &id)
 	var run Record
 	frames := request(t, client, "runs follow", id)
 	json.Unmarshal(frames[len(frames)-1], &run)
@@ -261,7 +261,7 @@ func TestCanvasRunNames(t *testing.T) {
 	draft := Values{"steps": Values{"read": Values{"use": "base"}}, "outputs": Values{"text": "=read.text"}}
 	for _, name := range []string{"base", ""} {
 		var id string
-		json.Unmarshal(request(t, client, "run", draft, Values{}, name)[0], &id)
+		json.Unmarshal(request(t, client, "run", draft, Values{}, name, "")[0], &id)
 		frames := request(t, client, "runs follow", id)
 		var run Record
 		json.Unmarshal(frames[len(frames)-1], &run)
@@ -300,7 +300,7 @@ func TestRunAgain(t *testing.T) {
 			definition = p.nodes["word"].Workflow
 		}
 		var id, next string
-		json.Unmarshal(request(t, client, "run", definition, Values{"text": "hi"}, "word")[0], &id)
+		json.Unmarshal(request(t, client, "run", definition, Values{"text": "hi"}, "word", "")[0], &id)
 		first := read(id)
 		writeFiles(t, p.dir, map[string]string{"word.flow": "inputs: {text: text}\nsteps: {u: {use: text.upper, in: {text: =inputs.text}}}\noutputs: {text: =u.text}"})
 		json.Unmarshal(request(t, client, "runs again", id)[0], &next)

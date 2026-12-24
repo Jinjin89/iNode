@@ -1,0 +1,42 @@
+doc: Parse a JSON list of items, keep active entries, and format a readable report.
+inputs:
+  items_json:
+    type: text
+    default: '[{"name":"Alpha","active":true,"note":"Ready"},{"name":"Beta","active":false,"note":"Paused"},{"name":"Gamma","active":true,"note":"Live"}]'
+steps:
+  parsed:
+    use: json.parse
+    in:
+      text: =inputs.items_json
+  active:
+    use: list.filter
+    in:
+      over: =parsed.value
+      keep:
+        use:
+          inputs: {item: object}
+          steps:
+            eq: {use: data.equal, in: {a: =inputs.item.active, b: true}}
+          outputs: {keep: =eq.value}
+  count:
+    use: list.length
+    in:
+      items: =active.result
+  lines:
+    use: map
+    in:
+      over: =active.result
+      do:
+        use:
+          inputs: {item: object}
+          steps:
+            line: {use: text.template, in: {template: "- {{name}}: {{note}}", values: =inputs.item}}
+          outputs: {text: =line.text}
+  joined:
+    use: text.join
+    in:
+      parts: =lines.result
+      separator: "\n"
+outputs:
+  report: =joined.text
+  count: =count.count

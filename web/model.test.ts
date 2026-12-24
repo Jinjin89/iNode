@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { add, box, candidates, extend, place, quick, canReference, connect, connectionProblem, content, copyText, commandText, duration, emptyReport, emptyValue, expose, copy, paste, clipboard, shortcut, shortcuts, findShortcuts, keysText, tip, filterRuns, graph, group, groups, handle, history, inputValues, kind, move, parseHandle, layout, reference, rename, runMessages, runTrail, runWorkflow, reveal, neighbour, set, textPreview, type, workflowDescription, fileInput, fileLabel, fileValue, type Workflow, type Description, type Reference, type History, type Run } from './model';
+import { add, box, candidates, extend, place, quick, canReference, connect, connectAt, connectionProblem, content, copyText, commandText, diagnosticAction, duration, emptyReport, emptyValue, expose, extractChoices, formatPartError, copy, paste, clipboard, shortcut, shortcuts, findShortcuts, keysText, tip, filterRuns, graph, groups, handle, history, inputValues, isBoxPort, isListPort, isPartInputError, kind, move, parseHandle, layout, objectFields, reference, rename, runMessages, runTrail, runWorkflow, reveal, neighbour, set, stepLabel, textPreview, type, upstreamInputs, upstreamSteps, workflowDescription, fileInput, fileLabel, fileValue, type Workflow, type Description, type Port, type Reference, type Report, type History, type Run } from './model';
 
 it('shows literal program arguments as a command with safe quoting', () => {
   expect(commandText(['python3', 'counter.py'])).toBe('python3 counter.py');
@@ -30,7 +30,7 @@ it('draws a backend-approved text-to-file connection as unchecked', () => {
 
 const catalog: Description[] = [
   { name: 'text.upper', inputs: { text: 'text' }, outputs: { text: 'text' } },
-  { name: 'map', inputs: { over: 'list of T', do: 'node(T) gives U' }, outputs: { result: 'list of U' } },
+  { name: 'map', inputs: { over: 'list of T', do: { type: 'node(T) gives U', kind: 'node' } }, outputs: { result: 'list of U' } },
 ];
 const tiny: Workflow = {
   inputs: { text: 'text' },
@@ -112,85 +112,6 @@ describe('document edits', () => {
   });
 });
 
-describe('grouping steps', () => {
-  const flow: Workflow = {
-    inputs: { word: { type: 'text', default: 'hi' } },
-    steps: {
-      source: { use: 'source' }, gate: { use: 'gate' },
-      a: { use: 'first', in: { data: ['=source.data.left', '=source.data.right', '=inputs.word'], literal: '==source.data' }, after: ['gate'] },
-      b: { use: 'second', in: { value: '=a.value', do: { use: { outputs: { result: '=inputs.word' } }, in: { word: '=source.data.left' } } }, after: ['a', 'gate'] },
-      c: { use: 'third', in: { data: { first: '=a.value', last: '=b.value.part' } }, after: ['a', 'b', 'source'] },
-      node: { use: 'other' },
-    },
-    outputs: { result: ['=b.value.part', { first: '=a.value' }], unchanged: '=source.data' },
-    view: { positions: { [handle(['steps', 'a'])]: { x: 300, y: 50 }, [handle(['steps', 'b'])]: { x: 500, y: 200 }, [handle(['steps', 'c'])]: { x: 800, y: 100 } }, zoom: 1 },
-  };
-  const reference = (path: (string | number)[], from: string[]): Reference => ({ step: '(inline)', input: '', path, from });
-  const checked = { ...emptyReport, references: [
-    reference(['steps', 'a', 'in', 'data', 0], ['source', 'data', 'left']), reference(['steps', 'a', 'in', 'data', 1], ['source', 'data', 'right']),
-    reference(['steps', 'a', 'in', 'data', 2], ['inputs', 'word']), reference(['steps', 'b', 'in', 'value'], ['a', 'value']),
-    reference(['steps', 'b', 'in', 'do', 'in', 'word'], ['source', 'data', 'left']),
-    reference(['steps', 'c', 'in', 'data', 'first'], ['a', 'value']), reference(['steps', 'c', 'in', 'data', 'last'], ['b', 'value', 'part']),
-    reference(['outputs', 'result', 0], ['b', 'value', 'part']), reference(['outputs', 'result', 1, 'first'], ['a', 'value']),
-    reference(['outputs', 'unchanged'], ['source', 'data']),
-  ], nodes: { [JSON.stringify(['steps', 'source'])]: { outputs: { data: 'object{left: text, right: text}' } } } };
-
-  it('shares an input per source output, preserving paths, captured bindings and internal scopes', () => {
-    const { workflow, name } = group(flow, ['a', 'b'], checked);
-    expect(name).toBe('node2');
-    const step = workflow.steps!.node2, inner = step.use as Workflow;
-    expect(step.in).toEqual({ data: '=source.data', word: '=inputs.word' });
-    expect(inner.inputs).toEqual({ data: 'object{left: text, right: text}', word: 'text' });
-    expect(inner.steps!.a.in).toEqual({ data: ['=inputs.data.left', '=inputs.data.right', '=inputs.word'], literal: '==source.data' });
-    expect(inner.steps!.b.in!.value).toBe('=a.value');
-    expect(inner.steps!.b.in!.do).toEqual({ use: { outputs: { result: '=inputs.word' } }, in: { word: '=inputs.data.left' } });
-  });
-
-  it('exposes each used output once and rewrites outside and workflow output paths', () => {
-    const { workflow } = group(flow, ['a', 'b'], checked);
-    expect((workflow.steps!.node2.use as Workflow).outputs).toEqual({ value: '=a.value', value2: '=b.value' });
-    expect(workflow.steps!.c.in).toEqual({ data: { first: '=node2.value', last: '=node2.value2.part' } });
-    expect(workflow.outputs).toEqual({ result: ['=node2.value2.part', { first: '=node2.value' }], unchanged: '=source.data' });
-  });
-
-  it('keeps internal after relations and carries both directions across the boundary once', () => {
-    const { workflow } = group(flow, ['a', 'b'], checked);
-    expect(workflow.steps!.node2.after).toEqual(['gate']);
-    expect(workflow.steps!.c.after).toEqual(['node2', 'source']);
-    const inner = workflow.steps!.node2.use as Workflow;
-    expect(inner.steps!.a.after).toEqual([]);
-    expect(inner.steps!.b.after).toEqual(['a']);
-  });
-
-  it('centres the closed new step on the group and keeps relative positions and other view data', () => {
-    const { workflow } = group(flow, ['a', 'b'], checked);
-    const before = graph(flow, [], undefined, checked).nodes.filter(node => ['a', 'b'].includes(String(parseHandle(node.id)[1])));
-    const after = graph(workflow, []).nodes.find(node => node.id === handle(['steps', 'node2']))!;
-    expect(after.position.x + after.measured.width / 2).toBe((300 + 500 + before[1].measured.width) / 2);
-    expect(after.position.y + after.measured.height / 2).toBe((50 + Math.max(...before.map(node => node.position.y + node.measured.height))) / 2);
-    expect((workflow.steps!.node2.use as Workflow).view?.positions).toEqual({ [handle(['steps', 'a'])]: { x: 0, y: 0 }, [handle(['steps', 'b'])]: { x: 200, y: 150 } });
-    expect(workflow.view?.positions[handle(['steps', 'a'])]).toBeUndefined();
-    expect(workflow.view?.positions[handle(['steps', 'c'])]).toEqual(flow.view?.positions[handle(['steps', 'c'])]);
-    expect(workflow.view?.zoom).toBe(1);
-  });
-
-  it('passes any tentative grouping refusal through unchanged, including problems outside the group', () => {
-    const problem = { step: '(inline)/c', input: 'after', message: 'dependency on "node2" makes a cycle; remove that reference or after entry' };
-    expect(connectionProblem({ ...emptyReport, problems: [problem] }, undefined, '(inline)')).toBe(problem);
-    expect(connectionProblem(emptyReport, undefined, '(inline)')).toBeUndefined();
-  });
-
-  it('groups in one history edit and undo restores the exact document without mutating it', () => {
-    const document = JSON.stringify(flow);
-    const initial: History = { present: flow, past: [], future: [] };
-    const grouped = history(initial, { type: 'edit', value: group(flow, ['a', 'b'], checked).workflow });
-    expect(grouped.past).toHaveLength(1);
-    expect(JSON.stringify(history(grouped, { type: 'undo' }).present)).toBe(document);
-    expect(JSON.stringify(flow)).toBe(document);
-    expect(history(history(grouped, { type: 'undo' }), { type: 'redo' }).present).toBe(grouped.present);
-  });
-});
-
 describe('document to graph', () => {
   it('uses only reported references and draws after as a different line', () => {
     const flow = set(tiny, ['steps', 'b', 'in', 'data'], { word: '=a.text' });
@@ -238,7 +159,7 @@ describe('document to graph', () => {
   });
   it('keeps a box type when showing a run', () => {
     const m = graph({ steps: { m: { use: 'map' } } }, catalog, { node: 'tiny', state: 'done', inputs: {}, outputs: {}, workflow: { steps: { m: { use: 'map' } } }, steps: { m: { node: 'map', state: 'done', inputs: { do: { use: 'text.upper' }, over: ['hi'] }, outputs: { result: ['HI'] } } } }).nodes[1];
-    expect('inputs' in m.data && m.data.inputs?.do).toBe('node(T) gives U');
+    expect('inputs' in m.data && m.data.inputs?.do).toEqual({ type: 'node(T) gives U', kind: 'node' });
   });
   it('shows recorded boundary values and hides current checker markings in a run', () => {
     const run: Run = { node: 'tiny', state: 'done', inputs: { text: 'hi' }, outputs: { text: 'HI' }, workflow: tiny };
@@ -316,9 +237,28 @@ describe('running and values', () => {
     expect(inputValues({}, values)).toEqual({});
   });
   it('places the backend message beside the named input without changing its words', () => {
-    const messages = ['input "text": supply text', 'input "data.count": needs number', 'input "a\\\"b": missing', 'unknown node: open the workflow'];
-    expect(runMessages(messages.join('\n'), ['text', 'data', 'a"b'])).toEqual(messages.map((message, i) => ({ message, input: ['text', 'data', 'a"b', undefined][i] })));
+    const messages = ['input "text": supply text', 'input "data.count": needs number', 'input "a\\\"b": missing', 'step "flow/z", input "text": missing', 'unknown node: open the workflow'];
+    expect(runMessages(messages.join('\n'), ['text', 'data', 'a"b'])).toEqual(messages.map((message, i) => ({ message, input: ['text', 'data', 'a"b', undefined, undefined][i] })));
     expect(runMessages('', ['text'])).toEqual([]);
+    expect(isPartInputError('input "text": supply text\ninput "data.count": needs number', ['text', 'data'])).toBe(true);
+    expect(isPartInputError('input "doc": file "missing.txt" was not found', ['doc'])).toBe(true);
+    expect(runMessages('input "use": file "missing.txt" does not exist', ['use'])).toEqual([{ message: 'input "use": file "missing.txt" does not exist', input: 'use' }]);
+    expect(isPartInputError('input "use": file "missing.txt" does not exist', ['use'])).toBe(true);
+    expect(runMessages('input "tools.0.use": unknown node "absent"', ['tools'])).toEqual([{ message: 'input "tools.0.use": unknown node "absent"', input: 'tools' }]);
+    expect(isPartInputError('input "tools.0.use": unknown node "absent"', ['tools'])).toBe(true);
+    expect(runMessages('input "team/tools.0.use": unknown node "absent"', ['team/tools'])).toEqual([{ message: 'input "team/tools.0.use": unknown node "absent"', input: 'team/tools' }]);
+    expect(isPartInputError('input "team/tools.0.use": unknown node "absent"', ['team/tools'])).toBe(true);
+    expect(runMessages('step "bad_step/z", input "use": unknown node "absent"', ['use'])).toEqual([{ message: 'step "bad_step/z", input "use": unknown node "absent"', input: undefined }]);
+    expect(isPartInputError('step "bad_step/z", input "use": unknown node "absent"', ['use'])).toBe(false);
+    expect(isPartInputError('workflow "w" changed on disk; open it again before running', ['doc'])).toBe(false);
+    expect(isPartInputError('step "flow/z", input "text": missing', ['text'])).toBe(false);
+    expect(isPartInputError('step "w/z", input "a": missing', ['a'])).toBe(false);
+    expect(isPartInputError('input "text": supply text\nstep "flow/z", input "text": missing', ['text'])).toBe(false);
+    expect(isPartInputError('input "other": missing', ['text'])).toBe(false);
+    expect(isPartInputError('input "text": missing', [])).toBe(false);
+    expect(isPartInputError('', ['text'])).toBe(false);
+    expect(formatPartError('step "(inline)/z", input "text": missing')).toBe('step "z", input "text": missing');
+    expect(formatPartError('(inline): cycle detected')).toBe('Workflow: cycle detected');
   });
   it('formats waiting, finished and active durations from recorded times', () => {
     expect(duration(waiting)).toBe('—');
@@ -355,11 +295,177 @@ describe('running and values', () => {
 });
 
 describe('canvas building', () => {
-  it('groups workflows first and searches every group', () => {
-    const nodes = [...catalog, { name: 'words', doc: 'Reading', workflow: tiny }, { name: 'tool', doc: 'Reading' }];
-    expect(groups(nodes, '').map(([group]) => group)).toEqual(['Your workflows', 'Other nodes', 'text']);
+  it('groups workflows first, flow control second, and searches every group', () => {
+    const nodes: Description[] = [
+      ...catalog,
+      { name: 'agent', inputs: { tools: { type: 'list of node(any) gives any', kind: 'list', item: { type: 'node(any) gives any', kind: 'node' } } } },
+      { name: 'flow.control', inputs: { do: { type: 'node() gives any', kind: 'node' } } },
+      { name: 'words', doc: 'Reading', workflow: tiny },
+      { name: 'tool', doc: 'Reading' },
+    ];
+    expect(groups(nodes, '').map(([group]) => group)).toEqual(['Your workflows', 'Flow control', 'flow', 'Other nodes', 'text']);
+    expect(groups(nodes, '').find(([group]) => group === 'Flow control')?.[1].map(node => node.name)).toEqual(['map', 'agent']);
+    expect(groups(nodes, '   ').map(([group]) => group)).toEqual(['Your workflows', 'Flow control', 'flow', 'Other nodes', 'text']);
     expect(groups(nodes, 'READ').flatMap(([, nodes]) => nodes.map(node => node.name))).toEqual(['words', 'tool']);
     expect(groups(nodes, 'missing')).toEqual([]);
+  });
+  it('ranks exact, prefix, and substring name matches above description-only matches', () => {
+    const nodes: Description[] = [
+      { name: 'greeting', doc: 'Uses upper text', workflow: tiny },
+      { name: 'map_words', doc: 'Map upper over words', workflow: tiny },
+      { name: 'retry_text', doc: 'Retry upper calls' },
+      { name: 'text.to_upper', doc: 'Substring match' },
+      { name: 'text.uppercase', doc: 'Suffix prefix match' },
+      { name: 'upper_case', doc: 'Prefix match', workflow: tiny },
+      { name: 'text.upper', doc: 'Exact suffix match' },
+      { name: 'upper', doc: 'Exact name match', workflow: tiny },
+    ];
+    const result = groups(nodes, 'upper');
+    expect(result.map(([label]) => label)).toEqual(['Name matches', 'Description matches']);
+    expect(result.flatMap(([, items]) => items.map(item => item.name))).toEqual([
+      'upper', 'text.upper', 'upper_case', 'text.uppercase', 'text.to_upper',
+      'greeting', 'map_words', 'retry_text',
+    ]);
+  });
+  it('formats root checker step labels without internal (inline) markers', () => {
+    expect(stepLabel('(inline)')).toBe('Workflow');
+    expect(stepLabel('(inline)/fetch')).toBe('fetch');
+    expect(stepLabel('(inline)/map/do')).toBe('map/do');
+    expect(stepLabel('fetch', '(inline)')).toBe('fetch');
+    expect(stepLabel('myflow', 'myflow')).toBe('Workflow');
+    expect(stepLabel('myflow/fetch', 'myflow')).toBe('fetch');
+  });
+  it('exposes object sub-fields and routes nested edges to matching sub-field handles', () => {
+    const bodyPort = { type: 'object{title: text, count: number}', kind: 'object', fields: { title: { type: 'text', kind: 'text' }, count: { type: 'number', kind: 'number' } } };
+    expect(objectFields(bodyPort).map(([name]) => name)).toEqual(['title', 'count']);
+    expect(objectFields('object{title: text}')).toEqual([]);
+    expect(objectFields({ type: 'object', kind: 'object' })).toEqual([]);
+    const statePort = { type: 'object{draft: text}', kind: 'object', fields: { draft: { type: 'text', kind: 'text' } } };
+    const flow: Workflow = {
+      inputs: { state: 'object{draft: text}' },
+      steps: {
+        resp: { use: 'fetch' },
+        use: { use: 'text.upper', in: { text: '=resp.body.title', other: '=resp.body.unknown', from_in: '=inputs.state.draft' } },
+      },
+      outputs: {},
+    };
+    const checked = {
+      ...emptyReport,
+      nodes: {
+        null: { inputs: { state: statePort } },
+        [JSON.stringify(['steps', 'resp'])]: { outputs: { body: bodyPort } },
+      },
+      references: [
+        { step: '(inline)/use', input: 'text', from: ['resp', 'body', 'title'], path: ['steps', 'use', 'in', 'text'] },
+        { step: '(inline)/use', input: 'other', from: ['resp', 'body', 'unknown'], path: ['steps', 'use', 'in', 'other'] },
+        { step: '(inline)/use', input: 'from_in', from: ['inputs', 'state', 'draft'], path: ['steps', 'use', 'in', 'from_in'] },
+      ],
+    };
+    const result = graph(flow, [], undefined, checked);
+    const titleEdge = result.edges.find(edge => edge.id === handle(['steps', 'use', 'in', 'text']))!;
+    const fallbackEdge = result.edges.find(edge => edge.id === handle(['steps', 'use', 'in', 'other']))!;
+    const inputSubEdge = result.edges.find(edge => edge.id === handle(['steps', 'use', 'in', 'from_in']))!;
+    expect(parseHandle(titleEdge.sourceHandle)).toEqual(['resp', 'body', 'title']);
+    expect(titleEdge.style['--type-color']).toBe('var(--type-text, var(--type-any))');
+    expect(parseHandle(fallbackEdge.sourceHandle)).toEqual(['resp', 'body']);
+    expect(fallbackEdge.style['--type-color']).toBe('var(--type-object, var(--type-any))');
+    expect(parseHandle(inputSubEdge.sourceHandle)).toEqual(['inputs', 'state', 'draft']);
+    expect(inputSubEdge.style['--type-color']).toBe('var(--type-text, var(--type-any))');
+    expect(result.nodes[0].style.height).toBe(26 + 2 + 2 * 24);
+    expect(result.nodes[1].style.height).toBe(26 + 2 + 20 + 3 * 24);
+  });
+  it('computes transitive upstream workflow inputs including after dependencies', () => {
+    const flow: Workflow = {
+      inputs: { url: 'text', gate_key: 'text', unused: 'text', late: 'text' },
+      steps: {
+        gate: { use: 'check', in: { key: '=inputs.gate_key' } },
+        fetch: { use: 'http.get', in: { url: '=inputs.url' }, after: ['gate'] },
+        parse: { use: 'parse', in: { body: '=fetch.body' } },
+        other: { use: 'other', in: { value: '=inputs.late' } },
+      },
+      outputs: {},
+    };
+    const checked = {
+      ...emptyReport,
+      references: [
+        { step: '(inline)/gate', input: 'key', from: ['inputs', 'gate_key'], path: ['steps', 'gate', 'in', 'key'] },
+        { step: '(inline)/fetch', input: 'url', from: ['inputs', 'url'], path: ['steps', 'fetch', 'in', 'url'] },
+        { step: '(inline)/parse', input: 'body', from: ['fetch', 'body'], path: ['steps', 'parse', 'in', 'body'] },
+        { step: '(inline)/other', input: 'value', from: ['inputs', 'late'], path: ['steps', 'other', 'in', 'value'] },
+      ],
+    };
+    expect(upstreamSteps(flow, 'parse', checked)).toEqual(new Set(['parse', 'fetch', 'gate']));
+    expect(upstreamSteps(flow, 'gate', checked)).toEqual(new Set(['gate']));
+    expect(upstreamSteps(flow, 'other', checked)).toEqual(new Set(['other']));
+    expect(upstreamSteps(flow, 'missing', checked)).toEqual(new Set());
+    expect(upstreamInputs(flow, 'parse', checked)).toEqual(['url', 'gate_key']);
+    expect(upstreamInputs(flow, 'gate', checked)).toEqual(['gate_key']);
+    expect(upstreamInputs(flow, 'other', checked)).toEqual(['late']);
+    expect(upstreamInputs(flow, 'missing', checked)).toEqual([]);
+  });
+  it('lists crossing inputs, literal inputs, crossing outputs, and leaf outputs for extract', () => {
+    const flow: Workflow = {
+      inputs: { token: 'secret' },
+      steps: {
+        get: { use: 'http.get', in: { url: 'https://example.com', token: '=inputs.token', note: '==literal' } },
+        text: { use: 'html.to_text', in: { html: '=get.body' } },
+        send: { use: 'post', in: { body: '=text.text' } },
+      },
+      outputs: {},
+    };
+    const checked: Report = {
+      ...emptyReport,
+      nodes: {
+        [JSON.stringify(['steps', 'get'])]: { outputs: { body: 'text', status: 'number' } },
+        [JSON.stringify(['steps', 'text'])]: { outputs: { text: 'text', length: 'number' } },
+      },
+      references: [
+        { step: '(inline)/get', input: 'token', from: ['inputs', 'token'], path: ['steps', 'get', 'in', 'token'] },
+        { step: '(inline)/text', input: 'html', from: ['get', 'body'], path: ['steps', 'text', 'in', 'html'] },
+        { step: '(inline)/send', input: 'body', from: ['text', 'text'], path: ['steps', 'send', 'in', 'body'] },
+      ],
+    };
+    expect(extractChoices(flow, ['get', 'text'], checked)).toEqual({
+      inputs: [
+        { step: 'get', port: 'token', label: 'get.token', crossing: true, literal: false },
+        { step: 'get', port: 'url', label: 'get.url', crossing: false, literal: true },
+        { step: 'get', port: 'note', label: 'get.note', crossing: false, literal: true },
+      ],
+      outputs: [
+        { step: 'text', port: 'text', label: 'text.text', crossing: true, leaf: true },
+        { step: 'get', port: 'body', label: 'get.body', crossing: false, leaf: false },
+        { step: 'get', port: 'status', label: 'get.status', crossing: false, leaf: false },
+        { step: 'text', port: 'length', label: 'text.length', crossing: false, leaf: true },
+      ],
+    });
+    const standalone = extractChoices(flow, ['get'], {
+      ...checked,
+      references: [checked.references[0]],
+    });
+    expect(standalone.outputs).toEqual([
+      { step: 'get', port: 'body', label: 'get.body', crossing: false, leaf: true },
+      { step: 'get', port: 'status', label: 'get.status', crossing: false, leaf: true },
+    ]);
+    const declaredFlow: Workflow = {
+      inputs: {},
+      steps: {
+        join: { use: 'text.join', in: {} },
+        upper: { use: 'text.upper', in: {} },
+        req: { use: 'http.request', in: { url: 'https://example.com' } },
+      },
+      outputs: {},
+    };
+    const declaredCatalog: Description[] = [
+      { name: 'text.join', inputs: { parts: 'list of text', separator: { type: 'text', default: ', ' } }, outputs: { text: 'text' } },
+      { name: 'text.upper', inputs: { text: 'text' }, outputs: { text: 'text' } },
+      { name: 'http.request', inputs: { url: 'text', body: { type: 'text', optional: true } }, outputs: { result: 'object' } },
+    ];
+    expect(extractChoices(declaredFlow, ['join', 'upper', 'req'], emptyReport, declaredCatalog).inputs).toEqual([
+      { step: 'req', port: 'url', label: 'req.url', crossing: false, literal: true },
+      { step: 'join', port: 'parts', label: 'join.parts', crossing: false, literal: false, missing: true },
+      { step: 'join', port: 'separator', label: 'join.separator', crossing: false, literal: false, defaultValue: ', ' },
+      { step: 'upper', port: 'text', label: 'upper.text', crossing: false, literal: false, missing: true },
+    ]);
   });
   it('stores the dropped position and leaves a clicked step to layout', () => {
     const position = { x: 2, y: 3 };
@@ -535,6 +641,199 @@ describe('adding a step where you are working', () => {
     expect(result.tries.map(item => item.path)).toEqual([['steps', 'generic', 'in', 'a'], ['steps', 'generic', 'in', 'b']]);
     const back = extend({ ...flow, steps: { ...flow.steps, b: { use: 'text.join', after: ['a'] } } }, 'generic', { x: 0, y: 0 }, { type: 'target', path: ['steps', 'b', 'after'] }, catalog);
     expect(back.tries.map(item => item.workflow.steps!.b.after)).toEqual([['a', 'generic']]);
+  });
+
+  it('orders direct, list-item, and optional/defaulted input candidates in four strict tiers with string list indices', () => {
+    const listCatalog: Description[] = [
+      { name: 'text.upper', inputs: { text: 'text' }, outputs: { text: 'text' } },
+      { name: 'text.join', inputs: { parts: { type: 'list of text', kind: 'list', item: 'text' }, separator: { type: 'text', default: '' } }, outputs: { text: 'text' } },
+      { name: 'mixed', inputs: { items: { type: 'list of any', kind: 'list', item: 'any' }, title: 'text', tags: { type: 'list of text', kind: 'list', item: 'text', default: [] }, note: { type: 'text', optional: true } }, outputs: { out: 'text' } },
+      { name: 'agent', inputs: { tools: { type: 'list of node(any) gives any', kind: 'list', item: { type: 'node(any) gives any', kind: 'node' } }, goal: 'text' }, outputs: { result: 'text' } },
+    ];
+    const joinTries = candidates('join', listCatalog[1], { type: 'source', path: ['upper', 'text'] });
+    expect(names(joinTries)).toEqual([
+      ['upper.text', 'steps.join.in.parts', 'parts'],
+      ['upper.text', 'steps.join.in.parts.0', 'parts'],
+      ['upper.text', 'steps.join.in.separator', 'separator'],
+    ]);
+    expect(joinTries[1].target).toEqual(['steps', 'join', 'in', 'parts', '0']);
+    expect(typeof joinTries[1].target[4]).toBe('string');
+
+    const mixedTries = candidates('m', listCatalog[2], { type: 'source', path: ['upper', 'text'] });
+    expect(names(mixedTries)).toEqual([
+      ['upper.text', 'steps.m.in.items', 'items'],
+      ['upper.text', 'steps.m.in.title', 'title'],
+      ['upper.text', 'steps.m.in.items.0', 'items'],
+      ['upper.text', 'steps.m.in.tags', 'tags'],
+      ['upper.text', 'steps.m.in.note', 'note'],
+      ['upper.text', 'steps.m.in.tags.0', 'tags'],
+    ]);
+
+    const joined = extend({ steps: { upper: { use: 'text.upper' } } }, 'text.join', { x: 0, y: 0 }, { type: 'source', path: ['upper', 'text'] }, listCatalog);
+    expect(joined.tries[0].workflow.steps!.join.in!.parts).toBe('=upper.text');
+    expect(joined.tries[1].workflow.steps!.join.in!.parts).toEqual(['=upper.text']);
+    expect(Array.isArray(joined.tries[1].workflow.steps!.join.in!.parts)).toBe(true);
+    expect(joined.tries[1].port).toBe('parts');
+
+    const agentExt = extend({ steps: { tool: { use: 'text.upper' } } }, 'agent', { x: 0, y: 0 }, { type: 'source', path: ['tool'] }, listCatalog);
+    expect(agentExt.tries.map(t => [t.path, t.port])).toEqual([[['steps', 'agent', 'after'], 'after']]);
+    const agentData = extend({ steps: { tool: { use: 'text.upper' } } }, 'agent', { x: 0, y: 0 }, { type: 'source', path: ['tool', 'text'] }, listCatalog);
+    expect(agentData.tries.find(t => t.path[3] === 'tools' && t.path[4] === '0')?.workflow.steps!.agent.in!.tools).toEqual(['=tool.text']);
+
+    // Reverse drag from unset list input tries direct output first, then wraps as ["=upper.text"].
+    const rev = extend({ steps: { join: { use: 'text.join' } } }, 'text.upper', { x: 0, y: 0 }, { type: 'target', path: ['steps', 'join', 'in', 'parts'] }, listCatalog);
+    expect(rev.tries.map(t => [t.path, t.workflow.steps!.join.in!.parts])).toEqual([
+      [['steps', 'join', 'in', 'parts'], '=upper.text'],
+      [['steps', 'join', 'in', 'parts', '0'], ['=upper.text']],
+    ]);
+
+    // connect() with explicit wrapList:false never turns object{0: text} into an array.
+    const objUnset: Workflow = { steps: { obj: { use: 'take_obj' } } };
+    expect(connect(objUnset, ['upper', 'text'], ['steps', 'obj', 'in', 'data', '0']).steps!.obj.in!.data).toEqual({ '0': '=upper.text' });
+    const objExisting: Workflow = { steps: { obj: { use: 'take_obj', in: { data: { name: 'a' } } } } };
+    expect(connect(objExisting, ['upper', 'text'], ['steps', 'obj', 'in', 'data', '0']).steps!.obj.in!.data).toEqual({ name: 'a', '0': '=upper.text' });
+
+    // Wiring row '0' and row '1' of a list port displaying default: ['a', 'b'] preserves siblings as a real array.
+    const defListCatalog: Description[] = [
+      { name: 'text.upper', inputs: { text: 'text' }, outputs: { text: 'text' } },
+      { name: 'text.join', inputs: { parts: { type: 'list of text', kind: 'list', item: 'text', default: ['a', 'b'] } }, outputs: { text: 'text' } },
+    ];
+    const row0 = extend({ steps: { join: { use: 'text.join' } } }, 'text.upper', { x: 0, y: 0 }, { type: 'target', path: ['steps', 'join', 'in', 'parts', '0'] }, defListCatalog);
+    expect(row0.tries[0].workflow.steps!.join.in!.parts).toEqual(['=upper.text', 'b']);
+    expect(Array.isArray(row0.tries[0].workflow.steps!.join.in!.parts)).toBe(true);
+    const row1 = extend({ steps: { join: { use: 'text.join' } } }, 'text.upper', { x: 0, y: 0 }, { type: 'target', path: ['steps', 'join', 'in', 'parts', '1'] }, defListCatalog);
+    expect(row1.tries[0].workflow.steps!.join.in!.parts).toEqual(['a', '=upper.text']);
+
+    // connectionProblem matches string '0' list-item reference cleanly and rejects missing reference.
+    const okReport: Report = { ...emptyReport, references: [{ step: '(inline)/join', input: 'parts.0', from: ['upper', 'text'], path: ['steps', 'join', 'in', 'parts', '0'] }] };
+    expect(connectionProblem(okReport, ['steps', 'join', 'in', 'parts', '0'], '(inline)')).toBeUndefined();
+    expect(connectionProblem(emptyReport, ['steps', 'join', 'in', 'parts', '0'], '(inline)')).toEqual({
+      step: '(inline)',
+      input: 'parts',
+      message: 'Could not connect to this input.',
+    });
+  });
+
+  it('groups structured node/list-of-node ports under Flow control and ignores unparsed string signatures (#9)', () => {
+    const grouped = groups([
+      { name: 'structured', inputs: { fn: { type: 'custom', kind: 'node' } } },
+      { name: 'structured_list', inputs: { fns: { type: 'custom', kind: 'list', item: { type: 'custom', kind: 'node' } } } },
+      { name: 'unparsed', inputs: { fn: 'node () gives text' } },
+      { name: 'plain', inputs: { text: 'text' } },
+    ], '');
+    expect(grouped.find(([label]) => label === 'Flow control')?.[1].map(n => n.name)).toEqual(['structured', 'structured_list']);
+    expect(commandText(['prepare', 0])).toBe('prepare 0');
+    expect(commandText(['./my\u00a0server', 'a\u00a0b'])).toBe("'./my\u00a0server' 'a\u00a0b'");
+    expect(commandText(['./my\u0085server', 'a\u00a0b'])).toBe("'./my\u0085server' 'a\u00a0b'");
+    expect(isBoxPort({ type: 'node () gives text', kind: 'node' })).toBe(true);
+    expect(isBoxPort({ type: 'list of node', kind: 'list', item: { type: 'node', kind: 'node' } })).toBe(true);
+    expect(isBoxPort('  node () gives text')).toBe(false);
+    expect(isBoxPort('text')).toBe(false);
+    expect(isListPort({ type: 'list of text', kind: 'list', item: 'text' })).toBe(true);
+    expect(isListPort('  list of text')).toBe(false);
+  });
+
+  it('preserves nested sibling fields and rows when wiring into defaulted containers via connectAt and extend (#F)', () => {
+    const listObjPort: Port = {
+      type: 'list of object',
+      kind: 'list',
+      item: { type: 'object', kind: 'object', fields: { name: 'text', note: 'text' } },
+      default: [{ name: 'a', note: 'n1' }, { name: 'b', note: 'n2' }],
+    };
+    const objDefaultPort: Port = {
+      type: 'object',
+      kind: 'object',
+      fields: { '0': 'text', name: 'text' },
+      default: { '0': 'x', name: 'keep' },
+    };
+    const catalog: Description[] = [
+      { name: 'src', outputs: { text: 'text' } },
+      { name: 'sink', inputs: { items: listObjPort, data: objDefaultPort } },
+    ];
+    const wf: Workflow = { steps: { src: { use: 'src' }, sink: { use: 'sink' } } };
+    expect(connectAt(wf, ['src', 'text'], ['steps', 'sink', 'in', 'items', '0', 'name'], listObjPort).steps!.sink.in!.items)
+      .toEqual([{ name: '=src.text', note: 'n1' }, { name: 'b', note: 'n2' }]);
+    const ext = extend({ steps: { sink: { use: 'sink' } } }, 'src', { x: 0, y: 0 }, { type: 'target', path: ['steps', 'sink', 'in', 'items', '0', 'name'] }, catalog);
+    expect(Array.isArray(ext.tries[0].workflow.steps!.sink.in!.items)).toBe(true);
+    expect(ext.tries[0].workflow.steps!.sink.in!.items).toEqual([{ name: '=src.text', note: 'n1' }, { name: 'b', note: 'n2' }]);
+    expect((listObjPort as { default: any[] }).default).toEqual([{ name: 'a', note: 'n1' }, { name: 'b', note: 'n2' }]);
+    expect(connectAt(wf, ['src', 'text'], ['steps', 'sink', 'in', 'data', '0'], objDefaultPort).steps!.sink.in!.data)
+      .toEqual({ '0': '=src.text', name: 'keep' });
+  });
+
+  it('normalizes box shorthand, preserves nested box defaults, creates real arrays for unset defaultless lists, and uses checked report.nodes in extend (#F1/#N1)', () => {
+    const listObjPort: Port = {
+      type: 'list of object',
+      kind: 'list',
+      item: { type: 'object', kind: 'object', fields: { name: 'text', note: 'text' } },
+      default: [{ name: 'a', note: 'n1' }, { name: 'b', note: 'n2' }],
+    };
+    const unsetListPort: Port = { type: 'list of text', kind: 'list', item: 'text' };
+    const boxPort: Port = { type: 'node () gives text', kind: 'node' };
+    const catalog: Description[] = [
+      { name: 'src', outputs: { out: 'text' } },
+      { name: 'sink', inputs: { data: 'text', items: listObjPort, tags: unsetListPort } },
+      { name: 'map', inputs: { do: boxPort } },
+    ];
+    // F1: shorthand do: 'sink' normalized to { use: 'sink', in: { data: '=src.out' } }.
+    const shorthandWf: Workflow = { steps: { src: { use: 'src' }, m: { use: 'map', in: { do: 'sink' } } } };
+    expect(connectAt(shorthandWf, ['src', 'out'], ['steps', 'm', 'in', 'do', 'in', 'data'], boxPort, false,
+      (_p, use) => (typeof use === 'string' ? catalog.find(n => n.name === use)?.inputs : {}) || {}).steps!.m.in!.do)
+      .toEqual({ use: 'sink', in: { data: '=src.out' } });
+
+    // F1: reverse-drag into nested box default list of object preserves sibling row & field.
+    const boxWf: Workflow = { steps: { m: { use: 'map', in: { do: { use: 'sink' } } } } };
+    const boxExt = extend(boxWf, 'src', { x: 0, y: 0 }, { type: 'target', path: ['steps', 'm', 'in', 'do', 'in', 'items', '0', 'name'] }, catalog);
+    expect(boxExt.tries[0].workflow.steps!.m.in!.do).toEqual({
+      use: 'sink',
+      in: { items: [{ name: '=src.out', note: 'n1' }, { name: 'b', note: 'n2' }] },
+    });
+
+    // Advisor 3 #2: unset list without default creates a real array, not {'0': ...}.
+    const unsetWf: Workflow = { steps: { src: { use: 'src' }, s: { use: 'sink' } } };
+    const arr = connectAt(unsetWf, ['src', 'out'], ['steps', 's', 'in', 'tags', '0'], unsetListPort).steps!.s.in!.tags;
+    expect(Array.isArray(arr)).toBe(true);
+    expect(arr).toEqual(['=src.out']);
+
+    // N1: inline workflow input without kind gets singleton-list try in extend when report.nodes supplies structured port.
+    const inlineWf: Workflow = {
+      steps: {
+        box: {
+          use: { inputs: { items: { type: 'list of text', default: [] } }, steps: {}, outputs: {} },
+        },
+      },
+    };
+    const checkedReport: Report = {
+      ...emptyReport,
+      nodes: {
+        [JSON.stringify(['steps', 'box'])]: {
+          inputs: { items: { type: 'list of text', kind: 'list', item: 'text', default: [] } },
+        },
+      },
+    };
+    const n1Ext = extend(inlineWf, 'src', { x: 0, y: 0 }, { type: 'target', path: ['steps', 'box', 'in', 'items'] }, catalog, checkedReport);
+    expect(n1Ext.tries.map(t => [t.path, t.workflow.steps!.box.in!.items])).toEqual([
+      [['steps', 'box', 'in', 'items'], '=src.out'],
+      [['steps', 'box', 'in', 'items', '0'], ['=src.out']],
+    ]);
+
+    // #9: reverse Quick Add onto an unset list port inside both explicit and string-shorthand boxes.
+    const explicitBoxList = extend(boxWf, 'src', { x: 0, y: 0 }, { type: 'target', path: ['steps', 'm', 'in', 'do', 'in', 'tags'] }, catalog);
+    expect(explicitBoxList.tries.map(t => [t.path, t.workflow.steps!.m.in!.do])).toEqual([
+      [['steps', 'm', 'in', 'do', 'in', 'tags'], { use: 'sink', in: { tags: '=src.out' } }],
+      [['steps', 'm', 'in', 'do', 'in', 'tags', '0'], { use: 'sink', in: { tags: ['=src.out'] } }],
+    ]);
+    const shortBoxList = extend(shorthandWf, 'src', { x: 0, y: 0 }, { type: 'target', path: ['steps', 'm', 'in', 'do', 'in', 'tags'] }, catalog);
+    expect(shortBoxList.tries.map(t => [t.path, t.workflow.steps!.m.in!.do])).toEqual([
+      [['steps', 'm', 'in', 'do', 'in', 'tags'], { use: 'sink', in: { tags: '=src2.out' } }],
+      [['steps', 'm', 'in', 'do', 'in', 'tags', '0'], { use: 'sink', in: { tags: ['=src2.out'] } }],
+    ]);
+  });
+
+  it('maps secret and plugin diagnostics to safe recovery screens', () => {
+    expect(diagnosticAction('secret "api_key" is not stored; store it with inode secret set api_key')).toBe('Secrets');
+    expect(diagnosticAction('plugin "openai" is listed but not installed; Add the plugin again')).toBe('Plugins');
+    expect(diagnosticAction('needs number, got text')).toBeUndefined();
   });
 
   it('keeps the popup, capped to a small canvas, inside it without moving the insertion point', () => {

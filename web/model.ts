@@ -5,7 +5,7 @@ export type Step = { use: Definition; in?: Values; after?: string[] };
 export type Workflow = { doc?: string; inputs?: Record<string, Port>; steps?: Record<string, Step>; outputs?: Values; view?: Values };
 export type Description = { name?: string; doc?: string; trigger?: boolean; inputs?: Record<string, Port>; outputs?: Record<string, Port>; workflow?: Workflow; version?: string };
 export type Source = { run: string; step: string; inputs: Record<string, string[]> };
-export type Run = { id?: string; node: string; unsaved?: boolean; trigger?: string; source?: Source; created?: string; started?: string; finished?: string; state: string; inputs: Values; outputs: Values; steps?: Record<string, Run>; workflow?: Workflow; error?: string };
+export type Run = { id?: string; node: string; step?: string; unsaved?: boolean; trigger?: string; source?: Source; created?: string; started?: string; finished?: string; state: string; inputs: Values; outputs: Values; steps?: Record<string, Run>; workflow?: Workflow; error?: string };
 export type Problem = { step: string; input: string; message: string };
 export type Reference = { step: string; input: string; from: string[]; path: Path; bad?: boolean; unchecked?: boolean };
 export type Report = { problems: Problem[]; unchecked: Problem[]; references: Reference[]; nodes: Record<string, Description> };
@@ -24,7 +24,10 @@ export const reference = (value: any): boolean => typeof value === 'string' && v
 export const handle = (path: Path): string => encodeURIComponent(JSON.stringify(path));
 export const parseHandle = (id: string): Path => JSON.parse(decodeURIComponent(id));
 export const copyText = (value: any): string => typeof value === 'string' ? value : JSON.stringify(value, null, 2) ?? '';
-export const commandText = (args: string[]): string => args.map(word => !word || /[ \t\r\n\v\f'"$`\\|&;<>*?\[\]{}()!~#]/u.test(word) ? "'" + word.replaceAll("'", "'\\''") + "'" : word).join(' ');
+export const commandText = (args: unknown[]): string => args.map(raw => {
+  const word = String(raw);
+  return !word || /[\p{White_Space}'"$`\\|&;<>*?\[\]{}()!~#]/u.test(word) ? "'" + word.replaceAll("'", "'\\''") + "'" : word;
+}).join(' ');
 export const fileValue = (value: any): boolean => value !== null && typeof value === 'object' && Object.hasOwn(value, '$file') && typeof value.$file === 'string';
 export function fileLabel(value: any): string {
   if (!fileValue(value) || typeof value.name !== 'string' || !Number.isFinite(value.size) || value.size < 0) return copyText(value);
@@ -62,11 +65,23 @@ export function inputValues(workflow: Workflow, values: Values = {}): Values {
 }
 
 export function runMessages(message: string, inputs: string[]): { input?: string; message: string }[] {
-  return message.split('\n').filter(Boolean).map(message => ({ message, input: inputs.find(name => {
-    const quoted = JSON.stringify(name);
-    return message.includes('input ' + quoted + ':') || message.includes('input ' + quoted.slice(0, -1) + '.');
-  }) }));
+  return message.split('\n').filter(Boolean).map(message => ({
+    message,
+    input: message.trimStart().startsWith('step "') ? undefined : inputs.find(name => {
+      const quoted = JSON.stringify(name);
+      return message.includes('input ' + quoted + ':') || message.includes('input ' + quoted.slice(0, -1) + '.');
+    }),
+  }));
 }
+
+export function isPartInputError(message: string, needed: string[]): boolean {
+  if (!needed.length) return false;
+  const lines = runMessages(message, needed);
+  return lines.length > 0 && lines.every(line => !!line.input);
+}
+
+export const formatPartError = (message: string): string =>
+  message.replace(/(^|[\s"'])\(inline\)\//g, '$1').replace(/(^|[\s"'])\(inline\)(?=$|[\s"',:;)])/g, '$1Workflow');
 
 export function set(value: any, path: Path, next: any): any {
   if (!path.length) return typeof next === 'function' ? next(value) : next;
@@ -131,24 +146,92 @@ export function add(workflow: Workflow, use: string, position?: { x: number; y: 
 }
 
 const after = (path: Path): boolean => path.length === 3 && path[2] === 'after';
+export const isListPort = (port?: Port): boolean => kind(port) === 'list';
+export const isBoxPort = (port?: Port): boolean =>
+  box(port) || (kind(port) === 'list' && typeof port === 'object' && box(port.item));
+const isOptionalOrDefaulted = (port?: Port): boolean => typeof port === 'object' && port !== null && (!!port.optional || port.default !== undefined);
 export const created = (before: Workflow, after: Workflow): string => Object.keys(after.steps!).find(name => !before.steps?.[name])!;
 export type Origin = { type: 'source' | 'target'; path: Path };
-export type Candidate = { source: Path; target: Path; port: string };
+export type Candidate = { source: Path; target: Path; port: string; wrapList?: boolean };
 
-// Extend a gesture from an existing endpoint: the new step's ports that could sit opposite it, in the order its card shows them.
-export function candidates(name: string, info: Description, origin: Origin): Candidate[] {
+// Extend a gesture from an existing endpoint: required direct inputs first, then required list items, then optional/defaulted equivalents.
+export function candidates(name: string, info: Description, origin: Origin, listTarget = false): Candidate[] {
   const { path } = origin, own = ['steps', name];
   if (origin.type === 'source') {
-    const rests: Path[] = path.length === 1 ? [['after']] : Object.keys(info.inputs || {}).map(key => ['in', key]);
-    return rests.map(rest => ({ source: path, target: [...own, ...rest], port: String(rest.at(-1)) }));
+    if (path.length === 1) return [{ source: path, target: [...own, 'after'], port: 'after' }];
+    const entries = Object.entries(info.inputs || {});
+    const req = entries.filter(([, port]) => !isOptionalOrDefaulted(port));
+    const opt = entries.filter(([, port]) => isOptionalOrDefaulted(port));
+    const pack = (rest: Path, wrapList = false): Candidate => ({ source: path, target: [...own, ...rest], port: String(rest[1] ?? rest[0]), wrapList });
+    return [
+      ...req.map(([key]) => pack(['in', key])),
+      ...req.filter(([, port]) => isListPort(port)).map(([key]) => pack(['in', key, '0'], true)),
+      ...opt.map(([key]) => pack(['in', key])),
+      ...opt.filter(([, port]) => isListPort(port)).map(([key]) => pack(['in', key, '0'], true)),
+    ];
   }
   const sources: Path[] = after(path) ? [[name]] : Object.keys(outputPorts(info)).map(key => [name, key]);
-  return sources.map(source => ({ source, target: path, port: String(source[1] ?? 'after') }));
+  const direct: Candidate[] = sources.map(source => ({ source, target: path, port: String(source[1] ?? 'after'), wrapList: false }));
+  if (!listTarget || after(path) || path.length < 4 || path[0] !== 'steps' || path[2] !== 'in') return direct;
+  return [...direct, ...sources.map(source => ({ source, target: [...path, '0'], port: String(source[1] ?? 'after'), wrapList: true }))];
 }
 
-export function extend(workflow: Workflow, use: string, position: { x: number; y: number }, origin: Origin, catalog: Description[]) {
+type BoxInputResolver = (boxPath: Path, use: Definition) => Record<string, Port>;
+
+export function resolveBoxInputs(catalog: Description[], report: Report = emptyReport): BoxInputResolver {
+  return (boxPath: Path, use: Definition): Record<string, Port> => ({
+    ...(use ? describe(use, catalog).inputs : undefined),
+    ...report.nodes[JSON.stringify(boxPath)]?.inputs,
+  });
+}
+
+const isBoxBoundary = (head: string | number, rest: Path, raw: any, objPort?: Port): boolean =>
+  head === 'in' && rest.length >= 1 && (
+    box(objPort) || (kind(objPort) !== 'object' && kind(objPort) !== 'list' && (
+      typeof raw === 'string' || (raw !== null && typeof raw === 'object' && !Array.isArray(raw) && Object.hasOwn(raw, 'use'))
+    ))
+  );
+
+function resolveSocketTarget(raw: any, path: Path, port: Port | undefined, boxPath: Path, boxInputs: BoxInputResolver): { port?: Port; raw: any } {
+  if (!path.length) return { port, raw };
+  const [head, ...rest] = path;
+  const objPort = typeof port === 'object' && port !== null ? port : undefined;
+  const source = raw !== undefined ? raw : objPort?.default;
+  if (isBoxBoundary(head, rest, raw, objPort)) {
+    const use = typeof source === 'string' ? source : source !== null && typeof source === 'object' && !Array.isArray(source) ? source.use : undefined;
+    const inVals = source !== null && typeof source === 'object' && !Array.isArray(source) ? source.in : undefined;
+    const childKey = String(rest[0]);
+    const childPort = boxInputs(boxPath, use)?.[childKey];
+    return resolveSocketTarget(inVals?.[childKey], rest.slice(1), childPort, [...boxPath, 'in', childKey], boxInputs);
+  }
+  const childPort = objPort ? (kind(objPort) === 'list' ? objPort.item : objPort.fields?.[String(head)]) : undefined;
+  return resolveSocketTarget(source?.[head], rest, childPort, [...boxPath, head], boxInputs);
+}
+
+export function extend(workflow: Workflow, use: string, position: { x: number; y: number }, origin: Origin, catalog: Description[], report: Report = emptyReport) {
   const added = add(workflow, use, position), name = created(workflow, added);
-  return { workflow: added, name, tries: candidates(name, describe(use, catalog), origin).map(({ source, target, port }) => ({ workflow: connect(added, source, target), path: target, port })) };
+  const boxInputs = resolveBoxInputs(catalog, report);
+  let listTarget = false, originPort: Port | undefined;
+  if (origin.type === 'target' && origin.path[0] === 'steps' && origin.path[2] === 'in') {
+    const step = workflow.steps?.[String(origin.path[1])], portName = String(origin.path[3]);
+    if (step) {
+      originPort = report.nodes[JSON.stringify(['steps', String(origin.path[1])])]?.inputs?.[portName]
+        ?? describe(step.use, catalog).inputs?.[portName];
+      const basePath = origin.path.slice(0, 4);
+      const { port: socketPort, raw: socketRaw } = resolveSocketTarget(step.in?.[portName], origin.path.slice(4), originPort, basePath, boxInputs);
+      listTarget = socketRaw === undefined && isListPort(socketPort);
+    }
+  }
+  return {
+    workflow: added,
+    name,
+    tries: candidates(name, describe(use, catalog), origin, listTarget)
+      .map(({ source, target, port, wrapList }) => ({
+        workflow: connectAt(added, source, target, origin.type === 'target' ? originPort : undefined, wrapList, boxInputs),
+        path: target,
+        port,
+      })),
+  };
 }
 
 export const quick = { width: 300, height: 320 };
@@ -158,9 +241,50 @@ export function place(at: { x: number; y: number }, view: { x: number; y: number
   return { left: Math.max(0, Math.min(at.x * view.zoom + view.x, width - w)), top: Math.max(0, Math.min(at.y * view.zoom + view.y, height - h)), width: w, maxHeight: h };
 }
 
-export function connect(workflow: Workflow, source: Path, target: Path): Workflow {
+function setWithDefaults(raw: any, path: Path, value: any, port?: Port, boxPath: Path = [], boxInputs?: BoxInputResolver): any {
+  if (!path.length) return value;
+  const [head, ...rest] = path;
+  const objPort = typeof port === 'object' && port !== null ? port : undefined;
+  const fallback = objPort?.default;
+  if (isBoxBoundary(head, rest, raw, objPort)) {
+    const source = raw !== undefined ? raw : fallback;
+    const base = typeof source === 'string'
+      ? { use: source, in: {} }
+      : source !== null && typeof source === 'object' && !Array.isArray(source)
+        ? { ...source, in: source.in !== null && typeof source.in === 'object' && !Array.isArray(source.in) ? { ...source.in } : {} }
+        : { in: {} };
+    const childKey = String(rest[0]);
+    const childPort = boxInputs?.(boxPath, base.use)?.[childKey];
+    const nextChild = setWithDefaults(base.in[childKey], rest.slice(1), value, childPort, [...boxPath, 'in', childKey], boxInputs);
+    return { ...base, in: { ...base.in, [childKey]: nextChild } };
+  }
+  const base = raw !== undefined ? raw
+    : Array.isArray(fallback) ? [...fallback]
+    : fallback !== null && typeof fallback === 'object' ? { ...fallback }
+    : kind(objPort) === 'list' ? []
+    : undefined;
+  const childPort = objPort ? (kind(objPort) === 'list' ? objPort.item : objPort.fields?.[String(head)]) : undefined;
+  const nextChild = setWithDefaults(base?.[head], rest, value, childPort, [...boxPath, head], boxInputs);
+  const copy = Array.isArray(base) ? [...base] : { ...(base && typeof base === 'object' ? base : {}) };
+  if (Array.isArray(copy)) copy[Number(head)] = nextChild;
+  else copy[head] = nextChild;
+  return copy;
+}
+
+export function connectAt(workflow: Workflow, source: Path, target: Path, port?: Port, wrapList = false, boxInputs?: BoxInputResolver): Workflow {
   if (after(target)) return set(workflow, target, [...(workflow.steps?.[String(target[1])]?.after || []), source[0]]);
-  return set(workflow, target, '=' + source.join('.'));
+  const dest = wrapList ? target.slice(0, -1) : target;
+  const value = wrapList ? ['=' + source.join('.')] : '=' + source.join('.');
+  if (dest.length >= 5 && dest[0] === 'steps' && dest[2] === 'in' && (port !== undefined || dest[4] === 'in')) {
+    const basePath = dest.slice(0, 4);
+    const rawValue = workflow.steps?.[String(dest[1])]?.in?.[String(dest[3])];
+    return set(workflow, basePath, setWithDefaults(rawValue, dest.slice(4), value, port, basePath, boxInputs));
+  }
+  return set(workflow, dest, value);
+}
+
+export function connect(workflow: Workflow, source: Path, target: Path, wrapList = false, fallbackList?: any[]): Workflow {
+  return connectAt(workflow, source, target, Array.isArray(fallbackList) ? { type: 'list', kind: 'list', default: fallbackList } : undefined, wrapList);
 }
 
 export function expose(workflow: Workflow, boundary: 'inputs' | 'outputs', step: string, port: string, description?: Port): Workflow {
@@ -170,49 +294,6 @@ export function expose(workflow: Workflow, boundary: 'inputs' | 'outputs', step:
   const declaration = value === undefined ? { type: type(description) } : { type: type(description), default: value };
   const next = set(workflow, [boundary, name], input ? declaration : '');
   return connect(next, input ? ['inputs', name] : [step, port], input ? ['steps', step, 'in', port] : ['outputs', name]);
-}
-
-export function group(workflow: Workflow, names: string[], report: Report): { workflow: Workflow; name: string } {
-  const name = unique(workflow.steps, 'node');
-  let inner: Workflow = { inputs: {}, steps: Object.fromEntries(names.map(id => [id, workflow.steps![id]])), outputs: {} };
-  let next = workflow;
-  let supplied: Values = {};
-  const incoming = new Map<string, string>(), outgoing = new Map<string, string>();
-  for (const ref of report.references) {
-    const inside = ref.path[0] === 'steps' && names.includes(String(ref.path[1]));
-    if (inside === names.includes(ref.from[0])) continue;
-    const from = ref.from.slice(0, 2), key = handle(from), ports = inside ? 'inputs' : 'outputs', shared = inside ? incoming : outgoing;
-    let port = shared.get(key);
-    if (!port) {
-      port = unique(inner[ports], from[1]); shared.set(key, port);
-      if (inside) {
-        const source = from[0] === 'inputs' ? workflowDescription(report)?.inputs || workflow.inputs : report.nodes[JSON.stringify(['steps', from[0]])]?.outputs;
-        inner = set(inner, ['inputs', port], type(source?.[from[1]]));
-        supplied = set(supplied, [port], '=' + from.join('.'));
-      } else inner = set(inner, ['outputs', port], '=' + from.join('.'));
-    }
-    const value = '=' + [inside ? 'inputs' : name, port, ...ref.from.slice(2)].join('.');
-    if (inside) inner = set(inner, ref.path, value);
-    else next = set(next, ref.path, value);
-  }
-  const after = [...new Set(names.flatMap(id => workflow.steps![id].after || []).filter(id => !names.includes(id)))];
-  for (const [id, step] of Object.entries(workflow.steps || {})) {
-    if (names.includes(id)) {
-      if (step.after) inner = set(inner, ['steps', id, 'after'], step.after.filter(id => names.includes(id)));
-      next = set(next, ['steps', id], undefined);
-      next = set(next, ['view', 'positions', handle(['steps', id])], undefined);
-    } else if (step.after) next = set(next, ['steps', id, 'after'], [...new Set(step.after.map(id => names.includes(id) ? name : id))]);
-  }
-  const nodes = graph(workflow, [], undefined, report).nodes.filter(node => parseHandle(node.id)[0] === 'steps' && names.includes(String(parseHandle(node.id)[1])));
-  const left = Math.min(...nodes.map(node => node.position.x)), top = Math.min(...nodes.map(node => node.position.y));
-  for (const node of nodes) inner = set(inner, ['view', 'positions', node.id], { x: node.position.x - left, y: node.position.y - top });
-  next = set(next, ['steps', name], { use: inner, in: supplied, ...(after.length ? { after } : {}) });
-  const size = graph({ steps: { [name]: next.steps![name] } }, []).nodes[1].measured;
-  next = set(next, ['view', 'positions', handle(['steps', name])], {
-    x: (left + Math.max(...nodes.map(node => node.position.x + node.measured.width)) - size.width) / 2,
-    y: (top + Math.max(...nodes.map(node => node.position.y + node.measured.height)) - size.height) / 2,
-  });
-  return { workflow: next, name };
 }
 
 export function copy(workflow: Workflow, names: string[], report: Report, positions: Record<string, { x: number; y: number }>): string {
@@ -255,13 +336,161 @@ export function move(values: any[], from: number, to: number): any[] {
   return next;
 }
 
-export function groups(catalog: Description[], search: string): [string, Description[]][] {
-  const grouped = new Map<string, Description[]>();
-  for (const node of catalog.filter(node => (node.name + ' ' + node.doc).toLowerCase().includes(search.toLowerCase()))) {
-    const name = node.name!.includes('.') ? node.name!.split('.')[0] : node.workflow ? 'Your workflows' : 'Other nodes';
-    grouped.set(name, [...(grouped.get(name) || []), node]);
+export const objectFields = (port?: Port): [string, Port][] =>
+  kind(port) === 'object' && port && typeof port === 'object' && port.fields ? Object.entries(port.fields) : [];
+
+export function stepLabel(step: string, scope = '(inline)'): string {
+  const root = step === scope ? step : step.startsWith(scope + '/') ? step.slice(scope.length + 1) : step;
+  if (root === '(inline)' || root === scope) return 'Workflow';
+  return root.startsWith('(inline)/') ? root.slice('(inline)/'.length) : root;
+}
+
+export function upstreamSteps(workflow: Workflow, targetStep: string, report: Report): Set<string> {
+  if (!workflow.steps?.[targetStep]) return new Set();
+  const seen = new Set<string>([targetStep]), queue = [targetStep];
+  while (queue.length) {
+    const current = queue.shift()!;
+    for (const ref of report.references) {
+      if (ref.path[0] !== 'steps' || String(ref.path[1]) !== current) continue;
+      if (ref.from[0] !== 'inputs' && workflow.steps?.[ref.from[0]] && !seen.has(ref.from[0])) {
+        seen.add(ref.from[0]); queue.push(ref.from[0]);
+      }
+    }
+    for (const dep of workflow.steps?.[current]?.after || []) {
+      if (workflow.steps?.[dep] && !seen.has(dep)) { seen.add(dep); queue.push(dep); }
+    }
   }
-  return [...grouped].sort(([a], [b]) => a === 'Your workflows' ? -1 : b === 'Your workflows' ? 1 : a.localeCompare(b));
+  return seen;
+}
+
+export function upstreamInputs(workflow: Workflow, step: string, report: Report): string[] {
+  const steps = upstreamSteps(workflow, step, report);
+  if (!steps.size) return [];
+  const needed = new Set<string>();
+  for (const ref of report.references) {
+    if (ref.path[0] === 'steps' && steps.has(String(ref.path[1])) && ref.from[0] === 'inputs' && ref.from[1]) {
+      needed.add(String(ref.from[1]));
+    }
+  }
+  return Object.keys(workflow.inputs || {}).filter(name => needed.has(name));
+}
+
+export type ExtractInputChoice = { step: string; port: string; label: string; crossing: boolean; literal: boolean; defaultValue?: any; missing?: boolean };
+export type ExtractOutputChoice = { step: string; port: string; label: string; crossing: boolean; leaf: boolean };
+
+export function extractChoices(workflow: Workflow, names: string[], report: Report, catalog: Description[] = []): { inputs: ExtractInputChoice[]; outputs: ExtractOutputChoice[] } {
+  const selected = new Set(names);
+  const crossingInputs = new Set<string>(), referencedInputs = new Set<string>();
+  const crossingOutputs = new Set<string>(), consumedSteps = new Set<string>();
+  const outputsByStep = new Map<string, Set<string>>();
+  for (const name of names) {
+    outputsByStep.set(name, new Set(Object.keys(report.nodes[JSON.stringify(['steps', name])]?.outputs || {})));
+  }
+  for (const ref of report.references) {
+    const targetStep = ref.path[0] === 'steps' ? String(ref.path[1]) : '';
+    const inside = selected.has(targetStep);
+    const fromStep = ref.from[0];
+    const fromInside = selected.has(fromStep);
+    if (inside && ref.path[2] === 'in' && ref.path[3] !== undefined) {
+      const key = targetStep + '.' + String(ref.path[3]);
+      referencedInputs.add(key);
+      if (!fromInside) crossingInputs.add(key);
+    }
+    if (fromInside && ref.from[1] !== undefined) {
+      outputsByStep.get(fromStep)?.add(String(ref.from[1]));
+      if (inside) consumedSteps.add(fromStep);
+      else crossingOutputs.add(fromStep + '.' + String(ref.from[1]));
+    }
+  }
+  for (const name of names) {
+    for (const dep of workflow.steps?.[name]?.after || []) if (selected.has(dep)) consumedSteps.add(dep);
+  }
+  const inputs: ExtractInputChoice[] = [], seenInputs = new Set<string>();
+  for (const label of crossingInputs) {
+    const dot = label.indexOf('.');
+    seenInputs.add(label);
+    inputs.push({ step: label.slice(0, dot), port: label.slice(dot + 1), label, crossing: true, literal: false });
+  }
+  for (const step of names) {
+    for (const [port, value] of Object.entries(workflow.steps?.[step]?.in || {})) {
+      const label = step + '.' + port;
+      if (value === undefined || seenInputs.has(label) || referencedInputs.has(label)) continue;
+      seenInputs.add(label);
+      inputs.push({ step, port, label, crossing: false, literal: true });
+    }
+  }
+  for (const step of names) {
+    const stepDef = workflow.steps?.[step];
+    if (!stepDef) continue;
+    const declared = report.nodes[JSON.stringify(['steps', step])]?.inputs || describe(stepDef.use, catalog).inputs || {};
+    for (const [port, spec] of Object.entries(declared)) {
+      const label = step + '.' + port;
+      if (seenInputs.has(label) || referencedInputs.has(label)) continue;
+      const obj: { optional?: boolean; default?: any } = typeof spec === 'object' && spec !== null ? spec : {};
+      if (obj.optional && obj.default === undefined) continue;
+      if (obj.default !== undefined) {
+        seenInputs.add(label);
+        inputs.push({ step, port, label, crossing: false, literal: false, defaultValue: obj.default });
+      } else if (!obj.optional) {
+        seenInputs.add(label);
+        inputs.push({ step, port, label, crossing: false, literal: false, missing: true });
+      }
+    }
+  }
+  const outputs: ExtractOutputChoice[] = [], seenOutputs = new Set<string>();
+  for (const label of crossingOutputs) {
+    const dot = label.indexOf('.');
+    const step = label.slice(0, dot), port = label.slice(dot + 1);
+    seenOutputs.add(label);
+    outputs.push({ step, port, label, crossing: true, leaf: !consumedSteps.has(step) });
+  }
+  for (const step of names) {
+    for (const port of outputsByStep.get(step) || []) {
+      const label = step + '.' + port;
+      if (seenOutputs.has(label)) continue;
+      seenOutputs.add(label);
+      outputs.push({ step, port, label, crossing: false, leaf: !consumedSteps.has(step) });
+    }
+  }
+  return { inputs, outputs };
+}
+
+export function diagnosticAction(message: string): 'Secrets' | 'Plugins' | undefined {
+  if (/store it with inode secret set|secret .* is not stored/i.test(message)) return 'Secrets';
+  if (/listed but not installed|Add the plugin again/i.test(message)) return 'Plugins';
+}
+
+export function groups(catalog: Description[], search: string): [string, Description[]][] {
+  const hasBoxInput = (node: Description) => Object.values(node.inputs || {}).some(isBoxPort);
+  const groupOf = (node: Description) => node.name!.includes('.') ? node.name!.split('.')[0] : node.workflow ? 'Your workflows' : hasBoxInput(node) ? 'Flow control' : 'Other nodes';
+  const groupRank = (name: string) => name === 'Your workflows' ? 0 : name === 'Flow control' ? 1 : 2;
+  const groupOrder = (a: string, b: string) => a === b ? 0 : groupRank(a) - groupRank(b) || a.localeCompare(b);
+  const query = search.trim().toLowerCase();
+  if (!query) {
+    const grouped = new Map<string, Description[]>();
+    for (const node of catalog) {
+      const name = groupOf(node);
+      grouped.set(name, [...(grouped.get(name) || []), node]);
+    }
+    return [...grouped].sort(([a], [b]) => groupOrder(a, b));
+  }
+  const score = (node: Description): number => {
+    const name = (node.name || '').toLowerCase();
+    const suffix = name.includes('.') ? name.split('.').at(-1)! : name;
+    if (name === query || suffix === query) return 0;
+    if (name.startsWith(query) || suffix.startsWith(query)) return 1;
+    if (name.includes(query)) return 2;
+    if ((node.doc || '').toLowerCase().includes(query)) return 3;
+    return -1;
+  };
+  const ranked = catalog.map(node => ({ node, rank: score(node), group: groupOf(node) })).filter(entry => entry.rank >= 0)
+    .sort((a, b) => a.rank - b.rank || groupOrder(a.group, b.group) || (a.node.name || '').localeCompare(b.node.name || ''));
+  const names = ranked.filter(entry => entry.rank < 3).map(entry => entry.node);
+  const docs = ranked.filter(entry => entry.rank === 3).map(entry => entry.node);
+  const result: [string, Description[]][] = [];
+  if (names.length) result.push(['Name matches', names]);
+  if (docs.length) result.push(['Description matches', docs]);
+  return result;
 }
 
 export type History = { present: Workflow; past: Workflow[]; future: Workflow[]; group?: object };
@@ -283,7 +512,8 @@ export function connectionProblem(report: Report, path: Path | undefined, scope:
   const after = step && path[2] === 'after';
   const input = step ? String(after ? 'after' : path[3]) : path.slice(0, 2).join('.');
   if (!after && report.references.some(ref => !ref.bad && JSON.stringify(ref.path) === JSON.stringify(path))) return;
-  return problems(report, step ? scope + '/' + path[1] : scope, input)[0];
+  return problems(report, step ? scope + '/' + path[1] : scope, input)[0]
+    || (!after ? report.problems[0] || { step: scope, input, message: 'Could not connect to this input.' } : undefined);
 }
 
 export const cardGeometry = { width: 190, open: 310, header: 26, name: 20, row: 24, border: 1, padding: 16, socket: 18, gap: 32, column: 72 };
@@ -343,12 +573,12 @@ export function problems(report: Report, where: string, input?: string): Problem
 
 export function graph(workflow: Workflow, catalog: Description[], record?: Run, report: Report = emptyReport, scope = '(inline)', width = 0) {
   const records = record?.workflow ? record.steps || {} : record ? { node: record } : {};
-  const edges: { id: string; source: string; target: string; sourceHandle: string; targetHandle: string; className: string }[] = [];
+  const edges: { id: string; source: string; target: string; sourceHandle: string; targetHandle: string; className: string; from?: string[] }[] = [];
   for (const ref of report.references) {
     const target = ref.path[0] === 'outputs' ? ['outputs'] : ['steps', ref.path[1]];
     edges.push({
       id: handle(ref.path), source: handle(ref.from[0] === 'inputs' ? ['inputs'] : ['steps', ref.from[0]]), target: handle(target),
-      sourceHandle: handle(ref.from.slice(0, 2)), targetHandle: handle(ref.path),
+      sourceHandle: handle(ref.from.slice(0, 2)), targetHandle: handle(ref.path), from: ref.from,
       className: !record && ref.bad ? 'bad' : !record && ref.unchecked ? 'unchecked' : '',
     });
   }
@@ -376,16 +606,21 @@ export function graph(workflow: Workflow, catalog: Description[], record?: Run, 
     }),
     { id: handle(['outputs']), type: 'step', position: { x: 0, y: 0 }, data: { kind: 'outputs', ports: workflow.outputs || {}, record } },
   ];
+  const subRows = (ports: Record<string, Port>) => Object.values(ports).reduce((sum, port) => sum + objectFields(port).length, 0);
   const sizes = Object.fromEntries(nodes.map(node => [node.id, { width: cardGeometry.width,
-    height: cardGeometry.header + 2 * cardGeometry.border + ('ports' in node.data ? Object.keys(node.data.ports).length * cardGeometry.row
-      : cardGeometry.name + (Object.keys(node.data.inputs).length + Object.keys(node.data.outputs).length) * cardGeometry.row) }]));
+    height: cardGeometry.header + 2 * cardGeometry.border + ('ports' in node.data
+      ? (Object.keys(node.data.ports).length + (node.data.kind === 'inputs' ? subRows(node.data.ports) : 0)) * cardGeometry.row
+      : cardGeometry.name + (Object.keys(node.data.inputs).length + Object.keys(node.data.outputs).length + subRows(node.data.outputs)) * cardGeometry.row) }]));
   const { positions, depths } = layout(nodes.map(node => node.id), edges, workflow.view?.positions, sizes, width);
-  return { nodes: nodes.map(node => ({ ...node, measured: sizes[node.id], style: { ...sizes[node.id], '--depth': depths[node.id] }, position: positions[node.id] })), edges: edges.map(edge => {
+  return { nodes: nodes.map(node => ({ ...node, measured: sizes[node.id], style: { ...sizes[node.id], '--depth': depths[node.id] }, position: positions[node.id] })), edges: edges.map(({ from, ...edge }) => {
     const source = nodes.find(node => node.id === edge.source)?.data;
     const target = nodes.find(node => node.id === edge.target)?.data;
     const ports = source && ('outputs' in source ? source.outputs : source.ports);
-    const port = ports?.[String(parseHandle(edge.sourceHandle)[1])];
-    return { ...edge, style: { '--type-color': `var(--type-${kind(port) || 'any'}, var(--type-any))` },
+    const parentPort = ports?.[String(parseHandle(edge.sourceHandle)[1])];
+    const sub = from && from.length >= 3 ? objectFields(parentPort).find(([field]) => field === String(from[2])) : undefined;
+    const port = sub ? sub[1] : parentPort;
+    const sourceHandle = sub && from ? handle(from.slice(0, 3)) : edge.sourceHandle;
+    return { ...edge, sourceHandle, style: { '--type-color': `var(--type-${kind(port) || 'any'}, var(--type-any))` },
       className: edge.className + (target?.kind === 'step' && target.record?.state === 'running' ? ' running' : '')
         + (source?.record?.state === 'done' ? ' settled' : '') };
   }) };

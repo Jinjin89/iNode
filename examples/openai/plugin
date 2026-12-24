@@ -1,5 +1,7 @@
 name: openai
-version: "1"
-doc: Use an OpenAI model as the model of an agent
+version: "2"
+doc: Ask an OpenAI model (openai.ask), use it in an agent (openai.chat), or summarize a web page (openai.summarize_page).
 accesses:
-  - Sends the messages and tool descriptions it is given, with your API key, to the address in its url input (api.openai.com unless changed).
+  - Runs Python 3 scripts to call the configured OpenAI endpoint URL.
+  - Fetches the given web page URL in openai.summarize_page.
+  - Sends the prompt, page text, instructions, messages and tool descriptions it is given, with your API key, to the address in its url or api_url input (api.openai.com unless changed).

@@ -159,6 +159,23 @@ nav { display: flex; gap: var(--space-2); }
 .step.closed .port > :is(label, span):not(.value-preview) { max-width: 48%; margin: 0; flex: 0 0 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .step.closed .output > span { order: 2; }
 .step.closed .output .value-preview { text-align: right; }
+.step.closed .sub-port { justify-content: flex-end; color: var(--muted); }
+.step.closed .sub-port > span { font-weight: normal; font-size: var(--text-sm); }
+.sub-port > .react-flow__handle { width: 12px; height: 12px; right: -6px; }
+.step.open > header > strong { flex: 1; min-width: 0; }
+.step.open > header > button.run-part { flex: 0 0 auto; padding: 2px 6px; font-size: var(--text-sm); white-space: nowrap; }
+.manage-secrets { padding: 2px 0; font-size: var(--text-sm); color: var(--muted); }
+.step-result-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); margin-bottom: var(--space-2); }
+.step-result-head h3 { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.step-result-meta { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); margin-bottom: var(--space-1); }
+.stale-badge { padding: 2px var(--space-2); border-radius: var(--radius-sm); background: var(--warning-soft); color: var(--warning); font-size: var(--text-sm); }
+.step-result-actions { margin-top: var(--space-4); }
+.extract-section { margin: var(--space-4) 0; }
+.extract-section h4 { margin: 0 0 var(--space-2); font-size: var(--text-sm); color: var(--muted); }
+.extract-option { display: flex; align-items: flex-start; gap: var(--space-2); padding: var(--space-1) 0; cursor: pointer; }
+.extract-option input[type=checkbox] { width: 16px; height: 16px; margin: 2px 0 0; flex: 0 0 auto; }
+.extract-option span { min-width: 0; }
+.extract-option strong { font-size: var(--text-sm); font-weight: 550; }
 .step.closed .outputs { border-top: 0; border-radius: 0; }
 .step.closed .outputs .port:first-child { border-top: var(--card-border) solid var(--border); }
 .step.closed .field { min-height: 0; height: var(--card-row); flex-wrap: nowrap; }
@@ -187,6 +204,8 @@ nav { display: flex; gap: var(--space-2); }
 .step.open .field-entry > :is(.field, .box, .field-fields) > .react-flow__handle { left: calc(-1 * var(--card-padding) - var(--card-socket) / 2); }
 .step.open .output > .react-flow__handle { right: calc(-1 * var(--card-padding) - var(--card-socket) / 2); }
 .step.open .port { padding: var(--space-2) 0; }
+.step.open .sub-port { padding: var(--space-1) 0 var(--space-1) var(--space-4); }
+.step.open .sub-port > .react-flow__handle { right: calc(-1 * var(--card-padding) - 6px); }
 .step.open .outputs { margin-top: var(--space-3); }
 .step.open .outputs .row { margin-bottom: var(--space-2); }
 .step.open .port > label > input { width: 70%; }
@@ -280,7 +299,13 @@ nav { display: flex; gap: var(--space-2); }
 .report summary { cursor: pointer; color: var(--success); }
 .report.has-problem summary { color: var(--danger); }
 .notice { padding: var(--space-3) var(--space-6); background: var(--danger-soft); display: flex; justify-content: space-between; align-items: center; }
+.notice.disk-change { background: var(--warning-soft); color: var(--ink); border-bottom: 1px solid var(--border); }
 .notice button { margin-left: var(--space-4); }
+.diagnostic-action { padding: 0 var(--space-2); margin-left: var(--space-2); font-size: var(--text-sm); color: var(--accent-solid); text-decoration: underline; }
+.empty-outputs { margin: var(--space-2) 0 0; color: var(--muted); font-size: var(--text-sm); }
+.available-plugins { margin-top: var(--space-8); }
+.available-plugins .form-heading input { width: 280px; }
+.origin-badge { display: inline-block; margin-left: var(--space-2); padding: 1px var(--space-2); border-radius: var(--radius-sm); background: var(--surface-hover); color: var(--muted); font-size: 12px; font-weight: 500; }
 .row { display: flex; gap: var(--space-2); align-items: center; }
 .row input { flex: 1; min-width: 0; }
 .state { padding: var(--space-1) var(--space-2); background: var(--surface-hover); border-radius: var(--radius-sm); font-size: var(--text-sm); }

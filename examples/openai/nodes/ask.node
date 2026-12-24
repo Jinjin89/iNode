@@ -1,0 +1,10 @@
+doc: Ask an OpenAI model a prompt and get text back.
+no_outside_effect: true
+inputs:
+  key: secret
+  prompt: text
+  instructions: {type: text, optional: true}
+  model: {type: text, default: gpt-4.1-mini}
+  url: {type: text, default: "https://api.openai.com/v1/responses"}
+outputs: {text: text}
+run: [python3, chat.py]

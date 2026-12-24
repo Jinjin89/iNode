@@ -39,7 +39,7 @@ Types are names, checked when connecting:
 | `list of T`, `object{name: T, …}` | A list with its item type; an object with named fields. Plain `list` and `object` leave the contents unstated. |
 | `file` | Immutable stored bytes, identified by SHA-256, labelled with a name and byte size: `{"$file":"sha256:…","name":"video.mp4","size":1234}`. A file input accepts a path, typed or arriving through an unchecked text connection; bytes are stored on acceptance or arrival. |
 | `secret` | The name of a stored secret. |
-| `node(T) gives U`, `node() gives U` | A node to be called by the receiver: the type of its one open input, if it has one, and of its single output. |
+| `node(T) gives U`, `node() gives U` | A node to be called by the receiver: its open inputs (none, one, or several packed as `object{…}`) and outputs (one, or several packed as `object{…}`). |
 | plugin-named handles | A live object such as a loaded model. Only nodes of the plugin that created it can operate on it, and it lives as long as that plugin's process. |
 
 - A capital letter in a description (`T`, `U`) stands for "the same type wherever this letter appears" in that one use of the node.
@@ -54,7 +54,7 @@ A workflow is a node made of steps, with required or defaulted inputs. Step inpu
 
 In a file, a node in a box is written like a step: `{use: …, in: {…}}`, or just its name. `use` is a node's name or a workflow written in place. `in` fills some of its inputs; a reference there is read once per run of the enclosing workflow, before the box's owner starts, and is drawn as entering the box. Steps inside a box see only the box's own inputs and steps, so everything that comes from outside enters this way.
 
-A node passed this way has at most one open input and exactly one output. A node that needs several values takes one object, and one that returns several things exposes one object. The standard control nodes:
+A node passed this way has at least one output and any number of open inputs. Single ports pass directly; multiple open inputs or outputs pack automatically into `object{…}`. The standard control nodes:
 
 | Node | Contract |
 |---|---|
@@ -63,7 +63,7 @@ A node passed this way has at most one open input and exactly one output. A node
 | `repeat(start: T, do: node(T) gives object{state: T, done: bool}, max: number)` | Calls `do` with the state until `done`. `result: T`, the final state. Reaching `max` calls without `done` fails. Covers paging and polling. |
 | `retry(do: node() gives T, times: number)` | Calls `do` up to `times` times in total until it succeeds. `result: T`. Accepts only nodes with no outside effect. |
 | `try(do: node() gives T, on_error: node(error: object) gives T)` | Calls `on_error` with the failed step's name and message when `do` fails. `result: T`. |
-| `agent(goal: text, model: node(object) gives object{text: text, calls: list of object}, tools: list of node(any) gives any, max: number)` | Calls `model` with `{messages, tools}` until a reply has no calls, executing requested tools sequentially as child runs and reporting tool failures to the model. `result: text`. A tool's name, description and open input define it; tools take one plain-data input and return one output. The model chooses outside effects without approval. Reaching `max` model calls fails. |
+| `agent(goal: text, model: node(object) gives object{text: text, calls: list of object}, tools: list of node(any) gives any = [], instructions?: text, max: number)` | Calls `model` with `{messages, tools}` (prepending a `system` message when `instructions` is non-empty) until a reply has no calls, executing requested tools sequentially as child runs and reporting tool failures to the model. `result: text`. A tool's name, description and open inputs define it; tools take zero, one, or several plain-data inputs and return one or more outputs. The model chooses outside effects without approval. Reaching `max` model calls fails. |
 
 A step can also list other steps in `after`. It then waits for them to succeed without using their outputs. The frontend draws this as its own kind of line. It orders side effects; it does not undo or clean up anything on failure.
 
@@ -76,6 +76,8 @@ A step can also list other steps in `after`. It then waits for them to succeed w
 5. Every run records what each step received and returned, and the workflow as it was. Records are for inspection.
 
 **Run again** always starts a fresh run. Nothing is reused or recovered automatically. If the backend stops during a run, the run is marked interrupted with outcome unknown and is never replayed by itself.
+
+**Run to here** (`run --to <step>`) starts a fresh run of one step and its upstream dependencies, ignoring every step outside that chain; the browser shows results inline on the editing canvas and the command line prints the step's outputs as JSON.
 
 **Run from here** explicitly reuses past results to change a late step without redoing earlier work. From a finished run, it starts a fresh run of the selected step and everything downstream using the currently saved workflow; nothing else runs. Values needed from elsewhere, including for workflow outputs, are copied from the displayed run, labelled with source and age, and previewed. It refuses with reasons if a needed value lacks a completed producer, an `after` crosses into the selection, or a supplying step would now have a different node, filled inputs or saved workflow. Upstream node code changes are not detected. It works within one workflow, not within a past `map` iteration.
 
@@ -95,7 +97,7 @@ Trigger definitions are plain files beside the workflows. Whether a trigger is o
 
 ## Using it
 
-One backend runs per project folder. Browser and command line share capabilities and checks; page, help, stop and plugin status answer during startup, while other work waits for the catalog.
+One backend runs per project folder. Browser and command line share capabilities and checks; page, help, stop, search and plugin status answer during startup, while other work waits for the catalog.
 
 - The frontend is the main way to build. It is generated from node descriptions, so plugins ship no frontend code. An input becomes a field (including file paths), a secret picker, a socket, or a box, by its type.
 - The command line runs nodes, shows runs, and manages triggers and plugins. Workflows are short text files that can be read and edited by hand; that is the advanced route, and the route an AI agent takes, leaving the page for viewing.
@@ -103,7 +105,7 @@ One backend runs per project folder. Browser and command line share capabilities
 
 ## Plugins
 
-A plugin is a folder of `.node` files and a `plugin` manifest naming its version, description, claimed access, optional setup/program and secret bindings. Programs follow the argument rules below, run from their installed folder with a limited environment, and are disclosed before installation.
+A plugin is a folder of `.flow` workflows and `nodes/*.node` files with a `plugin` manifest naming its version, description, claimed access, optional setup/program and secret bindings. Programs follow the argument rules below, run from their installed folder with a limited environment, and are disclosed before installation.
 
 Each plugin can keep one program, started on installation and alongside others at backend startup until removal, replacement or shutdown. It shows `starting` until it describes its nodes or fails. Described ordinary nodes join file nodes as `plugin.name`, using the same ports and effect mark, without a `run` field.
 
@@ -117,15 +119,15 @@ Run replies may return paths to closed files inside their private folder or stor
 
 Exit or unreadable stdout fails pending runs with outcome unknown and makes checks report the plugin unavailable with its reason. Add again to recover; nothing is replayed automatically. Callbacks, child calls, shared state, live handles and plugin triggers remain unbuilt.
 
-- **Discover:** an index of names and URLs, without a hosted service.
+- **Discover:** `search` lists local plugin folders in the project and built-in offline starters (such as `starter:openai`), without a hosted service.
 - **Install:** explicitly confirm claimed access; plugins are trusted code, not enforced permissions. Sources can be names, git URLs or local folders. Add again replaces the plugin; separate processes and environments isolate dependencies.
 - **Use:** projects list plugins and versions; opening reports missing ones without installing.
 
 **Adapters**, in order of value. MCP and OpenAPI project schemas into named ports, without full source-schema validation:
 
 1. **Command-line tools.** A `.node` file binds arguments, flags, streams, environment and files without a shell.
-2. **MCP servers.** Paste a server command to install its tools as ordinary nodes. Add again rediscovers them; replies contain data and stored media.
-3. **OpenAPI.** Paste a version 3 document's file or URL to install its API operations. Replies contain status, data or files; HTTP errors fail runs, and only GET/HEAD are marked without outside effect.
+2. **MCP servers.** Paste a server command to install its tools as ordinary nodes using a portable manifest. Add again rediscovers them; replies lift text into `result.text` alongside `response` and stored `files`.
+3. **OpenAPI.** Paste a version 3 document's file or URL to install its API operations using a portable manifest (project-relative paths stay valid when the folder moves). Replies project agreeing 2xx JSON response schemas onto `result.body` alongside `status` and `files`; HTTP errors fail runs, and only GET/HEAD are marked without outside effect.
 4. **Library functions.** Signature to ports, as scaffolding for functions that already fit.
 5. **ComfyUI.** One node submits a whole graph to a ComfyUI server and returns files; hosting individual nodes is not planned.
 6. **n8n nodes.** Not adapted because its item runtime and credentials do not fit; use OpenAPI/MCP instead.
@@ -200,6 +202,7 @@ These are deliberate. Each keeps the model small.
 | Coordinating state shared between workflows | Only runs of one trigger are kept from overlapping. Plugins that keep state guard it themselves. |
 | Formulas inside references | References select data by path only; computation is a node. |
 | Enforced limits on what a plugin can do | Plugins are trusted code; install only what you trust. |
+| Plugin management through symbolic links at `.inode` or `.inode/plugins` | Keep both as real folders in the project. Project watch skips linked folders. |
 | Full MCP conformance | Only plain local stdio tools, keeping the adapter small; file arguments follow the server's JSON contract. Richer protocol features and embedded apps are not supported. |
 | Full OpenAPI coverage | JSON bodies, local schema references and bearer/basic or header/query API keys only; response headers are not returned. Workflows provide paging, polling and sign-in rather than hiding them in the adapter. |
 | A full AI agent | `agent` is a text/tool loop, not a conversation service: no streaming, files to the model or memory between runs. |

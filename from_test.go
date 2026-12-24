@@ -51,7 +51,7 @@ func TestRunFromHere(t *testing.T) {
 	p := fromProject(t)
 	client := runningBackend(t, p.dir)
 	var first string
-	json.Unmarshal(request(t, client, "run", "chain", Values{}, "")[0], &first)
+	json.Unmarshal(request(t, client, "run", "chain", Values{}, "", "")[0], &first)
 	request(t, client, "runs follow", first)
 	writeFiles(t, p.dir, map[string]string{"chain.flow": strings.Replace(fromFlow, "a: =a.value, b: 1", "a: =a.value, b: 10", 1)})
 	var preview RunFrom

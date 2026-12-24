@@ -22,7 +22,12 @@ import (
 	"inode"
 )
 
-const usage = "usage: inode run <node> key=value ... | nodes | show <node> | check <workflow or JSON> | save <workflow> <version> <JSON> | runs [show|stop|follow|again <id>] | runs from <id> <step> [--start] | trigger add <kind> key=value ... run=<node> key=value ... | trigger list/on/off/remove/clear [name] | secret set <name> (prompt or stdin; one trailing line ending removed) | secret list | secret remove <name> | add <plugin source or its answers as JSON> | remove <plugin> | plugins [inspect <plugin source>] | start | stop | help | skill (the guide for AI agents) | version"
+const usage = "usage: inode run [--to <step>] <node> key=value ... | extract <workflow> --steps s1,s2 [--inputs step.port,...] [--outputs step.port,...] [--save <name>] | nodes | show <node> | check <workflow or JSON> | save <workflow> <version> <JSON> | runs [show|stop|follow|again <id>] | runs from <id> <step> [--start] | trigger add <kind> key=value ... run=<node> key=value ... | trigger list/on/off/remove/clear [name] | secret set <name> (prompt or stdin; one trailing line ending removed) | secret list | secret remove <name> | search [query] | watch | add <plugin source or its answers as JSON> | remove <plugin> | plugins [inspect <plugin source>] | start | stop | help | skill (the guide for AI agents) | version"
+
+var (
+	stdinReader     io.Reader
+	stdinIsTerminal = func() bool { return term.IsTerminal(int(os.Stdin.Fd())) }
+)
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -56,7 +61,7 @@ func command(ctx context.Context, args []string, out, diagnostic io.Writer) erro
 		}
 	}
 	operation, rest := args[0], args[1:]
-	if len(rest) > 0 {
+	if len(rest) > 0 && operation != "run" {
 		if _, exists := inode.OperationArgs(operation + " " + rest[0]); exists {
 			operation, rest = operation+" "+rest[0], rest[1:]
 		}
@@ -68,15 +73,18 @@ func command(ctx context.Context, args []string, out, diagnostic io.Writer) erro
 	if operation == "start" && len(rest) == 0 {
 		exists = true
 	}
-	commands := map[string]func(context.Context, *inode.Client, []string, io.Writer, io.Writer) error{"run": run, "trigger add": addTrigger}
+	commands := map[string]func(context.Context, *inode.Client, []string, io.Writer, io.Writer) error{"run": run, "extract": extract, "trigger add": addTrigger}
 	arguments := make([]any, len(rest))
 	for i, value := range rest {
 		arguments[i] = value
-		if commands[operation] == nil && (strings.HasPrefix(value, "{") || strings.HasPrefix(value, "[")) {
+		if commands[operation] == nil && operation != "search" && (strings.HasPrefix(value, "{") || strings.HasPrefix(value, "[")) {
 			if err := json.Unmarshal([]byte(value), &arguments[i]); err != nil {
 				return err
 			}
 		}
+	}
+	if operation == "search" && len(rest) == 0 {
+		arguments = []any{""}
 	}
 	startFrom := false
 	if operation == "runs from" {
@@ -88,6 +96,16 @@ func command(ctx context.Context, args []string, out, diagnostic io.Writer) erro
 	}
 	if !exists || commands[operation] != nil && len(rest) < 1 || commands[operation] == nil && len(arguments) != n {
 		return fmt.Errorf("%s", usage)
+	}
+	if operation == "run" {
+		if _, _, _, err := parseRunArgs(rest); err != nil {
+			return err
+		}
+	}
+	if operation == "extract" {
+		if _, _, _, _, _, err := parseExtractArgs(rest); err != nil {
+			return err
+		}
 	}
 	client, started, err := inode.Connect(ctx, ".", operation != "stop")
 	if err != nil {
@@ -154,8 +172,9 @@ func command(ctx context.Context, args []string, out, diagnostic io.Writer) erro
 	err = client.Call(ctx, operation, arguments, func(data json.RawMessage) error {
 		columns := map[string][]func(any) any{
 			"nodes":        {field("name"), field("doc")},
-			"runs":         {field("id"), field("node"), field("state"), startedBy},
-			"plugins":      {field("name"), field("version"), field("state"), field("source"), field("error")},
+			"runs":         {field("id"), runNode, field("state"), startedBy},
+			"plugins":      {cleanField("name"), cleanField("version"), field("state"), cleanField("source"), cleanField("error")},
+			"search":       {cleanField("name"), cleanField("origin"), searchInstalled, cleanField("source"), cleanField("doc")},
 			"trigger list": {field("name"), triggerInstruction, field("state"), runField("current"), field("waiting"), runField("last"), runField("last_failure"), field("error")},
 			"secret list":  {func(row any) any { return row }},
 		}[operation]
@@ -207,7 +226,7 @@ func command(ctx context.Context, args []string, out, diagnostic io.Writer) erro
 			fmt.Fprintf(diagnostic, "Start with: inode runs from %s %s --start\n", preview.Source.Run, preview.Source.Step)
 		}
 		encoder := json.NewEncoder(out)
-		if operation != "runs follow" {
+		if operation != "runs follow" && operation != "watch" {
 			encoder.SetIndent("", "  ")
 		}
 		return encoder.Encode(data)
@@ -219,20 +238,39 @@ func command(ctx context.Context, args []string, out, diagnostic io.Writer) erro
 }
 
 func confirmPlugin(ctx context.Context, client *inode.Client, source any, out, diagnostic io.Writer) (any, error) {
-	reader := bufio.NewScanner(os.Stdin)
-	ask := func(label string, value any) string {
-		if value != nil {
-			label += fmt.Sprintf(" [%v]", value)
+	in := stdinReader
+	if in == nil {
+		in = os.Stdin
+	}
+	reader := bufio.NewReader(in)
+	var readErr error
+	readLine := func() (string, bool) {
+		line, err := reader.ReadString('\n')
+		if err != nil && err != io.EOF {
+			readErr = err
+			return "", false
 		}
-		fmt.Fprint(diagnostic, label+": ")
-		if !reader.Scan() {
+		if err == io.EOF && line == "" {
+			return "", false
+		}
+		return strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r"), true
+	}
+	ask := func(label string, value any) string {
+		display := inode.SanitizeTerminal(label)
+		if value != nil {
+			display += fmt.Sprintf(" [%s]", inode.SanitizeTerminal(fmt.Sprint(value)))
+		}
+		fmt.Fprint(diagnostic, display+": ")
+		text, ok := readLine()
+		if !ok {
 			return ""
 		}
-		if reader.Text() == "" && value != nil {
+		if text == "" && value != nil {
 			return fmt.Sprint(value)
 		}
-		return strings.TrimSpace(reader.Text())
+		return strings.TrimSpace(text)
 	}
+	origSource, _ := source.(string)
 	answered := map[string]bool{}
 	for {
 		var plugin inode.Plugin
@@ -240,7 +278,55 @@ func confirmPlugin(ctx context.Context, client *inode.Client, source any, out, d
 			return nil, err
 		}
 		prepared := plugin.Preparation
+		shownSource := origSource
+		if prepared == nil && plugin.Source != "" {
+			shownSource = plugin.Source
+		} else if shownSource == "" {
+			shownSource = plugin.Source
+		}
+		if !stdinIsTerminal() {
+			inspectCmd := inode.CommandText([]any{"inode", "plugins", "inspect", shownSource})
+			if prepared == nil {
+				explicit, _ := json.Marshal(inode.Values{"source": shownSource, "kind": "plugin"})
+				addCmd := inode.CommandText([]any{"inode", "add", string(explicit)})
+				return nil, fmt.Errorf("confirm %s on a terminal, or after reviewing `%s` run `%s`",
+					inode.SanitizeTerminal(shownSource), inode.SanitizeTerminal(inspectCmd), inode.SanitizeTerminal(addCmd))
+			}
+			if plugin.Error != "" {
+				return nil, fmt.Errorf("%s", plugin.Error)
+			}
+			return nil, fmt.Errorf("confirm %s on a terminal, or after reviewing `%s` pass the reviewed JSON answers object to `inode add '<json>'`",
+				inode.SanitizeTerminal(shownSource), inode.SanitizeTerminal(inspectCmd))
+		}
 		if prepared == nil {
+			fmt.Fprintf(out, "%s\t%s\n", inode.SanitizeTerminal(plugin.Name), inode.SanitizeTerminal(plugin.Version))
+			if shownSource != "" {
+				fmt.Fprintln(out, "Source:", inode.SanitizeTerminal(shownSource))
+			}
+			fmt.Fprintln(out, inode.SanitizeTerminal(plugin.Doc))
+			if len(plugin.Accesses) > 0 {
+				fmt.Fprintln(out, "Accesses:")
+				for _, access := range plugin.Accesses {
+					fmt.Fprintln(out, "-", inode.SanitizeTerminal(access))
+				}
+			}
+			if plugin.Setup != nil {
+				fmt.Fprintln(out, "Setup:", inode.SanitizeTerminal(formatCommand(plugin.Setup)))
+			}
+			if plugin.Process != nil {
+				fmt.Fprintln(out, "Program:", inode.SanitizeTerminal(formatCommand(plugin.Process)))
+			}
+			if len(plugin.Env) > 0 {
+				fmt.Fprintln(out, "Env:")
+				for _, key := range slices.Sorted(maps.Keys(plugin.Env)) {
+					fmt.Fprintf(out, "- %s from secret %s\n", inode.SanitizeTerminal(key), inode.SanitizeTerminal(plugin.Env[key]))
+				}
+			}
+			fmt.Fprintln(out, "Replacing a plugin stops its running process and calls.")
+			if answer := ask("Install plugin? [y/N]", nil); answer != "y" && answer != "yes" {
+				fmt.Fprintln(diagnostic, "not installed")
+				return nil, readErr
+			}
 			break
 		}
 		if plugin.Error != "" {
@@ -248,12 +334,17 @@ func confirmPlugin(ctx context.Context, client *inode.Client, source any, out, d
 		}
 		fields := slices.DeleteFunc(slices.Clone(prepared.Editable), func(field inode.Editable) bool { return answered[field.Name] })
 		if len(fields) == 0 {
-			fmt.Fprintln(out, "Program:", inode.CommandText(plugin.Process.([]any)), "\nWorking folder:", prepared.WorkingDir)
-			data, _ := json.MarshalIndent(prepared.Manifest, "", "  ")
+			proc, ok := plugin.Process.([]any)
+			if !ok {
+				return nil, fmt.Errorf("plugin inspection did not supply a valid program command")
+			}
+			fmt.Fprintln(out, "Program:", inode.SanitizeTerminal(inode.CommandText(proc)), "\nWorking folder:", inode.SanitizeTerminal(prepared.WorkingDir))
+			data, _ := json.MarshalIndent(sanitizeJSON(prepared.Manifest), "", "  ")
 			fmt.Fprintln(out, string(data))
+			fmt.Fprintln(out, "Replacing a plugin stops its running process and calls.")
 			if answer := ask("Install plugin? [y/N]", nil); answer != "y" && answer != "yes" {
 				fmt.Fprintln(diagnostic, "not installed")
-				return nil, reader.Err()
+				return nil, readErr
 			}
 			break
 		}
@@ -266,7 +357,11 @@ func confirmPlugin(ctx context.Context, client *inode.Client, source any, out, d
 				if err := client.Call(ctx, "secret list", nil, func(data json.RawMessage) error { return json.Unmarshal(data, &names) }); err != nil {
 					return nil, err
 				}
-				fmt.Fprintln(diagnostic, "Stored secrets:", strings.Join(names, ", "))
+				safeNames := make([]string, len(names))
+				for i, name := range names {
+					safeNames[i] = inode.SanitizeTerminal(name)
+				}
+				fmt.Fprintln(diagnostic, "Stored secrets:", strings.Join(safeNames, ", "))
 				bindings, _ := field.Value.(map[string]any)
 				if bindings == nil {
 					bindings = map[string]any{}
@@ -291,7 +386,7 @@ func confirmPlugin(ctx context.Context, client *inode.Client, source any, out, d
 				request[field.Name] = bindings
 			default:
 				for _, key := range slices.Sorted(maps.Keys(field.Choices)) {
-					fmt.Fprintf(diagnostic, "%s: %s\n", key, field.Choices[key])
+					fmt.Fprintf(diagnostic, "%s: %s\n", inode.SanitizeTerminal(key), inode.SanitizeTerminal(field.Choices[key]))
 				}
 				value := ask(field.Label, field.Value)
 				if value != "" {
@@ -309,6 +404,58 @@ func confirmPlugin(ctx context.Context, client *inode.Client, source any, out, d
 
 func field(name string) func(any) any {
 	return func(row any) any { return row.(inode.Values)[name] }
+}
+
+func cleanField(name string) func(any) any {
+	return func(row any) any {
+		value := field(name)(row)
+		if value == nil {
+			return ""
+		}
+		return inode.SanitizeTerminal(fmt.Sprint(value))
+	}
+}
+
+func sanitizeJSON(value any) any {
+	switch v := value.(type) {
+	case string:
+		return inode.SanitizeTerminal(v)
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = sanitizeJSON(item)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for key, item := range v {
+			out[inode.SanitizeTerminal(key)] = sanitizeJSON(item)
+		}
+		return out
+	}
+	return value
+}
+
+func searchInstalled(row any) any {
+	if installed, _ := field("installed")(row).(bool); installed {
+		return "installed"
+	}
+	return ""
+}
+
+func formatCommand(value any) string {
+	if list, ok := value.([]any); ok {
+		return inode.CommandText(list)
+	}
+	return fmt.Sprint(value)
+}
+
+func runNode(row any) any {
+	node := field("node")(row)
+	if step, ok := field("step")(row).(string); ok && step != "" {
+		return fmt.Sprintf("%s · %s", node, step)
+	}
+	return node
 }
 
 func startedBy(row any) any {
@@ -356,12 +503,41 @@ func triggerInstruction(row any) any {
 	return strings.Join(append(parts, "->", node), " ")
 }
 
-func readInputs(ctx context.Context, client *inode.Client, name string, args []string) (inode.Values, error) {
+func lookupPorts(ctx context.Context, client *inode.Client, name string, partial bool) (map[string]any, error) {
 	var node inode.Values
-	if err := client.Call(ctx, "show", []any{name}, func(data json.RawMessage) error { return json.Unmarshal(data, &node) }); err != nil {
+	err := client.Call(ctx, "show", []any{name}, func(data json.RawMessage) error { return json.Unmarshal(data, &node) })
+	if err == nil {
+		ports, _ := node["inputs"].(map[string]any)
+		return ports, nil
+	}
+	if !partial {
 		return nil, err
 	}
-	ports, _ := node["inputs"].(map[string]any)
+	var nodes []inode.Values
+	if nodesErr := client.Call(ctx, "nodes", nil, func(data json.RawMessage) error { return json.Unmarshal(data, &nodes) }); nodesErr == nil {
+		target := strings.TrimSuffix(name, ".flow")
+		for _, entry := range nodes {
+			if entry["name"] == target {
+				ports, _ := entry["inputs"].(map[string]any)
+				return ports, nil
+			}
+		}
+	}
+	return nil, err
+}
+
+func readInputs(ctx context.Context, client *inode.Client, name string, args []string) (inode.Values, error) {
+	return readNodeInputs(ctx, client, name, args, false)
+}
+
+func readNodeInputs(ctx context.Context, client *inode.Client, name string, args []string, partial bool) (inode.Values, error) {
+	if partial && len(args) == 0 {
+		return inode.Values{}, nil
+	}
+	ports, err := lookupPorts(ctx, client, name, partial)
+	if err != nil {
+		return nil, err
+	}
 	inputs := inode.Values{}
 	for _, arg := range args {
 		key, raw, found := strings.Cut(arg, "=")
@@ -389,6 +565,182 @@ func readInputs(ctx context.Context, client *inode.Client, name string, args []s
 	return inputs, nil
 }
 
+func parseRunArgs(args []string) (node, step string, inputs []string, err error) {
+	hasTo := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--to" || strings.HasPrefix(arg, "--to=") {
+			if hasTo {
+				return "", "", nil, fmt.Errorf("--to is repeated; supply it once")
+			}
+			hasTo = true
+			if value, ok := strings.CutPrefix(arg, "--to="); ok {
+				step = value
+			} else if i+1 < len(args) {
+				i++
+				step = args[i]
+			}
+			if step == "" || strings.HasPrefix(step, "--") {
+				return "", "", nil, fmt.Errorf("--to needs a step name")
+			}
+			continue
+		}
+		if node == "" {
+			node = arg
+		} else {
+			inputs = append(inputs, arg)
+		}
+	}
+	if node == "" {
+		return "", "", nil, fmt.Errorf("%s", usage)
+	}
+	return node, step, inputs, nil
+}
+
+func parseExtractArgs(args []string) (workflow string, steps, inputs, outputs []string, save string, err error) {
+	inputs, outputs = []string{}, []string{}
+	seen := map[string]bool{}
+	splitList := func(flag, value string) ([]string, error) {
+		if value == "" {
+			return nil, fmt.Errorf("%s needs a comma-separated list", flag)
+		}
+		parts := strings.Split(value, ",")
+		items := make([]string, 0, len(parts))
+		for _, part := range parts {
+			item := strings.TrimSpace(part)
+			if item == "" {
+				return nil, fmt.Errorf("%s has an empty item", flag)
+			}
+			items = append(items, item)
+		}
+		return items, nil
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if !strings.HasPrefix(arg, "-") {
+			if workflow != "" {
+				return "", nil, nil, nil, "", fmt.Errorf("%s", usage)
+			}
+			workflow = arg
+			continue
+		}
+		flag, value, hasEq := strings.Cut(arg, "=")
+		switch flag {
+		case "--steps", "--inputs", "--outputs", "--save":
+		default:
+			return "", nil, nil, nil, "", fmt.Errorf("unknown flag %q; %s", flag, usage)
+		}
+		if seen[flag] {
+			return "", nil, nil, nil, "", fmt.Errorf("%s is repeated; supply it once", flag)
+		}
+		seen[flag] = true
+		if !hasEq {
+			if i+1 >= len(args) {
+				return "", nil, nil, nil, "", fmt.Errorf("%s needs a value", flag)
+			}
+			i++
+			value = args[i]
+		}
+		if strings.HasPrefix(value, "--") {
+			return "", nil, nil, nil, "", fmt.Errorf("%s needs a value", flag)
+		}
+		switch flag {
+		case "--steps":
+			if steps, err = splitList(flag, value); err != nil {
+				return "", nil, nil, nil, "", err
+			}
+		case "--inputs":
+			if inputs, err = splitList(flag, value); err != nil {
+				return "", nil, nil, nil, "", err
+			}
+		case "--outputs":
+			if outputs, err = splitList(flag, value); err != nil {
+				return "", nil, nil, nil, "", err
+			}
+		case "--save":
+			if value == "" {
+				return "", nil, nil, nil, "", fmt.Errorf("--save needs a name")
+			}
+			save = value
+		}
+	}
+	if workflow == "" {
+		return "", nil, nil, nil, "", fmt.Errorf("%s", usage)
+	}
+	if len(steps) == 0 {
+		return "", nil, nil, nil, "", fmt.Errorf("extract needs --steps s1,s2")
+	}
+	return workflow, steps, inputs, outputs, save, nil
+}
+
+func extract(ctx context.Context, client *inode.Client, args []string, out, _ io.Writer) error {
+	workflow, steps, inputs, outputs, save, err := parseExtractArgs(args)
+	if err != nil {
+		return err
+	}
+	var use any = workflow
+	if strings.HasPrefix(workflow, "{") {
+		if err := json.Unmarshal([]byte(workflow), &use); err != nil {
+			return err
+		}
+	}
+	var raw json.RawMessage
+	if err := client.Call(ctx, "extract", []any{use, steps, inputs, outputs}, func(data json.RawMessage) error {
+		raw = slices.Clone(data)
+		return nil
+	}); err != nil {
+		return err
+	}
+	encoder := json.NewEncoder(out)
+	encoder.SetIndent("", "  ")
+	if save == "" {
+		return encoder.Encode(raw)
+	}
+	var result struct {
+		Inner json.RawMessage `json:"inner"`
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return err
+	}
+	if len(result.Inner) == 0 || string(result.Inner) == "null" {
+		return fmt.Errorf("extract returned no inner workflow to save")
+	}
+	var inner any
+	if err := json.Unmarshal(result.Inner, &inner); err != nil {
+		return err
+	}
+	var saved json.RawMessage
+	if err := client.Call(ctx, "save", []any{save, "", inner}, func(data json.RawMessage) error {
+		saved = slices.Clone(data)
+		return nil
+	}); err != nil {
+		return err
+	}
+	var savedObj struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(saved, &savedObj); err != nil {
+		return err
+	}
+	var extractedObj map[string]any
+	if err := json.Unmarshal(raw, &extractedObj); err != nil {
+		return err
+	}
+	if name, _ := extractedObj["name"].(string); name != "" && savedObj.Name != "" {
+		if wf, ok := extractedObj["workflow"].(map[string]any); ok {
+			if stepsMap, ok := wf["steps"].(map[string]any); ok {
+				if stepObj, ok := stepsMap[name].(map[string]any); ok {
+					stepObj["use"] = savedObj.Name
+				}
+			}
+		}
+	}
+	return encoder.Encode(struct {
+		Saved     json.RawMessage `json:"saved"`
+		Extracted map[string]any  `json:"extracted"`
+	}{Saved: saved, Extracted: extractedObj})
+}
+
 func addTrigger(ctx context.Context, client *inode.Client, args []string, out, _ io.Writer) error {
 	i := slices.IndexFunc(args, func(arg string) bool { return strings.HasPrefix(arg, "run=") })
 	if i < 1 {
@@ -411,13 +763,21 @@ func addTrigger(ctx context.Context, client *inode.Client, args []string, out, _
 }
 
 func run(ctx context.Context, client *inode.Client, args []string, out, diagnostic io.Writer) error {
-	inputs, err := readInputs(ctx, client, args[0], args[1:])
+	node, step, inputArgs, err := parseRunArgs(args)
 	if err != nil {
 		return err
 	}
+	inputs, err := readNodeInputs(ctx, client, node, inputArgs, step != "")
+	if err != nil {
+		return err
+	}
+	op, callArgs := "run", []any{node, inputs, "", ""}
+	if step != "" {
+		op, callArgs = "run part", []any{node, step, inputs, "", ""}
+	}
 	var id string
 	// Keep the acknowledgement so an interrupt can stop the accepted run.
-	if err := client.Call(context.WithoutCancel(ctx), "run", []any{args[0], inputs, ""}, func(data json.RawMessage) error { return json.Unmarshal(data, &id) }); err != nil {
+	if err := client.Call(context.WithoutCancel(ctx), op, callArgs, func(data json.RawMessage) error { return json.Unmarshal(data, &id) }); err != nil {
 		return err
 	}
 	var record inode.Record

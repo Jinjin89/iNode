@@ -12,9 +12,11 @@ Everything is a **node**: named typed inputs, one job, named typed outputs. A **
 1. **Find nodes.** `inode nodes` lists name and description; `inode show <node>` gives exact inputs, outputs and types as JSON. Read `show` for every node before using it; do not guess port names.
 2. **No node does the job?** Wrap a program as a `.node`, or add a plugin for a service or tool (both below). Computation is always a node: references select data and cannot calculate.
 3. **Write `name.flow`.** A new or edited workflow file, or `.node` file in `nodes/`, is live at once; nothing restarts. Trigger and plugin files are applied as described below.
-4. **`inode check name`**, fix every problem, then **`inode run name key=value …`**.
+4. **`inode check name`**, fix every problem, then **`inode run name key=value …`** (or **`inode run name --to <step> key=value …`** to run only through one step and its upstream dependencies, ignoring unrelated downstream steps). Use **`inode extract <workflow> --steps s1,s2 [--inputs step.port,…] [--outputs step.port,…] [--save <name>]`** to turn steps into an inline or saved node.
 5. **On failure**, read `inode runs show <id>`, fix the file and run again. `inode runs follow <id>` watches a run that is still going and `inode runs stop <id>` stops it. To keep finished expensive steps, `inode runs from <id> <step>` previews running that step and the steps that depend on it with the earlier results, and `--start` starts it. It refuses, with the reason, when the step waits `after` an earlier one or an earlier step's node or filled inputs changed. It does not notice a changed program behind an earlier step: after fixing one, run the whole workflow.
 6. **Hand over.** `inode start` prints the page address; give the user the whole address, including the part after `#`.
+
+Built-in nodes include text/data/list/bool/HTTP helpers (`json.parse`/`format`, `data.value`/`equal`, `bool.not`/`and`/`or`, `text.upper`/`words`/`join`/`template`/`contains`/`split`, `number.add`/`divide`/`less`, `list.length`/`append`/`filter`, `file.read`/`write`/`save`, `http.get`/`request`, `html.to_text`); run `inode nodes` for the full list.
 
 ## Workflow file
 
@@ -60,7 +62,7 @@ steps:
 outputs: {result: {path: =inputs.path, count: =count.result}}
 ```
 
-- A node in a box has at most one open input (the one its caller fills) and exactly one output. Fill the rest in `in`; to pass or return several values use one object, as `result` does above.
+- A node in a box needs at least one output and accepts any number of open inputs. Single ports pass directly; multiple open inputs or outputs pack automatically into `object{…}`.
 - Steps inside a box see only the box's own `inputs` and steps. Outside values enter through the box's `in`.
 - `inode show map` and the others state what each box must accept and give: `repeat`'s `do` returns `{state, done}`, `try`'s `on_error` receives `{step, message}`.
 - `retry` accepts only nodes marked `no_outside_effect`.
@@ -98,15 +100,16 @@ answer:
   use: agent
   in:
     goal: =inputs.question
+    instructions: Be brief.
     model: {use: my_model, in: {key: model_key}}
     tools: [word_count]
     max: 5
 ```
 
-- The model calls tools without asking, outside effects included: list only tools the user accepts it using freely.
-- A tool is a node with exactly one open plain-data input and one output. Wrap a node with none or several in a workflow that takes one input.
-- No model node is built in. `model` is any node with one open `object` input and one `object{text: text, calls: list of object}` output, usually a program node that calls a provider's API with the key as a `secret` input.
-- It receives `{messages, tools}`. A message is `{role, text}` with role `user`, `assistant` or `tool`; an assistant message carries its `calls`, a tool message the `id` of the call it answers. A tool is `{name, description, parameters}`, `parameters` being a JSON Schema of its input.
+- The model calls tools without asking, outside effects included: list only tools the user accepts it using freely. `tools` defaults to `[]`; optional `instructions` prepends a `system` message when non-empty.
+- A tool is a node with zero, one, or several open plain-data inputs and one or more outputs.
+- No model node is built in; `examples/openai` provides `openai.ask` (single prompt) and `openai.chat` (for `agent.model`). `model` is any node with one open `object` input and one `object{text: text, calls: list of object}` output, usually a program node that calls a provider's API with the key as a `secret` input.
+- It receives `{messages, tools}`. A message is `{role, text}` with role `user`, `assistant`, `tool` or `system`; an assistant message carries its `calls`, a tool message the `id` of the call it answers. A tool is `{name, description, parameters}`, `parameters` being a JSON Schema of its input.
 - It returns `{text, calls}`, each call `{id, name, input}` with `name` exactly as given in `tools`. A reply with no calls ends the step and its `text` is the result; `max` model calls without one fails.
 
 ## Program node
@@ -134,7 +137,7 @@ An input is required, has a default (`{type: number, default: 0}`) or is optiona
 | `files: {in.md: =inputs.source, out.html: =outputs.html}` | Stages input files and collects output files under these names, used in `args`, in a fresh private folder. Without a `stdout` binding, stdout then carries a JSON object of the other outputs only, and is ignored when there are none. |
 
 - A binding of an unset optional input is omitted. A nonzero exit fails the run with the program's stderr.
-- Without `files`, the program runs in `nodes/`, so a script beside the `.node` is found by its name, and a relative path in an input is not relative to the project: use `file` inputs or absolute paths. With `files`, it runs in the private folder, so give a script by absolute path.
+- Without `files`, the program runs in `nodes/`, so a script beside the `.node` is found by its name, and a relative path in an input is not relative to the project: use `file` inputs or absolute paths. With `files`, bare literal helper filenames beside the `.node` resolve automatically (and `./name` explicitly requires a helper file; rename any colliding key in `run.files`).
 - Set `no_outside_effect: true` only when the program publishes nothing and changes no user or service data; it may read, compute and cost money.
 - Types: `text`, `number`, `bool`, `any`, `list of T`, `object{name: T}`, `file`, `secret`. A `file` input accepts a path; `file.save` copies a returned file to disk.
 
@@ -144,24 +147,26 @@ A **plugin** is a set of nodes named `<plugin>.<node>`. It is trusted code runni
 
 | Source | Becomes |
 |---|---|
-| An OpenAPI 3 document, file or URL | One node per API operation, returning `{status, body, files}`; an HTTP error fails the run. |
-| An MCP server command, such as `npx -y @modelcontextprotocol/server-filesystem ~/notes` | One node per tool. |
-| A plugin folder or git URL | Its nodes. |
+| An OpenAPI 3 document, file or URL | One node per API operation, returning `{status, body, files}` (`body` typed when 2xx JSON schemas agree); an HTTP error fails the run. |
+| An MCP server command, such as `npx -y @modelcontextprotocol/server-filesystem ~/notes` | One node per tool, returning `{text, response, files}`. |
+| A plugin folder, git URL or built-in starter (`starter:openai`) | Its `*.flow` workflows and `nodes/*.node` nodes. |
 
-`inode add <source>` asks its questions on a terminal. Without one, write the answers as one JSON object: `preparation.input` from the inspection, plus any field listed in `preparation.editable`. Inspect that same object, show the user the result, then add it:
+`inode add <source>` asks for confirmation on a terminal and refuses without reading stdin otherwise. For automation, pass one single-quoted JSON object. For adapters, start with `preparation.input` from inspection and fill in the fields listed in `preparation.editable`. Inspect the final object and show the user before adding it.
 
 ```sh
 inode plugins inspect api.json
 inode plugins inspect '{"kind": "openapi", "source": "api.json", "name": "pets", "base": "https://api.example.com/v1", "env": {"key": "pets_key"}}'
 inode add '{"kind": "openapi", "source": "api.json", "name": "pets", "base": "https://api.example.com/v1", "env": {"key": "pets_key"}}'
 inode add '{"kind": "command", "source": "npx -y some-mcp-server", "name": "notes"}'
-inode add tools        # a plugin folder has no questions
+inode search           # list local plugins and offline starters such as starter:openai
+inode add '{"source": "starter:openai", "kind": "plugin"}'
+inode add '{"source": "tools", "kind": "plugin"}'
 inode plugins          # name, version, state, source, and the reason when not running
 ```
 
 - `env` binds each variable the source asks for to the name of a stored secret.
-- An OpenAPI or MCP source is written to a folder `<name>/`, which is then its source. Installing copies the source into `.inode/` and lists it in `plugins`.
-- `inode add <source>`, with the source `inode plugins` shows, installs it again; that is also the fix for `unavailable` or `missing`. `inode remove <name>` removes it.
+- An OpenAPI or MCP source is written to a portable folder `<name>/`, which is then its source. Installing copies the source into `.inode/` and lists it in `plugins`.
+- To reinstall after edits or fix `unavailable` or `missing`, repeat inspection and installation with the source shown by `inode plugins`. Use `inode remove <name>` to remove it.
 
 To keep several program nodes together, write the folder yourself:
 
@@ -174,17 +179,18 @@ accesses: [Reads nothing outside its inputs.]
 setup: python3 setup.py      # optional, run once in the installed folder
 ```
 
-After editing the folder run `inode add tools` again.
-
 ## What commands print
 
 | Command | Standard output | Otherwise |
 |---|---|---|
-| `inode run <node> k=v …` | the outputs as JSON | `run <id>: <state>` on stderr; a failure exits 1 with the failed step and message |
+| `inode run [--to <step>] <node> k=v …` | the outputs as JSON | `run <id>: <state>` on stderr; a failure exits 1 with the failed step and message |
+| `inode extract <workflow> --steps …` | `ExtractResult` JSON (or `{saved, extracted}` with `--save`) | errors exit 1 |
 | `inode check <workflow>` | JSON; `problems` is empty, `unchecked` lists connections only verified while running | problems exit 1, one line each naming step, input and fix |
 | `inode show <node>` | JSON description; a workflow also carries its definition | |
 | `inode runs` | one line per run, newest first: id, node, state, what started it | |
 | `inode runs show <id>` | JSON record: `state`, `inputs`, `outputs`, `error`, and `steps` | |
+| `inode search [query]` | tab-separated `name`, `origin`, `installed`, `source`, `doc` | |
+| `inode watch` | an initial baseline `{revision}` JSON line, then a new line on each project change | |
 
 - In a record each step has `state` (`waiting`, `running`, `done`, `failed`, `interrupted`), `inputs` (what it received), `outputs`, `error`, and its own `steps` for the calls a box made. The failed step is the one to fix; steps left `waiting` never started.
 - `key=value` values for `text`, `secret` and `file` inputs (a path) are taken as typed; any other input is YAML, so quote lists, objects and boxes for the shell: `'paths=[a.txt, b.txt]'`, `'do={use: text.join, in: {separator: "+"}}'`.

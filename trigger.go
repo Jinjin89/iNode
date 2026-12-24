@@ -88,12 +88,18 @@ func (p *Project) triggerPlan(name string, flow *Workflow) (*plan, Values, error
 	return step.plan, Values{"inputs": bound.Values}, nil
 }
 
-func (b *backend) project() (*Project, error) {
+func (b *backend) openProject() (*Project, error) {
 	p, err := openProject(b.dir, b.host)
 	if err == nil {
 		p.mu, p.publish = &b.mu, b.publish
 	}
 	return p, err
+}
+
+func (b *backend) project() (*Project, error) {
+	b.catalog.RLock()
+	defer b.catalog.RUnlock()
+	return b.openProject()
 }
 
 func (s *triggerService) background(ctx context.Context, entry *triggerActivation, run func() error) error {
@@ -204,7 +210,7 @@ func (s *triggerService) activate(p *Project, name string) (err error) {
 		return err
 	}
 	wake := make(chan struct{}, 1)
-	if err := s.background(ctx, entry, func() error { return s.loop(ctx, name, wake) }); err != nil {
+	if err := s.background(ctx, entry, func() error { return s.loop(ctx, entry, name, wake) }); err != nil {
 		return err
 	}
 	return s.background(ctx, entry, func() error {
@@ -260,36 +266,38 @@ func (s *triggerService) accept(ctx context.Context, p *Project, name string, pl
 	return nil
 }
 
-func (s *triggerService) next(name string) (*Project, string, error) {
+func (s *triggerService) oldestRecord(name string) (*Record, string, bool) {
 	b := s.backend
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	var record *Record
+	var id string
+	var pending bool
 	for _, run := range b.active {
 		r := run.record
 		if r.Trigger != name {
 			continue
 		}
 		if !r.pending() {
-			record = r
-			break
+			return r, r.ID, false
 		}
 		if record == nil || r.Created.Before(record.Created) {
-			record = r
+			record, id, pending = r, r.ID, true
 		}
 	}
-	wait := record != nil && !record.pending()
-	b.mu.Unlock()
-	if record == nil {
-		return nil, "", nil
-	}
-	p, err := b.project()
-	if err != nil || wait {
-		return p, record.ID, err
+	return record, id, pending
+}
+
+// startPending must be called while holding b.catalog.RLock() and s.mu.Lock() in that order.
+func (s *triggerService) startPending(record *Record) (string, error) {
+	b := s.backend
+	p, err := b.openProject()
+	if err != nil {
+		return "", err
 	}
 	e, err := p.begin(record)
 	if err == nil {
-		id, err := b.launch(e)
-		return p, id, err
+		return b.launch(e)
 	}
 	failed := execution{project: p, root: record}
 	problem := err
@@ -300,32 +308,63 @@ func (s *triggerService) next(name string) (*Project, string, error) {
 			record.Workflow = node.Workflow
 		}
 	})
-	return p, record.ID, err
+	return record.ID, err
 }
 
-func (s *triggerService) loop(ctx context.Context, name string, wake <-chan struct{}) error {
+func (s *triggerService) loop(ctx context.Context, entry *triggerActivation, name string, wake <-chan struct{}) error {
+	b := s.backend
+	light := &Project{dir: b.dir, mu: &b.mu, publish: b.publish}
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		s.mu.Lock()
-		var id string
-		err := ctx.Err()
-		var p *Project
-		if err == nil {
-			p, id, err = s.next(name)
+		if s.active[name] != entry {
+			s.mu.Unlock()
+			return nil
+		}
+		_, id, pending := s.oldestRecord(name)
+		s.mu.Unlock()
+		if id == "" {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-wake:
+			}
+			continue
+		}
+		if !pending {
+			if err := b.followRun(ctx, light, id, func(any) error { return nil }); err != nil {
+				return err
+			}
+			continue
+		}
+		// Start pending run strictly in lock order: b.catalog -> s.mu -> b.mu.
+		b.catalog.RLock()
+		s.mu.Lock()
+		if ctx.Err() != nil || s.active[name] != entry {
+			err := ctx.Err()
+			s.mu.Unlock()
+			b.catalog.RUnlock()
+			return err
+		}
+		record, id, pending := s.oldestRecord(name)
+		if id == "" {
+			s.mu.Unlock()
+			b.catalog.RUnlock()
+			continue
+		}
+		var err error
+		if pending {
+			id, err = s.startPending(record)
 		}
 		s.mu.Unlock()
-		if err == nil && id != "" {
-			err = s.backend.followRun(ctx, p, id, func(any) error { return nil })
-		}
+		b.catalog.RUnlock()
 		if err != nil {
 			return err
 		}
-		if id != "" {
-			continue
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-wake:
+		if err := b.followRun(ctx, light, id, func(any) error { return nil }); err != nil {
+			return err
 		}
 	}
 }

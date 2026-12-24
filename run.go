@@ -18,6 +18,7 @@ import (
 type Record struct {
 	ID       string             `json:"id,omitempty"`
 	Node     string             `json:"node"`
+	Step     string             `json:"step,omitempty"`
 	Unsaved  bool               `json:"unsaved,omitempty"`
 	State    string             `json:"state"`
 	Trigger  string             `json:"trigger,omitempty"`
@@ -109,7 +110,7 @@ func (p *Project) Start(ctx context.Context, name string, inputs Values) (*Recor
 
 func (p *Project) begin(queued *Record) (*execution, error) {
 	use := Definition{Name: queued.Node}
-	if queued.Unsaved {
+	if queued.Unsaved || queued.Workflow != nil {
 		use = Definition{Workflow: queued.Workflow}
 	}
 	data, err := normalise(queued.Inputs)
@@ -117,9 +118,16 @@ func (p *Project) begin(queued *Record) (*execution, error) {
 		return nil, fmt.Errorf("inputs: use JSON-compatible values: %w", err)
 	}
 	inputs, _ := data.(Values)
-	step, bound, report := p.prepare(use, inputs)
-	report.Problems = append(report.Problems, missing(bound.Open, use.Name, "")...)
+	step, bound, report := p.prepareWith(use, inputs, true)
+	report.Problems = append(report.Problems, missing(bound.Open, "", "")...)
 	if len(report.Problems) > 0 {
+		if queued.Step != "" && !queued.Unsaved && queued.Node != "" {
+			for i := range report.Problems {
+				if rest, ok := strings.CutPrefix(report.Problems[i].Step, "(inline)/"); ok {
+					report.Problems[i].Step = queued.Node + "/" + rest
+				}
+			}
+		}
 		return nil, Problems(report.Problems)
 	}
 	*step, err = p.acceptInputs(*step, bound.Values)
@@ -127,7 +135,7 @@ func (p *Project) begin(queued *Record) (*execution, error) {
 		return nil, err
 	}
 	record := newRecord(step.plan)
-	record.ID, record.Node, record.Unsaved = queued.ID, queued.Node, queued.Unsaved
+	record.ID, record.Node, record.Step, record.Unsaved = queued.ID, queued.Node, queued.Step, queued.Unsaved
 	record.Created, record.Trigger = queued.Created, queued.Trigger
 	record.Source = queued.Source
 	e := &execution{project: p, root: record, step: *step}
@@ -196,11 +204,16 @@ func (e *execution) execute(ctx context.Context, node Step, record *Record, loca
 			err = problems
 		}
 		if err == nil && node.contract != nil {
-			port := keys(plan.Outputs)[0]
-			bound = bind(Ports{port: {Type: node.contract.Fields["output"]}}, outputs, location, "outputs.", nil)
-			outputs = bound.Values
-			if len(bound.Problems) > 0 {
-				err = bound.Problems
+			wantOut := node.contract.Fields["output"]
+			if len(plan.Outputs) == 1 {
+				port := keys(plan.Outputs)[0]
+				bound = bind(Ports{port: {Type: wantOut}}, outputs, location, "outputs.", nil)
+				outputs = bound.Values
+				if len(bound.Problems) > 0 {
+					err = bound.Problems
+				}
+			} else if _, matchErr := match(outputs, wantOut, nil); matchErr != nil {
+				err = Problem{location, "outputs", matchErr.Error()}
 			}
 		}
 	}
@@ -227,38 +240,75 @@ func (e *execution) execute(ctx context.Context, node Step, record *Record, loca
 
 func (e *execution) call(ctx context.Context, parent *Record, node *Step, location string, value any) (any, error) {
 	inputs := Values{}
-	for name, value := range node.In {
-		inputs[name] = value
+	for name, val := range node.In {
+		inputs[name] = val
 	}
-	var open string
+	openPorts := Ports{}
 	for name, port := range node.plan.Inputs {
 		if _, filled := inputs[name]; !filled && port.required() {
-			inputs[name], open = value, name
+			openPorts[name] = port
 		}
 	}
+	openNames := keys(openPorts)
 	child := newRecord(node.plan)
 	var id string
 	if err := e.update(parent, nil, false, func() { id = strconv.Itoa(len(parent.Steps) + 1); parent.Steps[id] = child }); err != nil {
 		return nil, err
 	}
 	where := location + "/" + id
-	if input, exists := node.contract.Fields["open input"]; exists {
-		bound := bind(Ports{open: {Type: input}}, Values{open: value}, where, "", nil)
-		if len(bound.Problems) > 0 {
-			return nil, e.update(child, &runFailure{where, bound.Problems}, false, func() { child.Inputs = inputs })
+	openContract, hasOpen := node.contract.Fields["open input"]
+	switch len(openNames) {
+	case 0:
+		if hasOpen {
+			err := Problem{where, "", fmt.Sprintf("node %q takes no open inputs; call it without an input", node.plan.Name)}
+			return nil, e.update(child, &runFailure{where, err}, false, func() { child.Inputs = inputs })
 		}
-		inputs[open] = bound.Values[open]
+	case 1:
+		open := openNames[0]
+		inputs[open] = value
+		if hasOpen {
+			bound := bind(Ports{open: {Type: openContract}}, Values{open: value}, where, "", nil)
+			if len(bound.Problems) > 0 {
+				return nil, e.update(child, &runFailure{where, bound.Problems}, false, func() { child.Inputs = inputs })
+			}
+			inputs[open] = bound.Values[open]
+		}
+	default:
+		if hasOpen {
+			if _, err := match(value, openContract, nil); err != nil {
+				return nil, e.update(child, &runFailure{where, Problem{where, "", err.Error()}}, false, func() { child.Inputs = inputs })
+			}
+		}
+		packed, ok := value.(Values)
+		if !ok {
+			err := Problem{where, "", fmt.Sprintf("needs %s, got %s; supply an object with each open input", typeOf(openPorts.tree()), typeOf(value))}
+			return nil, e.update(child, &runFailure{where, err}, false, func() { child.Inputs = inputs })
+		}
+		var extra Problems
+		for _, name := range keys(packed) {
+			if _, exists := openPorts[name]; !exists {
+				extra = append(extra, Problem{where, name, fmt.Sprintf("unknown port; remove it or choose one of %v", openNames)})
+			} else {
+				inputs[name] = packed[name]
+			}
+		}
+		if len(extra) > 0 {
+			return nil, e.update(child, &runFailure{where, extra}, false, func() { child.Inputs = inputs })
+		}
 	}
 	bound := bind(node.plan.Inputs, inputs, where, "", nil)
-	if len(bound.Problems) > 0 {
-		return nil, e.update(child, &runFailure{where, bound.Problems}, false, func() { child.Inputs = inputs })
+	if problems := append(bound.Problems, missing(bound.Open, where, "")...); len(problems) > 0 {
+		return nil, e.update(child, &runFailure{where, problems}, false, func() { child.Inputs = inputs })
 	}
 	call := *node
 	call.In = bound.Values
 	if err := e.execute(ctx, call, child, where); err != nil {
 		return nil, err
 	}
-	return child.Outputs[keys(node.plan.Outputs)[0]], nil
+	if len(node.plan.Outputs) == 1 {
+		return child.Outputs[keys(node.plan.Outputs)[0]], nil
+	}
+	return child.Outputs, nil
 }
 
 func (e *execution) workflow(ctx context.Context, plan *plan, record *Record, inputs Values, location string) (Values, error) {

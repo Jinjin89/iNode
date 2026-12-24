@@ -21,6 +21,7 @@ type Port struct {
 	Default         any  `json:"default,omitempty" yaml:"default,omitempty"`
 	Optional        bool `json:"optional,omitempty" yaml:"optional,omitempty"`
 	NoOutsideEffect bool `json:"no_outside_effect,omitempty" yaml:"no_outside_effect,omitempty"`
+	acceptZeroInput bool
 }
 
 type Ports map[string]Port
@@ -213,7 +214,7 @@ func openProject(dir string, host *pluginHost) (*Project, error) {
 
 func (p *Project) register(name string, node Node) {
 	if _, exists := p.nodes[name]; exists {
-		node.problem = fmt.Errorf("node %q has more than one definition; rename one of them", name)
+		node = Node{problem: fmt.Errorf("node %q has more than one definition; rename one of them", name)}
 	}
 	node.Name = name
 	node.Trigger = node.watch != nil
@@ -235,20 +236,19 @@ func (p *Project) register(name string, node Node) {
 	p.nodes[name] = node
 }
 
-func (p *Project) load() error {
-	p.nodes = map[string]Node{}
-	for name, node := range builtins(p.dir) {
-		p.register(name, node)
-	}
-	entries, err := os.ReadDir(p.dir)
+func (p *Project) loadFlows(dir, prefix string) error {
+	entries, err := os.ReadDir(dir)
 	if err != nil {
+		if os.IsNotExist(err) && prefix != "" {
+			return nil
+		}
 		return err
 	}
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".flow") {
 			continue
 		}
-		path := filepath.Join(p.dir, entry.Name())
+		path := filepath.Join(dir, entry.Name())
 		name := strings.TrimSuffix(entry.Name(), ".flow")
 		var flow Workflow
 		data, err := os.ReadFile(path)
@@ -256,20 +256,41 @@ func (p *Project) load() error {
 			err = decodeYAML(data, &flow)
 		}
 		if err != nil {
-			err = fmt.Errorf("%s: %w", path, err)
+			p.register(prefix+name, Node{problem: fmt.Errorf("%s: %w", path, err)})
+			continue
 		}
-		p.register(name, Node{Doc: flow.Doc, Inputs: flow.Inputs, Workflow: &flow, Version: version(data), problem: err})
+		ver := ""
+		if prefix == "" {
+			ver = version(data)
+		}
+		p.register(prefix+name, Node{Doc: flow.Doc, Inputs: flow.Inputs, Workflow: &flow, Version: ver})
+	}
+	return nil
+}
+
+func (p *Project) load() error {
+	p.nodes = map[string]Node{}
+	for name, node := range builtins(p.dir) {
+		p.register(name, node)
+	}
+	if err := p.loadFlows(p.dir, ""); err != nil {
+		return err
 	}
 	if err := p.loadNodes(filepath.Join(p.dir, "nodes"), ""); err != nil {
 		return err
 	}
+	var err error
 	if p.plugins, err = readPlugins(p.dir); err != nil {
 		return err
 	}
 	processes := map[int]*pluginProcess{}
 	for i, plugin := range p.plugins {
 		if plugin.State == "installed" {
-			if err := p.loadNodes(filepath.Join(p.pluginDir(plugin.Name), "nodes"), plugin.Name+"."); err != nil {
+			dir := p.pluginDir(plugin.Name)
+			if err := p.loadNodes(filepath.Join(dir, "nodes"), plugin.Name+"."); err != nil {
+				return err
+			}
+			if err := p.loadFlows(dir, plugin.Name+"."); err != nil {
 				return err
 			}
 			if plugin.Process != nil && p.host != nil {
@@ -333,6 +354,11 @@ func (p *Project) Describe(name string) (Node, error) {
 	}
 	node := p.nodes[name]
 	if node.Workflow != nil {
+		for _, prob := range report.Problems {
+			if prob.Step == name && node.Inputs[prob.Input].Optional {
+				return Node{}, Problems(report.Problems)
+			}
+		}
 		node.Outputs, node.NoOutsideEffect = plan.Outputs, plan.NoOutsideEffect
 	}
 	return node, nil

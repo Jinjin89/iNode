@@ -111,7 +111,7 @@ func TestOperations(t *testing.T) {
 		}
 		for name, inputs := range want {
 			node, _ := nodes[name].(object)
-			if !reflect.DeepEqual(node["inputs"], inputs) || node["no_outside_effect"] != (name != "put%2Fpets%2F%7Bid%7D") {
+			if !reflect.DeepEqual(node["inputs"], inputs) || !reflect.DeepEqual(node["outputs"], object{"result": "object{status: number, body: any, files: list of file}"}) || node["no_outside_effect"] != (name != "put%2Fpets%2F%7Bid%7D") {
 				t.Fatalf("%s %s: %#v", source[0], name, node)
 			}
 		}
@@ -199,5 +199,207 @@ func TestInspect(t *testing.T) {
 	}
 	if err := Serve(context.Background(), []string{"testdata/petshop.yaml", ""}, os.Stdin, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), `base URL "/v1" is not an http or https address`) {
 		t.Fatalf("relative base: %v", err)
+	}
+}
+
+func TestResponseBodyProjection(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/noContent":
+			w.WriteHeader(http.StatusNoContent)
+		case "/noType":
+			w.Header()["Content-Type"] = nil
+			w.Write([]byte(`{"id":2,"name":"Milo"}`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(object{"id": 1, "name": "Rex"})
+		}
+	}))
+	defer server.Close()
+	spec := filepath.Join(t.TempDir(), "typed.yaml")
+	doc := `openapi: 3.0.3
+info: {title: Typed, version: "1"}
+paths:
+  /petOnly:
+    get:
+      operationId: getPetOnly
+      responses:
+        "200": {$ref: '#/components/responses/Pet'}
+  /pet:
+    get:
+      operationId: getPet
+      responses:
+        "200": {$ref: '#/components/responses/Pet'}
+        "204": {description: No content}
+  /mixed:
+    get:
+      operationId: getMixed
+      responses:
+        "200":
+          description: JSON or binary
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Pet'}}
+            application/octet-stream: {schema: {type: string, format: binary}}
+  /nullable:
+    get:
+      operationId: getNullable
+      responses:
+        "200":
+          description: Nullable field
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [id, nickname]
+                properties:
+                  id: {type: integer}
+                  nickname: {type: string, nullable: true}
+  /noContent:
+    get:
+      operationId: getNoContent
+      responses:
+        "200": {$ref: '#/components/responses/Pet'}
+        "204": {description: No content}
+  /noType:
+    get:
+      operationId: getNoType
+      responses:
+        "200": {$ref: '#/components/responses/Pet'}
+  /range:
+    get:
+      operationId: getRange
+      responses:
+        "2XX":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/Pet'}
+  /same:
+    get:
+      operationId: getSame
+      responses:
+        "200": {$ref: '#/components/responses/Pet'}
+        "201": {$ref: '#/components/responses/Pet'}
+  /open:
+    get:
+      operationId: getOpen
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: {type: object, properties: {id: {type: integer}}}
+  /diff:
+    get:
+      operationId: getDiff
+      responses:
+        "200": {$ref: '#/components/responses/Pet'}
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: {type: string}
+  /untypedJson:
+    get:
+      operationId: getUntypedJson
+      responses:
+        "200": {$ref: '#/components/responses/Pet'}
+        "201":
+          description: Created
+          content:
+            application/json: {}
+  /union:
+    get:
+      operationId: getUnion
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: {oneOf: [{type: string}, {type: number}]}
+  /cycle:
+    get:
+      operationId: getCycle
+      responses:
+        "200": {$ref: '#/components/responses/Cycle'}
+  /binary:
+    get:
+      operationId: getBinary
+      responses:
+        "200":
+          description: PNG
+          content:
+            image/png: {schema: {type: string, format: binary}}
+  /errorOnly:
+    get:
+      operationId: getErrorOnly
+      responses:
+        "404":
+          description: Missing
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Pet'}
+components:
+  responses:
+    Pet:
+      description: One pet
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Pet'}
+    Cycle:
+      $ref: '#/components/responses/Cycle'
+  schemas:
+    Pet:
+      type: object
+      additionalProperties: false
+      required: [id, name]
+      properties:
+        id: {type: integer}
+        name: {type: string}
+`
+	if err := os.WriteFile(spec, []byte(doc), 0600); err != nil {
+		t.Fatal(err)
+	}
+	call := adapter(t, spec, server.URL)
+	nodes := call(object{"id": "1", "method": "describe"})["nodes"].(object)
+	want := map[string]string{
+		"getPetOnly":     "object{status: number, body: object{id: number, name: text}, files: list of file}",
+		"getPet":         "object{status: number, body: any, files: list of file}",
+		"getMixed":       "object{status: number, body: any, files: list of file}",
+		"getNullable":    "object{status: number, body: object{id: number, nickname: any}, files: list of file}",
+		"getNoContent":   "object{status: number, body: any, files: list of file}",
+		"getNoType":      "object{status: number, body: object{id: number, name: text}, files: list of file}",
+		"getRange":       "object{status: number, body: list of object{id: number, name: text}, files: list of file}",
+		"getSame":        "object{status: number, body: object{id: number, name: text}, files: list of file}",
+		"getOpen":        "object{status: number, body: object, files: list of file}",
+		"getDiff":        "object{status: number, body: any, files: list of file}",
+		"getUntypedJson": "object{status: number, body: any, files: list of file}",
+		"getUnion":       "object{status: number, body: any, files: list of file}",
+		"getCycle":       "object{status: number, body: any, files: list of file}",
+		"getBinary":      "object{status: number, body: any, files: list of file}",
+		"getErrorOnly":   "object{status: number, body: any, files: list of file}",
+	}
+	for name, resultType := range want {
+		got := nodes[name].(object)["outputs"].(object)["result"]
+		if got != resultType {
+			t.Fatalf("%s: got %v, want %v", name, got, resultType)
+		}
+	}
+	reply := call(object{"id": "2", "method": "run", "node": "getPetOnly", "inputs": object{}, "dir": t.TempDir()})
+	body := reply["outputs"].(object)["result"].(object)["body"].(object)
+	if body["id"] != float64(1) || body["name"] != "Rex" {
+		t.Fatalf("getPetOnly runtime body: %#v", reply)
+	}
+	reply = call(object{"id": "3", "method": "run", "node": "getNoType", "inputs": object{}, "dir": t.TempDir()})
+	body, _ = reply["outputs"].(object)["result"].(object)["body"].(object)
+	if body["id"] != float64(2) || body["name"] != "Milo" {
+		t.Fatalf("getNoType runtime body: %#v", reply)
+	}
+	reply = call(object{"id": "4", "method": "run", "node": "getNoContent", "inputs": object{}, "dir": t.TempDir()})
+	if res := reply["outputs"].(object)["result"].(object); res["status"] != float64(204) || res["body"] != "" {
+		t.Fatalf("getNoContent runtime result: %#v", reply)
 	}
 }

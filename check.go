@@ -45,11 +45,12 @@ type plan struct {
 }
 
 type checker struct {
-	project     *Project
-	active      map[string]bool
-	report      CheckReport
-	root, scope string
-	path        valuePath
+	project             *Project
+	active              map[string]bool
+	report              CheckReport
+	root, scope         string
+	path                valuePath
+	normalizeRootInputs bool
 }
 
 func (p *Project) Check(use Definition) CheckReport {
@@ -62,12 +63,16 @@ func (p *Project) check(name string) (*plan, CheckReport) {
 }
 
 func (p *Project) prepare(use Definition, inputs Values) (*Step, binding, CheckReport) {
+	return p.prepareWith(use, inputs, false)
+}
+
+func (p *Project) prepareWith(use Definition, inputs Values, normalizeRootInputs bool) (*Step, binding, CheckReport) {
 	use.Name = strings.TrimSuffix(use.Name, ".flow")
 	name := use.Name
 	if use.Workflow != nil {
 		name = "(inline)"
 	}
-	c := checker{project: p, root: name, scope: name, active: map[string]bool{}, report: CheckReport{
+	c := checker{project: p, root: name, scope: name, active: map[string]bool{}, normalizeRootInputs: normalizeRootInputs, report: CheckReport{
 		Problems: []Problem{}, Unchecked: []Problem{}, References: []Reference{}, Nodes: map[string]Node{},
 	}}
 	step := &Step{Use: use, In: inputs}
@@ -115,32 +120,62 @@ func (c *checker) compile(step *Step, location string, tree Values, path valuePa
 		node = Node{Name: "(inline)", Doc: flow.Doc, Inputs: flow.Inputs, Workflow: flow}
 	}
 	problem := node.problem
-	if node.Workflow != nil && name != "" && problem == nil {
-		if c.active[name] {
-			problem = fmt.Errorf("workflow %q calls itself; remove this workflow dependency", name)
-		} else {
-			c.active[name] = true
-			defer delete(c.active, name)
-		}
+	if node.Workflow != nil && name != "" && problem == nil && c.active[name] {
+		problem = fmt.Errorf("workflow %q calls itself; remove this workflow dependency", name)
 	}
-	for name, port := range node.Outputs {
+	for output, port := range node.Outputs {
 		if port.Optional {
-			problem = Problem{Input: "outputs." + name, Message: "outputs always need a value; remove optional"}
+			problem = Problem{Input: "outputs." + output, Message: "outputs always need a value; remove optional"}
 		}
 	}
 	p := &plan{Node: node, deps: map[string]map[string]bool{}}
 	p.Inputs = Ports{}
-	for name, port := range node.Inputs {
+	guardDefaults := node.Workflow != nil && step.Use.Workflow == nil && name != "" && problem == nil
+	if guardDefaults {
+		c.active[name] = true
+	}
+	for input, port := range node.Inputs {
 		if node.Workflow != nil && port.Optional {
-			problem = Problem{Input: name, Message: "workflow inputs need a value or a default; remove optional"}
+			c.problem(location, input, "workflow inputs need a value or a default; remove optional")
 		}
-		if port.Default != nil {
-			port.Default = c.expression(port.Default, port.Type, location, valuePath{name}, nil)
+		if port.Default != nil && problem == nil {
+			port.Default = c.expression(port.Default, port.Type, location, valuePath{input}, nil)
 		}
-		p.Inputs[name] = port
+		p.Inputs[input] = port
+	}
+	if guardDefaults {
+		delete(c.active, name)
 	}
 	if problem != nil {
 		c.error(location, "use", problem)
+	}
+	normalizeRoot := func(from int, rootInput string) {
+		if !c.normalizeRootInputs || len(path) != 0 {
+			return
+		}
+		for i := from; i < len(c.report.Problems); i++ {
+			prob := &c.report.Problems[i]
+			if prob.Step == location {
+				prob.Step = ""
+			} else if rest, ok := strings.CutPrefix(prob.Step, location+"/"); ok {
+				var prefix string
+				if rootInput != "" {
+					if after, has := strings.CutPrefix(rest, rootInput); has {
+						prefix = rootInput + strings.ReplaceAll(after, "/", ".")
+					} else {
+						prefix = strings.ReplaceAll(rest, "/", ".")
+					}
+				} else {
+					prefix = strings.ReplaceAll(rest, "/", ".")
+				}
+				prob.Step = ""
+				if prob.Input == "" {
+					prob.Input = prefix
+				} else {
+					prob.Input = prefix + "." + prob.Input
+				}
+			}
+		}
 	}
 	parsed, supplied := Values{}, Values{}
 	var refs []Reference
@@ -151,6 +186,7 @@ func (c *checker) compile(step *Step, location string, tree Values, path valuePa
 		}
 		before := len(c.report.Problems)
 		parsed[input] = c.expression(step.In[input], want, location, valuePath{input}, tree)
+		normalizeRoot(before, input)
 		supplied[input] = anyType
 		if len(c.report.Problems) != before {
 			continue
@@ -169,6 +205,15 @@ func (c *checker) compile(step *Step, location string, tree Values, path valuePa
 	if problem != nil {
 		return binding{}, refs
 	}
+	if node.Workflow != nil && problem == nil {
+		for inName := range c.zeroInputPorts(node, map[*Workflow]bool{}) {
+			inPort := p.Inputs[inName]
+			if isZeroCapable(inPort.Type) {
+				inPort.acceptZeroInput = true
+				p.Inputs[inName] = inPort
+			}
+		}
+	}
 	step.plan = p
 	types := map[string]Type{}
 	bound := bind(p.Inputs, supplied, location, "", types)
@@ -179,7 +224,16 @@ func (c *checker) compile(step *Step, location string, tree Values, path valuePa
 			}
 		}
 	}
+	beforeBound := len(c.report.Problems)
 	c.report.Problems = append(c.report.Problems, bound.Problems...)
+	if c.normalizeRootInputs && len(path) == 0 {
+		for i := range bound.Problems {
+			top := strings.SplitN(bound.Problems[i].Input, ".", 2)[0]
+			if _, explicit := step.In[top]; explicit {
+				c.report.Problems[beforeBound+i].Step = ""
+			}
+		}
+	}
 	for _, input := range bound.Unchecked {
 		c.report.Unchecked = append(c.report.Unchecked, Problem{location, input, "the node signature is partly unstated; each call will check its inputs and output"})
 	}
@@ -195,11 +249,15 @@ func (c *checker) compile(step *Step, location string, tree Values, path valuePa
 		}
 	}
 	for _, input := range keys(bound.Values) {
+		beforeCheck := len(c.report.Problems)
 		if _, err := c.project.files(bound.Values[input], p.Inputs[input].Type, checkFiles, input); err != nil {
 			c.error(location, input, err)
 		}
 		if err := c.project.checkSecrets(bound.Values[input], p.Inputs[input].Type, valuePath{input}); err != nil {
 			c.error(location, input, err)
+		}
+		if _, explicit := step.In[input]; explicit {
+			normalizeRoot(beforeCheck, input)
 		}
 	}
 	if !node.NoOutsideEffect && node.Workflow == nil {
@@ -216,6 +274,10 @@ func (c *checker) compile(step *Step, location string, tree Values, path valuePa
 		}
 	}
 	if node.Workflow != nil {
+		if step.Use.Workflow == nil && name != "" {
+			c.active[name] = true
+			defer delete(c.active, name)
+		}
 		c.workflow(p, location)
 	}
 	p.NoOutsideEffect = p.effect == ""
@@ -358,18 +420,16 @@ func (c *checker) expression(value any, want Type, location string, path valuePa
 			copy := *node
 			copy.contract = nil
 			node = &copy
-			bound, _ := c.compile(node, location+"/"+path.String(), tree, c.path.child(path...))
+			_, _ = c.compile(node, location+"/"+path.String(), tree, c.path.child(path...))
 			if len(node.After) > 0 {
 				c.problem(location, path.String(), "a boxed node is not scheduled; put after on the receiving step")
 			}
 			if node.plan == nil {
 				return anyType, nil
 			}
-			if len(bound.Open) > 1 {
-				c.problem(location, path.String(), "a boxed node has at most one open input; fill inputs or expose one object")
-			}
-			if len(node.plan.Outputs) != 1 {
-				c.problem(location, path.String(), "a boxed node must have exactly one output; expose one object to return several values")
+			if len(node.plan.Outputs) == 0 {
+				c.problem(location, path.String(), "a boxed node must have at least one output; expose a value")
+				return anyType, nil
 			}
 			return node, nil
 		}
@@ -385,6 +445,169 @@ type binding struct {
 	Open      Ports
 	Problems  Problems
 	Unchecked []string
+}
+
+func isAnyNode(t Type) bool {
+	return t.Name == "node" && len(t.Fields) == 2 && t.Fields["open input"].Name == "any"
+}
+
+func isZeroCapable(t Type) bool {
+	return isAnyNode(t) || t.Name == "list" && t.Item != nil && isAnyNode(*t.Item)
+}
+
+func typeHasNode(t Type) bool {
+	if t.Name == "node" {
+		return true
+	}
+	if t.Item != nil && typeHasNode(*t.Item) {
+		return true
+	}
+	for _, field := range t.Fields {
+		if typeHasNode(field) {
+			return true
+		}
+	}
+	return false
+}
+
+func typeMayCarryNode(t Type) bool {
+	if t.Name == "node" || t.Name == "any" || t.variable() {
+		return true
+	}
+	if t.Item != nil && typeMayCarryNode(*t.Item) {
+		return true
+	}
+	for _, field := range t.Fields {
+		if typeMayCarryNode(field) {
+			return true
+		}
+	}
+	return false
+}
+
+func outputsMayCarryNode(ports Ports) bool {
+	for _, port := range ports {
+		if typeMayCarryNode(port.Type) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *checker) zeroInputPorts(node Node, seen map[*Workflow]bool) map[string]bool {
+	if node.Workflow == nil || seen[node.Workflow] {
+		return nil
+	}
+	seen[node.Workflow] = true
+	defer delete(seen, node.Workflow)
+	candidates := map[string]bool{}
+	for name, port := range node.Inputs {
+		if isZeroCapable(port.Type) || !typeHasNode(port.Type) {
+			candidates[name] = true
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	usedSafe, disqualified := map[string]bool{}, map[string]bool{}
+	var markUsed, markDisqualified func(any)
+	markUsed = func(v any) {
+		switch x := v.(type) {
+		case string:
+			if parts := referenceParts(x); len(parts) >= 2 && parts[0] == "inputs" && candidates[parts[1]] {
+				usedSafe[parts[1]] = true
+			}
+		case []any:
+			for _, item := range x {
+				markUsed(item)
+			}
+		case map[string]any:
+			for _, item := range x {
+				markUsed(item)
+			}
+		}
+	}
+	markDisqualified = func(v any) {
+		switch x := v.(type) {
+		case string:
+			if parts := referenceParts(x); len(parts) >= 2 && parts[0] == "inputs" {
+				disqualified[parts[1]] = true
+			}
+		case []any:
+			for _, item := range x {
+				markDisqualified(item)
+			}
+		case map[string]any:
+			for _, item := range x {
+				markDisqualified(item)
+			}
+		}
+	}
+	for _, step := range node.Workflow.Steps {
+		var child Node
+		if step.Use.Workflow != nil {
+			flow := step.Use.Workflow
+			child = Node{Name: "(inline)", Inputs: flow.Inputs, Workflow: flow}
+		} else {
+			child = c.project.lookup(strings.TrimSuffix(step.Use.Name, ".flow"))
+		}
+		var childZero map[string]bool
+		if child.problem == nil && child.Workflow != nil {
+			childZero = c.zeroInputPorts(child, seen)
+		}
+		for inName, val := range step.In {
+			port, declared := child.Inputs[inName]
+			if child.problem == nil && (port.acceptZeroInput || childZero[inName]) {
+				if text, ok := val.(string); ok {
+					if parts := referenceParts(text); len(parts) >= 2 && parts[0] == "inputs" && candidates[parts[1]] {
+						usedSafe[parts[1]] = true
+						continue
+					}
+				}
+			} else if declared && child.problem == nil && child.Workflow == nil && !typeHasNode(port.Type) && !outputsMayCarryNode(child.Outputs) {
+				markUsed(val)
+				continue
+			}
+			markDisqualified(val)
+		}
+	}
+	for _, val := range node.Workflow.Outputs {
+		markDisqualified(val)
+	}
+	result := map[string]bool{}
+	for name := range candidates {
+		if usedSafe[name] && !disqualified[name] {
+			result[name] = true
+		}
+	}
+	return result
+}
+
+func matchPort(value any, port Port, types map[string]Type) (bool, error) {
+	if port.acceptZeroInput {
+		if isAnyNode(port.Type) {
+			if got := typeOf(value); got.Name == "node" && len(got.Fields) == 1 {
+				return match(got.Fields["output"], port.Type.Fields["output"], types)
+			}
+		}
+		if port.Type.Name == "list" && port.Type.Item != nil && isAnyNode(*port.Type.Item) {
+			if t, ok := value.(Type); ok && t.Name == "list" && t.Item != nil && t.Item.Name == "node" && len(t.Item.Fields) == 1 {
+				return match(t.Item.Fields["output"], port.Type.Item.Fields["output"], types)
+			}
+			if items, ok := value.([]any); ok {
+				unchecked := false
+				for i, item := range items {
+					u, err := matchPort(item, Port{Type: *port.Type.Item, acceptZeroInput: true}, types)
+					if err != nil {
+						return false, fmt.Errorf("item %d: %w", i, err)
+					}
+					unchecked = unchecked || u
+				}
+				return unchecked, nil
+			}
+		}
+	}
+	return match(value, port.Type, types)
 }
 
 func bind(ports Ports, supplied Values, step, prefix string, types map[string]Type) binding {
@@ -408,7 +631,7 @@ func bind(ports Ports, supplied Values, step, prefix string, types map[string]Ty
 			bound.Open[input] = port
 			value = port.Type.substitute(types)
 		}
-		unchecked, err := match(value, port.Type, types)
+		unchecked, err := matchPort(value, port, types)
 		if err != nil {
 			bound.Problems = append(bound.Problems, Problem{step, prefix + input, err.Error()})
 		}
@@ -436,6 +659,10 @@ func bind(ports Ports, supplied Values, step, prefix string, types map[string]Ty
 				copy := *node
 				if want.Name == "any" {
 					want = typeOf(node)
+				} else if port.acceptZeroInput && isAnyNode(want) {
+					if got := typeOf(node); got.Name == "node" && len(got.Fields) == 1 {
+						want = Type{Name: "node", Fields: map[string]Type{"output": want.Fields["output"]}}
+					}
 				}
 				copy.contract = &want
 				return &copy, nil

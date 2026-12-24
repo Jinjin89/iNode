@@ -3,15 +3,15 @@ import { Field, Messages, useProposal, useReply } from './Canvas';
 import { call, op } from './client';
 import { content, emptyReport, inputs, problems, set } from './model';
 
-export function When({ catalog, onSave, perform, pending, ask, fail, showRun, showRuns }) {
+export function When({ catalog, onSave, perform, pending, ask, fail, showRun, showRuns, revision = '' }) {
   const [rows, setRows] = useState([]);
   const [draft, edit] = useState({ inputs: {}, steps: { event: { use: '', in: {} }, run: { use: '', in: {}, after: ['event'] } }, outputs: {} });
-  const [notice, propose] = useProposal(draft, edit);
-  const [checked, setChecked] = useState({ document: '', report: emptyReport });
+  const [notice, propose] = useProposal(draft, edit, '(inline)', revision);
+  const [checked, setChecked] = useState({ document: '', revision: '', report: emptyReport });
   const [submitted, submit] = useState(null);
   const key = content(draft), report = checked.report;
-  const fresh = checked.document === key;
-  const receive = useCallback(report => setChecked({ document: key, report }), [key]);
+  const fresh = checked.document === key && checked.revision === revision;
+  const receive = useCallback(report => setChecked({ document: key, revision, report }), [key, revision]);
   useReply(op.check, [draft], receive, fail);
   useReply(op['trigger list'], [], setRows, fail, 1000);
   const change = (operation, name) => perform(async () => {
@@ -21,10 +21,10 @@ export function When({ catalog, onSave, perform, pending, ask, fail, showRun, sh
   useEffect(() => {
     if (!submitted) return;
     if (submitted !== key) { submit(null); return; }
-    if (checked.document !== submitted) return;
+    if (checked.document !== submitted || checked.revision !== revision) return;
     submit(null);
     if (!report.problems.length) change(op['trigger add'], draft);
-  }, [submitted, key, checked]);
+  }, [submitted, key, checked, revision]);
   const event = catalog.find(node => node.name === draft.steps.event.use);
   const runLink = run => run ? <button className="quiet run-link" title={run.id} onClick={() => showRun(run.id)}>
     <span className={'state ' + run.state}>{run.state}</span><small>{new Date(run.finished || run.started || run.created).toLocaleString()}</small>
@@ -64,7 +64,7 @@ export function When({ catalog, onSave, perform, pending, ask, fail, showRun, sh
             </select>{step.use && <><p>{node?.doc}</p>
             <Messages items={fresh ? problems(report, '(inline)/' + key, 'use') : []} />
             {Object.entries(ports).map(([name, port]) => <div className="port" key={name}>
-              <Field label={name} port={port} value={step.in[name]} catalog={catalog} path={['steps', key, 'in', name]} onSave={onSave} propose={propose} onChange={next => edit(set(draft, ['steps', key, 'in', name], next))} />
+              <Field label={name} port={port} value={step.in[name]} catalog={catalog} path={['steps', key, 'in', name]} onSave={onSave} revision={revision} propose={propose} onChange={next => edit(set(draft, ['steps', key, 'in', name], next))} />
               {key === 'run' && <select aria-label={'Event output for ' + name} value="" onChange={event => edit(set(draft, ['steps', key, 'in', name], '=event.' + event.target.value))}>
                 <option value="" disabled>Use event output</option>{Object.keys(event?.outputs || {}).map(name => <option key={name}>{name}</option>)}
               </select>}

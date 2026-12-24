@@ -1,0 +1,15 @@
+doc: Fetch a web page, extract its text, and summarize it with an OpenAI model.
+inputs:
+  url: text
+  key: secret
+  prompt: {type: text, default: "Summarize this page in three concise bullet points."}
+  model: {type: text, default: gpt-4.1-mini}
+  api_url: {type: text, default: "https://api.openai.com/v1/responses"}
+steps:
+  page: {use: http.get, in: {url: =inputs.url}}
+  article: {use: html.to_text, in: {html: =page.body}}
+  filled: {use: text.template, in: {template: "{{prompt}}\n\n{{text}}", values: {prompt: =inputs.prompt, text: =article.text}}}
+  summary: {use: openai.ask, in: {key: =inputs.key, prompt: =filled.text, model: =inputs.model, url: =inputs.api_url}}
+outputs:
+  status: =page.status
+  summary: =summary.text

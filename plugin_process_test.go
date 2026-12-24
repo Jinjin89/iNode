@@ -83,7 +83,7 @@ func processFixture(t *testing.T) (*Project, *Client) {
 func startProcessRun(t *testing.T, client *Client, node string, inputs Values) string {
 	t.Helper()
 	var id string
-	if err := json.Unmarshal(request(t, client, "run", node, inputs, "")[0], &id); err != nil {
+	if err := json.Unmarshal(request(t, client, "run", node, inputs, "", "")[0], &id); err != nil {
 		t.Fatal(err)
 	}
 	return id

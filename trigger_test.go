@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -456,4 +457,214 @@ func TestTriggerProcessCrash(t *testing.T) {
 	if count != 1 {
 		t.Fatalf("accepted event became %d runs", count)
 	}
+}
+
+func TestTriggerCatalogLockOrderNoDeadlock(t *testing.T) {
+	p := fileProject(t, map[string]string{
+		"job.flow": "inputs: {text: text}\nsteps: {u: {use: text.upper, in: {text: =inputs.text}}}\noutputs: {text: =u.text}\n",
+	})
+	client := runningBackend(t, p.dir)
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		flow := triggerFlow("schedule.every", Values{"interval": 0.005}, "job", Values{"text": "=event.time"})
+		for range 12 {
+			var name string
+			if err := client.Call(t.Context(), "trigger add", []any{flow}, func(data json.RawMessage) error { return json.Unmarshal(data, &name) }); err != nil {
+				errs <- err
+				return
+			}
+			if err := client.Call(t.Context(), "trigger on", []any{name}, func(json.RawMessage) error { return nil }); err != nil {
+				errs <- err
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+			if err := client.Call(t.Context(), "trigger remove", []any{name}, func(json.RawMessage) error { return nil }); err != nil {
+				errs <- err
+				return
+			}
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range 20 {
+			var node Node
+			if err := client.Call(t.Context(), "show", []any{"job"}, func(data json.RawMessage) error { return json.Unmarshal(data, &node) }); err != nil {
+				errs <- err
+				return
+			}
+			draft := Workflow{
+				Inputs:  node.Inputs,
+				Steps:   map[string]Step{"u": {Use: Definition{Name: "text.upper"}, In: Values{"text": "=inputs.text"}}},
+				Outputs: Values{"text": "=u.text"},
+			}
+			if err := client.Call(t.Context(), "save", []any{"job", node.Version, draft}, func(json.RawMessage) error { return nil }); err != nil {
+				errs <- err
+				return
+			}
+			if err := client.Call(t.Context(), "trigger list", nil, func(json.RawMessage) error { return nil }); err != nil {
+				errs <- err
+				return
+			}
+		}
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("deadlock or stall under concurrent trigger add/remove/save/list")
+	}
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent trigger/catalog op failed: %v", err)
+	}
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		request(t, client, "stop")
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("backend stop hung after concurrent trigger stress test")
+	}
+}
+
+func TestTriggerResumeDuringCompletionNoRace(t *testing.T) {
+	entered := make(chan struct{}, 16)
+	release := make(chan struct{}, 16)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		select {
+		case <-release:
+			io.WriteString(w, "ok")
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(server.Close)
+	p := fileProject(t, map[string]string{
+		"job.flow": "inputs: {text: text}\nsteps:\n  g: {use: http.get, in: {url: " + server.URL + "}}\noutputs: {text: =g.body}\n",
+	})
+	client := runningBackend(t, p.dir)
+	name := addTestTrigger(t, client, triggerFlow("schedule.every", Values{"interval": 0.005}, "job", Values{"text": "=event.time"}))
+	request(t, client, "trigger on", name)
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("trigger run did not start")
+	}
+	waitTrigger(t, client, name, func(row Trigger) bool { return row.Current != nil && row.Waiting >= 1 })
+	for range 12 {
+		request(t, client, "trigger off", name)
+		select {
+		case release <- struct{}{}:
+		default:
+		}
+		request(t, client, "trigger on", name)
+	}
+	close(release)
+	request(t, client, "trigger off", name)
+	request(t, client, "stop")
+}
+
+func TestTriggerCancelDuringCatalogContention(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "ran")
+	p := fileProject(t, map[string]string{
+		"job.flow": "steps:\n  w: {use: file.write, in: {path: " + marker + ", text: ran}}\noutputs: {path: =w.path}\n",
+	})
+	bCtx, bCancel := context.WithCancel(t.Context())
+	defer bCancel()
+	b := &backend{
+		dir:     p.dir,
+		ctx:     bCtx,
+		cancel:  bCancel,
+		offline: make(chan struct{}),
+		active:  map[string]*activeRun{},
+	}
+	b.host = &pluginHost{ctx: bCtx, processes: map[string]*pluginProcess{}}
+	defer b.host.close()
+	b.triggers = &triggerService{backend: b, on: map[string]bool{}, active: map[string]*triggerActivation{}}
+	p.mu, p.publish = &b.mu, b.publish
+
+	record := newRun(Definition{Name: "job"}, Values{}, "job")
+	record.Trigger = "t1"
+	e := execution{project: p, root: record}
+	if err := e.update(record, nil, true, func() {}); err != nil {
+		t.Fatal(err)
+	}
+
+	actCtx, actCancel := context.WithCancel(bCtx)
+	entry := &triggerActivation{cancel: actCancel}
+	b.triggers.active["t1"] = entry
+	wake := make(chan struct{}, 1)
+
+	b.catalog.Lock()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- b.triggers.loop(actCtx, entry, "t1", wake)
+	}()
+	time.Sleep(25 * time.Millisecond)
+	// Cancel activation context while leaving entry in s.active (listener failure path).
+	actCancel()
+	b.catalog.Unlock()
+
+	select {
+	case err := <-errCh:
+		if err != context.Canceled {
+			t.Fatalf("expected context.Canceled from canceled loop, got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("trigger loop did not exit after cancel")
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("canceled trigger still started queued run: %v", err)
+	}
+	stored, err := p.ShowRun(record.ID)
+	if err != nil || stored.State != "waiting" || !stored.Started.IsZero() {
+		t.Fatalf("queued run should remain waiting: %+v, %v", stored, err)
+	}
+
+	// Re-enabling starts and completes the queued run cleanly.
+	actCtx2, actCancel2 := context.WithCancel(bCtx)
+	defer actCancel2()
+	entry2 := &triggerActivation{cancel: actCancel2}
+	b.triggers.mu.Lock()
+	b.triggers.active["t1"] = entry2
+	b.triggers.mu.Unlock()
+	loopDone := make(chan error, 1)
+	go func() {
+		loopDone <- b.triggers.loop(actCtx2, entry2, "t1", wake)
+	}()
+	deadline := time.After(3 * time.Second)
+	for {
+		done, err := p.ShowRun(record.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if done.State == "done" {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("re-enabled trigger did not finish queued run: %+v", done)
+		default:
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("re-enabled trigger did not write marker: %v", err)
+	}
+	actCancel2()
+	<-loopDone
+	b.wg.Wait()
 }

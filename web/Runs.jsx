@@ -20,7 +20,7 @@ export function Runs({ showRun, fail, trigger = '' }) {
     {!rows.length ? runs.length > 0 && <p>No runs match these filters.</p> : <div className="table-scroll"><table>
       <thead><tr><th>Node</th><th>State</th><th>Created</th><th>Duration</th><th>Started by</th><th>Run</th></tr></thead>
       <tbody>{rows.map(run => <tr key={run.id}>
-        <td><button className="quiet" onClick={() => showRun(run.id)}>{run.node}</button>{run.unsaved && <small>Unsaved</small>}</td>
+        <td><button className="quiet" onClick={() => showRun(run.id)}>{run.step ? run.node + ' · ' + run.step : run.node}</button>{run.unsaved && <small>Unsaved</small>}</td>
         <td><span className={'state ' + run.state}>{run.state}</span></td><td>{new Date(run.created || run.started).toLocaleString()}</td><td><Duration record={run} /></td>
         <td>{run.source ? <button className="quiet" onClick={() => showRun(run.source.run)}>{run.source.run} / {run.source.step}</button> : run.trigger || 'Manual'}</td>
         <td><button className="quiet" onClick={() => showRun(run.id)}>{run.id}</button></td>

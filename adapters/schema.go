@@ -65,7 +65,7 @@ func Project(value any) string { return project(value, 0) }
 
 func project(value any, depth int) string {
 	schema, _ := value.(Object)
-	if depth > 32 || schema["$ref"] != nil || schema["anyOf"] != nil || schema["oneOf"] != nil || schema["allOf"] != nil || schema["prefixItems"] != nil {
+	if depth > 32 || schema["$ref"] != nil || schema["anyOf"] != nil || schema["oneOf"] != nil || schema["allOf"] != nil || schema["prefixItems"] != nil || schema["nullable"] == true {
 		return "any"
 	}
 	switch schema["type"] {

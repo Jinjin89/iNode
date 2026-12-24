@@ -1,14 +1,15 @@
-import { useRef, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { useReply } from './Canvas';
 import { call, op } from './client';
 
-export function Secrets({ perform, pending, ask, fail }) {
+export function Secrets({ perform, pending, ask, fail, revision = '' }) {
   const [names, setNames] = useState([]);
   const [name, setName] = useState('');
   const [value, setValue] = useState('');
   const latest = useRef({ name, value });
   latest.current = { name, value };
-  useReply(op['secret list'], [], setNames, fail);
+  const receiveNames = useCallback(list => setNames(list), [revision]);
+  useReply(op['secret list'], [], receiveNames, fail);
   const change = (operation, ...args) => perform(async () => {
     for await (const _ of call(operation, ...args)) {}
     if (operation === op['secret set'] && latest.current.name === args[0] && latest.current.value === args[1]) setValue('');

@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"inode/adapters"
 )
@@ -16,7 +17,7 @@ func content(ctx context.Context, result object, dir string) (object, error) {
 	if !ok {
 		return nil, fmt.Errorf("server must return a content list")
 	}
-	files := []string{}
+	texts, files := []string{}, []string{}
 	for _, value := range blocks {
 		block, ok := value.(object)
 		if !ok {
@@ -26,9 +27,11 @@ func content(ctx context.Context, result object, dir string) (object, error) {
 		binary, field := block, "data"
 		switch block["type"] {
 		case "text":
-			if _, ok := block["text"].(string); !ok {
+			text, ok := block["text"].(string)
+			if !ok {
 				return nil, fmt.Errorf("text content needs text")
 			}
+			texts = append(texts, text)
 			continue
 		case "resource_link":
 			continue
@@ -38,7 +41,8 @@ func content(ctx context.Context, result object, dir string) (object, error) {
 				return nil, fmt.Errorf("resource content needs a resource")
 			}
 			delete(binary, "_meta")
-			if _, text := binary["text"].(string); text {
+			if text, ok := binary["text"].(string); ok {
+				texts = append(texts, text)
 				continue
 			}
 			field = "blob"
@@ -79,5 +83,5 @@ func content(ctx context.Context, result object, dir string) (object, error) {
 	if value, ok := result["structuredContent"]; ok {
 		response["structuredContent"] = value
 	}
-	return object{"result": object{"response": response, "files": files}}, ctx.Err()
+	return object{"result": object{"text": strings.Join(texts, "\n"), "response": response, "files": files}}, ctx.Err()
 }

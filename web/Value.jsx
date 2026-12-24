@@ -40,7 +40,7 @@ export function Value({ value, port = {}, path = [], onUse, level = 0, compact =
   return <div className={'returned-value nodrag nopan' + (box(port) ? ' box' : '') + (tree ? '' : ' value-row')} onClick={event => event.stopPropagation()}>
     {tagged && <small className="value-type">{box(port) ? 'Box · ' : ''}{type(port)}</small>}
     {tree ? <details open={open} onToggle={event => setOpen(event.currentTarget.open)}>
-      <summary className="value-row">{list ? 'List' : 'Object'} · {entries.length} {list ? 'items' : 'fields'} {actions}</summary>
+      <summary className="value-row">{list ? 'List' : 'Object'} · {entries.length} {entries.length === 1 ? (list ? 'item' : 'field') : (list ? 'items' : 'fields')} {actions}</summary>
       {open && <div className="value-children">{entries.slice(0, all ? undefined : 8).map(([key, child]) => <div className="value-child" key={key}>
         <span className="value-key">{key}</span><Value value={child} port={list ? port.item : port.fields?.[key]} path={[...path, key]} onUse={onUse} level={level + 1} />
       </div>)}{!all && entries.length > 8 && <button type="button" className="quiet show-all" onClick={() => showAll(true)}>Show all {entries.length}</button>}</div>}

@@ -9,8 +9,8 @@ import (
 )
 
 type operation struct {
-	call         any
-	write, early bool
+	call                    any
+	write, early, noCatalog bool
 }
 
 var Operations = map[string]operation{
@@ -21,32 +21,34 @@ var Operations = map[string]operation{
 		}
 		return Values{"tutorial": Help(), "sources": labels}
 	}, early: true},
-	"nodes": {call: (*Project).Nodes},
-	"show":  {call: (*Project).Describe},
-	"check": {call: (*Project).Check},
-	"save":  {call: (*Project).Save, write: true},
-	"run": {call: func(b *backend, p *Project, use Definition, inputs Values, name string) (string, error) {
-		return b.startRun(p, newRun(use, inputs, name))
-	}},
-	"runs":            {call: (*Project).Runs},
-	"runs show":       {call: (*Project).ShowRun},
+	"nodes":           {call: (*Project).Nodes},
+	"show":            {call: (*Project).Describe},
+	"check":           {call: (*Project).Check},
+	"save":            {call: (*Project).Save, write: true},
+	"run":             {call: (*backend).runNode},
+	"runs":            {call: (*Project).Runs, noCatalog: true},
+	"runs show":       {call: (*Project).ShowRun, noCatalog: true},
 	"runs again":      {call: (*backend).again},
 	"runs from":       {call: (*backend).from},
-	"runs stop":       {call: (*backend).stopRun},
-	"runs follow":     {call: (*backend).followRun},
+	"run part":        {call: (*backend).runPart},
+	"extract":         {call: (*Project).Extract},
+	"runs stop":       {call: (*backend).stopRun, noCatalog: true},
+	"runs follow":     {call: (*backend).followRun, noCatalog: true},
 	"add":             {call: (*Project).Add, write: true},
 	"remove":          {call: (*Project).Remove, write: true},
 	"plugins":         {call: (*backend).plugins, early: true},
 	"plugins inspect": {call: (*Project).InspectPlugin},
+	"search":          {call: (*backend).search, early: true},
+	"watch":           {call: (*backend).watch},
 	"secret set":      {call: (*Project).SetSecret, write: true},
-	"secret list":     {call: (*Project).SecretNames},
+	"secret list":     {call: (*Project).SecretNames, noCatalog: true},
 	"secret remove":   {call: (*Project).RemoveSecret, write: true},
 	"stop":            {call: (*backend).stop, early: true},
 	"trigger add":     {call: (*backend).addTrigger, write: true},
 	"trigger list":    {call: (*backend).triggerList},
 	"trigger on":      {call: func(b *backend, p *Project, name string) error { return b.setTrigger(p, name, true) }},
 	"trigger off":     {call: func(b *backend, p *Project, name string) error { return b.setTrigger(p, name, false) }},
-	"trigger clear":   {call: (*backend).clearTrigger},
+	"trigger clear":   {call: (*backend).clearTrigger, noCatalog: true},
 	"trigger remove":  {call: (*backend).removeTrigger, write: true},
 }
 
@@ -106,7 +108,15 @@ func (p parameters) invoke(name string, args []json.RawMessage) error {
 	for i := range values {
 		t := fn.Type().In(i)
 		if t == reflect.TypeFor[*Project]() {
-			project, err := p.backend.project()
+			var project *Project
+			var err error
+			if op.noCatalog {
+				project = &Project{dir: p.backend.dir, mu: &p.backend.mu, publish: p.backend.publish}
+			} else if op.write {
+				project, err = p.backend.openProject()
+			} else {
+				project, err = p.backend.project()
+			}
 			if err != nil {
 				return err
 			}

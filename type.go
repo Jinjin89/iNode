@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"unicode"
 )
 
 type Type struct {
@@ -129,6 +130,11 @@ func (t Type) String() string {
 	case t.Name == "node":
 		return "node(" + t.Fields["open input"].String() + ") gives " + t.Fields["output"].String()
 	case t.Fields != nil:
+		for name := range t.Fields {
+			if !portName(name) || strings.ContainsAny(name, "{}():,") || strings.ContainsFunc(name, unicode.IsSpace) {
+				return "object"
+			}
+		}
 		fields := make([]string, 0, len(t.Fields))
 		for _, name := range keys(t.Fields) {
 			fields = append(fields, name+": "+t.Fields[name].String())
@@ -199,13 +205,25 @@ func typeOf(value any) Type {
 			return *value.contract
 		}
 		t := Type{Name: "node", Fields: map[string]Type{}}
+		open := map[string]Type{}
 		for name, port := range value.plan.Inputs {
 			if _, filled := value.In[name]; !filled && port.required() {
-				t.Fields["open input"] = port.Type
+				open[name] = port.Type
 			}
 		}
-		for _, port := range value.plan.Outputs {
-			t.Fields["output"] = port.Type
+		if len(open) == 1 {
+			t.Fields["open input"] = open[keys(open)[0]]
+		} else if len(open) > 1 {
+			t.Fields["open input"] = Type{Name: "object", Fields: open}
+		}
+		if len(value.plan.Outputs) == 1 {
+			t.Fields["output"] = value.plan.Outputs[keys(value.plan.Outputs)[0]].Type
+		} else if len(value.plan.Outputs) > 1 {
+			outputs := map[string]Type{}
+			for name, port := range value.plan.Outputs {
+				outputs[name] = port.Type
+			}
+			t.Fields["output"] = Type{Name: "object", Fields: outputs}
 		}
 		return t
 	case string:

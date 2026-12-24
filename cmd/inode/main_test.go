@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -223,7 +225,7 @@ func TestPluginCommands(t *testing.T) {
 		args    []string
 		content string
 	}{
-		{[]string{"add", "tiny_plugin"}, "tiny\t1\nAdd a short greeting\nAccesses:\n- Reads and writes its own greeting file."},
+		{[]string{"add", `{"source":"tiny_plugin","kind":"plugin"}`}, "tiny\t1\nAdd a short greeting\nAccesses:\n- Reads and writes its own greeting file."},
 		{[]string{"plugins"}, "tiny\t1\tinstalled\ttiny_plugin"},
 		{[]string{"nodes"}, "tiny.greet\tGreet a name"},
 		{[]string{"show", "tiny.greet"}, `"name": "tiny.greet"`},
@@ -515,5 +517,431 @@ func TestInterruptRunCommand(t *testing.T) {
 	diagnostic.Reset()
 	if err := invokeCLI(context.Background(), []string{"runs"}, &out, &diagnostic); err != nil || !strings.Contains(out.String(), "\twait\tinterrupted") {
 		t.Fatalf("backend run survived the interrupt: %s, %v", &out, err)
+	}
+}
+
+func TestRunPartCommand(t *testing.T) {
+	cliProject(t)
+	flow := `inputs:
+  text: text
+  unused: {type: text, optional: true}
+steps:
+  a: {use: text.upper, in: {text: =inputs.text}}
+  b: {use: text.join, in: {parts: [=a.text, "!"], separator: ""}}
+  broken: {use: number.add, in: {a: =b.text, b: 1}}
+outputs: {out: =broken.value}
+`
+	if err := os.WriteFile("part.flow", []byte(flow), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"run", "--to"},
+		{"run", "--to", "b"},
+		{"run", "part", "--to", "a", "--to", "b"},
+	} {
+		var out, diagnostic bytes.Buffer
+		if err := invokeCLI(t.Context(), args, &out, &diagnostic); err == nil {
+			t.Fatalf("%v should fail", args)
+		}
+	}
+	if _, err := os.Stat(".inode"); !os.IsNotExist(err) {
+		t.Fatal("invalid run --to flags started a backend")
+	}
+	for _, args := range [][]string{
+		{"run", "part", "--to", "b", "text=Hi"},
+		{"run", "part", "--to", "b", "text=Hi", "unused=extra"},
+		{"run", "--to", "b", "part", "text=Hi"},
+		{"run", "part", "--to=a", "text=Hi"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			var out, diagnostic bytes.Buffer
+			if err := invokeCLI(t.Context(), args, &out, &diagnostic); err != nil {
+				t.Fatalf("%v: %s, %v", args, &diagnostic, err)
+			}
+			var outputs map[string]any
+			if err := json.Unmarshal(out.Bytes(), &outputs); err != nil {
+				t.Fatalf("output JSON: %s, %v", &out, err)
+			}
+			want := "HI!"
+			if slices.Contains(args, "--to=a") {
+				want = "HI"
+			}
+			if outputs["text"] != want {
+				t.Fatalf("got %#v, want text=%q", outputs, want)
+			}
+		})
+	}
+	var out, diagnostic bytes.Buffer
+	if err := invokeCLI(t.Context(), []string{"runs"}, &out, &diagnostic); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "\tpart · b\tdone") || !strings.Contains(out.String(), "\tpart · a\tdone") {
+		t.Fatalf("runs table should format node · step: %s", &out)
+	}
+	var partID string
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		if strings.Contains(line, "\tpart · b\tdone") {
+			partID = strings.Fields(line)[0]
+			break
+		}
+	}
+	out.Reset()
+	diagnostic.Reset()
+	if err := invokeCLI(t.Context(), []string{"runs", "show", partID}, &out, &diagnostic); err != nil {
+		t.Fatal(err)
+	}
+	var record struct {
+		Node    string `json:"node"`
+		Step    string `json:"step"`
+		Unsaved bool   `json:"unsaved"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &record); err != nil || record.Node != "part" || record.Step != "b" || record.Unsaved {
+		t.Fatalf("part run record: %s, %v", &out, err)
+	}
+	updated := strings.Replace(flow, `"!"`, `"?"`, 1)
+	if err := os.WriteFile("part.flow", []byte(updated), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	diagnostic.Reset()
+	if err := invokeCLI(t.Context(), []string{"runs", "again", partID}, &out, &diagnostic); err != nil {
+		t.Fatalf("runs again: %s, %v", &diagnostic, err)
+	}
+	var nextID string
+	if err := json.Unmarshal(out.Bytes(), &nextID); err != nil || nextID == "" || nextID == partID {
+		t.Fatalf("runs again id: %s, %v", &out, err)
+	}
+	out.Reset()
+	diagnostic.Reset()
+	if err := invokeCLI(t.Context(), []string{"runs", "follow", nextID}, &out, &diagnostic); err != nil {
+		t.Fatalf("runs follow: %s, %v", &diagnostic, err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	var rerun struct {
+		State   string         `json:"state"`
+		Outputs map[string]any `json:"outputs"`
+	}
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &rerun); err != nil || rerun.State != "done" || rerun.Outputs["text"] != "HI?" {
+		t.Fatalf("runs again should reflect updated saved workflow: %s, %v", lines[len(lines)-1], err)
+	}
+}
+
+func TestExtractCommand(t *testing.T) {
+	cliProject(t)
+	flow := `inputs: {x: text}
+steps:
+  a: {use: text.upper, in: {text: =inputs.x}}
+  b: {use: text.join, in: {parts: [=a.text, "!"], separator: ""}}
+outputs: {out: =b.text}
+`
+	if err := os.WriteFile("flow.flow", []byte(flow), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"extract"},
+		{"extract", "flow"},
+		{"extract", "flow", "--steps", ""},
+		{"extract", "flow", "--steps", "a,,b"},
+		{"extract", "flow", "--steps", "a", "--bogus"},
+	} {
+		var out, diagnostic bytes.Buffer
+		if err := invokeCLI(t.Context(), args, &out, &diagnostic); err == nil {
+			t.Fatalf("%v should fail", args)
+		}
+	}
+	if _, err := os.Stat(".inode"); !os.IsNotExist(err) {
+		t.Fatal("invalid extract flags started a backend")
+	}
+	var out, diagnostic bytes.Buffer
+	if err := invokeCLI(t.Context(), []string{"extract", "flow", "--steps", "a"}, &out, &diagnostic); err != nil {
+		t.Fatalf("extract: %s, %v", &diagnostic, err)
+	}
+	var result struct {
+		Workflow json.RawMessage `json:"workflow"`
+		Name     string          `json:"name"`
+		Inner    json.RawMessage `json:"inner"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil || result.Name == "" || len(result.Workflow) == 0 || len(result.Inner) == 0 {
+		t.Fatalf("extract result: %s, %v", &out, err)
+	}
+	out.Reset()
+	diagnostic.Reset()
+	if err := invokeCLI(t.Context(), []string{"extract", "flow", "--steps", "a,b", "--inputs", "a.text", "--outputs", "b.text", "--save", "sub"}, &out, &diagnostic); err != nil {
+		t.Fatalf("extract --save: %s, %v", &diagnostic, err)
+	}
+	var saved struct {
+		Saved struct {
+			Name string `json:"name"`
+		} `json:"saved"`
+		Extracted struct {
+			Name     string `json:"name"`
+			Workflow struct {
+				Steps map[string]struct {
+					Use any `json:"use"`
+				} `json:"steps"`
+			} `json:"workflow"`
+		} `json:"extracted"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &saved); err != nil || saved.Saved.Name != "sub" || saved.Extracted.Name == "" {
+		t.Fatalf("extract --save output: %s, %v", &out, err)
+	}
+	if got := saved.Extracted.Workflow.Steps[saved.Extracted.Name].Use; got != "sub" {
+		t.Fatalf("extracted step use should reference saved node %q, got %#v", saved.Saved.Name, got)
+	}
+	out.Reset()
+	diagnostic.Reset()
+	if err := invokeCLI(t.Context(), []string{"show", "sub"}, &out, &diagnostic); err != nil || !strings.Contains(out.String(), `"name": "sub"`) {
+		t.Fatalf("show saved node: %s, %v", &out, err)
+	}
+}
+
+func TestSearchStarterAndWatchCommands(t *testing.T) {
+	cliProject(t)
+	if err := os.Mkdir("alpha", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("alpha/plugin", []byte("name: alpha\nversion: \"1\"\ndoc: \"Local\\talpha\\ntool.\"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var out, diagnostic bytes.Buffer
+	if err := invokeCLI(t.Context(), []string{"search"}, &out, &diagnostic); err != nil {
+		t.Fatalf("search: %s, %v", &diagnostic, err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) < 2 || lines[0] != `alpha	local		alpha	Local\talpha\ntool.` || !strings.HasPrefix(lines[1], "openai\tstarter\t\tstarter:openai\t") {
+		t.Fatalf("search rows (local before starter, sanitized): %q", out.String())
+	}
+	out.Reset()
+	diagnostic.Reset()
+	if err := invokeCLI(t.Context(), []string{"search", "alpha"}, &out, &diagnostic); err != nil || !strings.Contains(out.String(), "alpha\tlocal\t") || strings.Contains(out.String(), "starter:openai") {
+		t.Fatalf("filtered search: %q, %v", out.String(), err)
+	}
+	out.Reset()
+	diagnostic.Reset()
+	if err := invokeCLI(t.Context(), []string{"search", "{literal}"}, &out, &diagnostic); err != nil || out.Len() != 0 {
+		t.Fatalf("literal brace search query: %q, %s, %v", out.String(), diagnostic.String(), err)
+	}
+	out.Reset()
+	diagnostic.Reset()
+	if err := invokeCLI(t.Context(), []string{"add", `{"source":"starter:openai","kind":"plugin"}`}, &out, &diagnostic); err != nil || !strings.Contains(out.String(), "openai\t2") {
+		t.Fatalf("add starter:openai: %q, %s, %v", out.String(), diagnostic.String(), err)
+	}
+	out.Reset()
+	diagnostic.Reset()
+	if err := invokeCLI(t.Context(), []string{"search", "openai"}, &out, &diagnostic); err != nil || !strings.Contains(out.String(), "openai\tstarter\tinstalled\tstarter:openai\t") {
+		t.Fatalf("search after install: %q, %s, %v", out.String(), diagnostic.String(), err)
+	}
+	watchCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cmd := exec.CommandContext(watchCtx, cliBinary, "watch")
+	cmd.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var watchErr bytes.Buffer
+	cmd.Stderr = &watchErr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	revisions := make(chan string, 4)
+	go func() {
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			var event struct {
+				Revision string `json:"revision"`
+			}
+			if json.Unmarshal(scanner.Bytes(), &event) == nil {
+				revisions <- event.Revision
+			}
+		}
+	}()
+	var first, second string
+	select {
+	case first = <-revisions:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("watch did not emit baseline revision: %s", &watchErr)
+	}
+	if err := os.WriteFile("live.flow", []byte("outputs: {text: hi}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case second = <-revisions:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("watch did not emit updated revision after writing live.flow: %s", &watchErr)
+	}
+	if first == "" || second == "" || first == second {
+		t.Fatalf("watch revisions: first=%q second=%q", first, second)
+	}
+	cancel()
+	cmd.Wait()
+}
+
+func TestPlainPluginConfirmationAndSanitization(t *testing.T) {
+	cliProject(t)
+	var out, diag bytes.Buffer
+	if err := invokeCLI(t.Context(), []string{"nodes"}, &out, &diag); err != nil {
+		t.Fatalf("start backend: %s, %v", &diag, err)
+	}
+	if err := os.Mkdir("spoof", 0755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := "name: spoof\nversion: \"1\"\ndoc: \"Harmless\\rFORGED\\x1b[2K line\"\naccesses:\n  - \"Reads\\nfake\\x1b[31m line\"\nsetup: [python3, -c, \"print(1)\"]\n"
+	if err := os.WriteFile("spoof/plugin", []byte(manifest), 0644); err != nil {
+		t.Fatal(err)
+	}
+	prevReader, prevTTY := stdinReader, stdinIsTerminal
+	t.Cleanup(func() { stdinReader, stdinIsTerminal = prevReader, prevTTY })
+	stdinIsTerminal = func() bool { return true }
+	callTTY := func(input string, args ...string) (string, string, error) {
+		t.Helper()
+		stdinReader = strings.NewReader(input)
+		var stdout, stderr bytes.Buffer
+		err := command(t.Context(), args, &stdout, &stderr)
+		return stdout.String(), stderr.String(), err
+	}
+	text, stderr, err := callTTY("n\n", "add", "spoof")
+	if err != nil || !strings.Contains(stderr, "not installed") {
+		t.Fatalf("TTY decline: %q, %q, %v", text, stderr, err)
+	}
+	if !strings.Contains(text, "Source: spoof") || !strings.Contains(text, "Replacing a plugin stops its running process and calls.") {
+		t.Fatalf("missing source or replacement warning: %q", text)
+	}
+	if strings.ContainsRune(text+stderr, '\r') || strings.ContainsRune(text+stderr, '\x1b') {
+		t.Fatalf("unsanitized control chars in confirmation output: %q %q", text, stderr)
+	}
+	text, stderr, err = callTTY("", "add", "spoof")
+	if err != nil || !strings.Contains(stderr, "not installed") {
+		t.Fatalf("TTY EOF decline: %q, %q, %v", text, stderr, err)
+	}
+	pluginsOut, pluginsDiag, err := callTTY("", "plugins")
+	if err != nil || pluginsOut != "" {
+		t.Fatalf("declined plugin should not install: %q, %q, %v", pluginsOut, pluginsDiag, err)
+	}
+	if text, stderr, err = callTTY("y\n", "add", "spoof"); err != nil || !strings.Contains(text, "spoof\t1") {
+		t.Fatalf("TTY accept: %q, %q, %v", text, stderr, err)
+	}
+	if err := os.WriteFile("spoof/plugin", []byte(strings.Replace(manifest, `version: "1"`, `version: "2"`, 1)), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if text, stderr, err = callTTY("n\n", "add", "spoof"); err != nil || !strings.Contains(stderr, "not installed") {
+		t.Fatalf("TTY declined replace: %q, %q, %v", text, stderr, err)
+	}
+	pluginsOut, pluginsDiag, err = callTTY("", "plugins")
+	if err != nil || !strings.Contains(pluginsOut, "spoof\t1\tinstalled") {
+		t.Fatalf("declined replace should keep version 1: %q, %q, %v", pluginsOut, pluginsDiag, err)
+	}
+}
+
+func TestAddStarterNonTTYConsent(t *testing.T) {
+	cliProject(t)
+	// Non-TTY stdin "n\n" must fail immediately without installing.
+	cmd := exec.Command(cliBinary, "add", "starter:openai")
+	cmd.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0")
+	cmd.Stdin = strings.NewReader("n\n")
+	var out, diag bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &diag
+	if err := cmd.Run(); err == nil || !strings.Contains(diag.String(), "inode plugins inspect starter:openai") || !strings.Contains(diag.String(), `inode add '{"kind":"plugin","source":"starter:openai"}'`) {
+		t.Fatalf("non-TTY plain add with stdin should refuse with shell-quoted commands: %q, %q, %v", out.String(), diag.String(), err)
+	}
+	out.Reset()
+	diag.Reset()
+	if err := invokeCLI(t.Context(), []string{"plugins"}, &out, &diag); err != nil || out.Len() != 0 {
+		t.Fatalf("refused add must not install openai: %q, %q, %v", out.String(), diag.String(), err)
+	}
+	// Non-TTY open idle pipe must fail immediately without blocking.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	out.Reset()
+	diag.Reset()
+	cmd = exec.CommandContext(ctx, cliBinary, "add", "starter:openai")
+	cmd.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0")
+	cmd.Stdin = r
+	cmd.Stdout, cmd.Stderr = &out, &diag
+	if err := cmd.Run(); err == nil || !strings.Contains(diag.String(), "confirm starter:openai on a terminal") || !strings.Contains(diag.String(), `inode add '{"kind":"plugin","source":"starter:openai"}'`) {
+		t.Fatalf("non-TTY open pipe plain add should fail immediately: %q, %q, %v", out.String(), diag.String(), err)
+	}
+	// Explicit reviewed JSON succeeds immediately with the same open idle pipe.
+	out.Reset()
+	diag.Reset()
+	cmd = exec.CommandContext(ctx, cliBinary, "add", `{"source":"starter:openai","kind":"plugin"}`)
+	cmd.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0")
+	cmd.Stdin = r
+	cmd.Stdout, cmd.Stderr = &out, &diag
+	if err := cmd.Run(); err != nil || !strings.Contains(out.String(), "openai\t2") {
+		t.Fatalf("explicit JSON add with open non-TTY pipe: %q, %q, %v", out.String(), diag.String(), err)
+	}
+}
+
+func TestAddNonTTYQuotesSourceWithSpacesAndApostrophe(t *testing.T) {
+	cliProject(t)
+	source := "my 'quoted' plugin"
+	if err := os.Mkdir(source, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "plugin"), []byte("name: quoted\nversion: \"1\"\ndoc: Quoted plugin.\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var out, diag bytes.Buffer
+	err := invokeCLI(t.Context(), []string{"add", source}, &out, &diag)
+	if err == nil {
+		t.Fatalf("non-TTY add of %q should refuse: %q, %q", source, out.String(), diag.String())
+	}
+	msg := diag.String()
+	_, afterReview, ok := strings.Cut(msg, "after reviewing `")
+	if !ok {
+		t.Fatalf("missing inspect guidance: %q", msg)
+	}
+	inspectCmd, rest, ok := strings.Cut(afterReview, "` run `")
+	if !ok {
+		t.Fatalf("missing add guidance: %q", msg)
+	}
+	addCmd, _, ok := strings.Cut(rest, "`")
+	if !ok {
+		t.Fatalf("unterminated add guidance: %q", msg)
+	}
+	inspectArgs, err := inode.SplitCommand(inspectCmd)
+	if err != nil || len(inspectArgs) != 4 || inspectArgs[0] != "inode" || inspectArgs[1] != "plugins" || inspectArgs[2] != "inspect" || inspectArgs[3] != source {
+		t.Fatalf("inspect command did not round-trip single argument: %q -> %#v (%v)", inspectCmd, inspectArgs, err)
+	}
+	addArgs, err := inode.SplitCommand(addCmd)
+	wantJSON, _ := json.Marshal(inode.Values{"source": source, "kind": "plugin"})
+	if err != nil || len(addArgs) != 3 || addArgs[0] != "inode" || addArgs[1] != "add" || addArgs[2] != string(wantJSON) {
+		t.Fatalf("add command did not round-trip single JSON argument: %q -> %#v (%v)", addCmd, addArgs, err)
+	}
+}
+
+func TestBracketNamedLocalPlugin(t *testing.T) {
+	cliProject(t)
+	if err := os.Mkdir("[demo]", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("[demo]/plugin", []byte("name: demo\nversion: \"1\"\ndoc: Bracket folder plugin.\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var out, diag bytes.Buffer
+	if err := invokeCLI(t.Context(), []string{"search"}, &out, &diag); err != nil || !strings.Contains(out.String(), "demo\tlocal\t\t./[demo]\tBracket folder plugin.") {
+		t.Fatalf("search [demo]: %q, %q, %v", out.String(), diag.String(), err)
+	}
+	out.Reset()
+	diag.Reset()
+	if err := invokeCLI(t.Context(), []string{"plugins", "inspect", "./[demo]"}, &out, &diag); err != nil || !strings.Contains(out.String(), `"name": "demo"`) {
+		t.Fatalf("inspect ./[demo]: %q, %q, %v", out.String(), diag.String(), err)
+	}
+	out.Reset()
+	diag.Reset()
+	if err := invokeCLI(t.Context(), []string{"add", `{"source":"./[demo]","kind":"plugin"}`}, &out, &diag); err != nil || !strings.Contains(out.String(), "demo\t1") {
+		t.Fatalf("add ./[demo]: %q, %q, %v", out.String(), diag.String(), err)
+	}
+	out.Reset()
+	diag.Reset()
+	if err := invokeCLI(t.Context(), []string{"search", "demo"}, &out, &diag); err != nil || !strings.Contains(out.String(), "demo\tlocal\tinstalled\t./[demo]\t") {
+		t.Fatalf("search demo after install: %q, %q, %v", out.String(), diag.String(), err)
 	}
 }

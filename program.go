@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"unicode"
 )
 
 type program struct {
@@ -30,7 +31,9 @@ func CommandText(args []any) string {
 	words := make([]string, len(args))
 	for i, value := range args {
 		word := value.(string)
-		if word == "" || strings.ContainsAny(word, " \t\r\n\v\f'\"$`\\|&;<>*?[]{}()!~#") {
+		if word == "" || strings.ContainsFunc(word, func(r rune) bool {
+			return unicode.IsSpace(r) || strings.ContainsRune("'\"$`\\|&;<>*?[]{}()!~#", r)
+		}) {
 			word = "'" + strings.ReplaceAll(word, "'", "'\\''") + "'"
 		}
 		words[i] = word
@@ -111,6 +114,10 @@ func containsType(t Type, name string) bool {
 }
 
 func arguments(args []any, inputs Values, key string, checking bool) ([]string, error) {
+	return argumentsWithFiles(args, inputs, key, checking, "", nil)
+}
+
+func argumentsWithFiles(args []any, inputs Values, key string, checking bool, nodeDir string, files map[string]string) ([]string, error) {
 	if len(args) == 0 {
 		return nil, fmt.Errorf("%s: supply a fixed program as the first argument", key)
 	}
@@ -133,6 +140,14 @@ func arguments(args []any, inputs Values, key string, checking bool) ([]string, 
 				return nil, fmt.Errorf("%s.value: supply a value, such as =inputs.name", where)
 			}
 			where += ".value"
+		}
+		if !checking && nodeDir != "" && flag == "" {
+			if resolved, rewritten, err := resolveNodeArg(raw, nodeDir, files, where); err != nil {
+				return nil, err
+			} else if rewritten {
+				result = append(result, resolved)
+				continue
+			}
 		}
 		value, err := programValue(raw, inputs, where)
 		items, list := value.([]any)
@@ -248,8 +263,86 @@ func loadProgram(value any, inputs, outputs Ports) (program, error) {
 	return p, nil
 }
 
+func resolveNodeArg(raw any, nodeDir string, files map[string]string, where string) (string, bool, error) {
+	lit, isStr := raw.(string)
+	if !isStr || referenceParts(lit) != nil {
+		return "", false, nil
+	}
+	if strings.HasPrefix(lit, "==") {
+		lit = lit[1:]
+	}
+	explicitLocal := strings.HasPrefix(lit, "./")
+	clean := filepath.Clean(lit)
+	if lit == "" || clean == "." || strings.HasPrefix(lit, "-") || filepath.IsAbs(lit) || !filepath.IsLocal(clean) {
+		return "", false, nil
+	}
+	cleanSlash := filepath.ToSlash(clean)
+	for f := range files {
+		fSlash := filepath.ToSlash(filepath.Clean(f))
+		if cleanSlash == fSlash || strings.HasPrefix(cleanSlash, fSlash+"/") || strings.HasPrefix(fSlash, cleanSlash+"/") {
+			if explicitLocal {
+				if found, err := containedHelperFile(nodeDir, clean); err == nil && found {
+					return "", false, fmt.Errorf("%s: %q matches both a staged file in run.files and a file in %s; rename the staged file in run.files", where, lit, nodeDir)
+				}
+			}
+			return "", false, nil
+		}
+	}
+	found, err := containedHelperFile(nodeDir, clean)
+	if err != nil {
+		if explicitLocal {
+			return "", false, fmt.Errorf("%s: helper file %q cannot be used: %w", where, lit, err)
+		}
+		return "", false, nil
+	}
+	if found {
+		return filepath.Join(nodeDir, clean), true, nil
+	}
+	if explicitLocal {
+		return "", false, fmt.Errorf("%s: helper file %q was not found in %s", where, lit, nodeDir)
+	}
+	return "", false, nil
+}
+
+func containedHelperFile(nodeDir, clean string) (bool, error) {
+	if strings.HasSuffix(clean, ".node") {
+		return false, nil
+	}
+	evalRoot, err := filepath.EvalSymlinks(nodeDir)
+	if err != nil {
+		return false, err
+	}
+	candidate := filepath.Join(nodeDir, clean)
+	if _, err := os.Lstat(candidate); err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	resolved, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return false, err
+	}
+	rel, err := filepath.Rel(evalRoot, resolved)
+	if err != nil || !filepath.IsLocal(rel) {
+		return false, fmt.Errorf("symlink %q points outside %s", clean, nodeDir)
+	}
+	if strings.HasSuffix(rel, ".node") {
+		return false, nil
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return false, err
+	}
+	return info.Mode().IsRegular(), nil
+}
+
 func (p program) run(ctx context.Context, project *Project, dir string, inputs Values, outputs Ports) (Values, error) {
-	args, err := arguments(p.Args, inputs, "run.args", false)
+	nodeDir := ""
+	if len(p.Files) > 0 {
+		nodeDir = dir
+	}
+	args, err := argumentsWithFiles(p.Args, inputs, "run.args", false, nodeDir, p.Files)
 	if err != nil {
 		return nil, err
 	}
@@ -278,7 +371,11 @@ func (p program) run(ctx context.Context, project *Project, dir string, inputs V
 				if err != nil {
 					return nil, err
 				}
-				source, err := os.Open(project.blob(value.(fileRef)))
+				ref, ok := value.(fileRef)
+				if !ok {
+					return nil, fmt.Errorf("run.files.%s: expected a stored file reference", name)
+				}
+				source, err := os.Open(project.blob(ref))
 				if err != nil {
 					return nil, err
 				}

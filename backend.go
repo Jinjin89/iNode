@@ -1,6 +1,7 @@
 package inode
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -21,12 +23,13 @@ type backend struct {
 	cancel   context.CancelFunc
 	offline  chan struct{}
 	mu       sync.Mutex
-	catalog  sync.Mutex
+	catalog  sync.RWMutex
 	active   map[string]*activeRun
 	wg       sync.WaitGroup
 	requests sync.WaitGroup
 	triggers *triggerService
 	host     *pluginHost
+	watcher  *projectWatcher
 }
 
 type activeRun struct {
@@ -94,6 +97,7 @@ func Serve(ctx context.Context, dir string) error {
 	defer cancel()
 	b := &backend{dir: dir, ctx: ctx, cancel: cancel, offline: make(chan struct{}), active: map[string]*activeRun{}}
 	b.host = &pluginHost{ctx: ctx, processes: map[string]*pluginProcess{}}
+	b.watcher = newProjectWatcher(ctx, dir, b.host)
 	defer b.host.close()
 	p.host = b.host
 	ready := make(chan struct{})
@@ -104,10 +108,13 @@ func Serve(ctx context.Context, dir string) error {
 		sent := false
 		line := func(value reply) error {
 			sent = true
+			rc := http.NewResponseController(w)
+			_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			defer rc.SetWriteDeadline(time.Time{})
 			if err := json.NewEncoder(w).Encode(value); err != nil {
 				return err
 			}
-			return http.NewResponseController(w).Flush()
+			return rc.Flush()
 		}
 		send := func(value any) error {
 			data, err := json.Marshal(value)
@@ -199,6 +206,7 @@ func Serve(ctx context.Context, dir string) error {
 	b.mu.Lock()
 	b.cancel()
 	b.mu.Unlock()
+	b.watcher.close()
 	<-ready
 	if err == nil {
 		err = startupErr
@@ -222,6 +230,16 @@ func interrupt(r *Record) {
 			interrupt(child)
 		}
 	}
+}
+
+func (b *backend) runNode(p *Project, use Definition, inputs Values, name, basedOn string) (string, error) {
+	if basedOn != "" && use.Workflow == nil {
+		target := strings.TrimSuffix(use.Name, ".flow")
+		if node := p.lookup(target); node.Workflow == nil || node.Version != basedOn {
+			return "", fmt.Errorf("workflow %q changed on disk; open it again before running", use.Name)
+		}
+	}
+	return b.startRun(p, newRun(use, inputs, name))
 }
 
 func (b *backend) startRun(p *Project, queued *Record) (string, error) {
@@ -269,6 +287,9 @@ func (b *backend) again(p *Project, id string) (string, error) {
 	if record.Unsaved {
 		use = Definition{Workflow: record.Workflow}
 	}
+	if record.Step != "" {
+		return b.runPart(p, use, record.Step, record.Inputs, record.Node, "")
+	}
 	queued := newRun(use, record.Inputs, record.Node)
 	queued.Source = record.Source
 	return b.startRun(p, queued)
@@ -285,6 +306,44 @@ func (b *backend) from(p *Project, id, step string, start bool) (any, error) {
 	}
 	queued := newRun(Definition{Workflow: preview.Workflow}, preview.Inputs, past.Node+" from "+step)
 	queued.Source = &preview.Source
+	return b.startRun(p, queued)
+}
+
+func (b *backend) runPart(p *Project, use Definition, step string, inputs Values, name, basedOn string) (string, error) {
+	use, original, err := p.resolveWorkflow(use)
+	if err != nil {
+		return "", err
+	}
+	if basedOn != "" && use.Workflow == nil && p.lookup(use.Name).Version != basedOn {
+		return "", fmt.Errorf("workflow %q changed on disk; open it again before running", use.Name)
+	}
+	var filtered Values
+	if inputs != nil {
+		filtered = Values{}
+		for _, key := range keys(inputs) {
+			if _, exists := original.Inputs[key]; !exists {
+				return "", Problems{{Input: key, Message: fmt.Sprintf("unknown port; remove it or choose one of %v", keys(original.Inputs))}}
+			}
+		}
+	}
+	part, err := p.RunPart(use, step)
+	if err != nil {
+		return "", err
+	}
+	if inputs != nil {
+		for _, key := range keys(inputs) {
+			if _, needed := part.Inputs[key]; needed {
+				filtered[key] = inputs[key]
+			}
+		}
+	}
+	runName := cmp.Or(name, "Unsaved workflow")
+	if use.Workflow == nil {
+		runName = use.Name
+	}
+	queued := newRun(Definition{Workflow: part}, filtered, runName)
+	queued.Step = step
+	queued.Unsaved = use.Workflow != nil
 	return b.startRun(p, queued)
 }
 

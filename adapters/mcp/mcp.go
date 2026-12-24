@@ -212,7 +212,7 @@ func (p *peer) catalog(ctx context.Context) (map[string]object, map[string]objec
 				doc += "\nMCP tool: " + name
 			}
 			inputs, doc := adapters.Describe(schema, doc)
-			nodes[key] = object{"doc": doc, "inputs": inputs, "outputs": object{"result": "object{response: " + response + ", files: list of file}"}}
+			nodes[key] = object{"doc": doc, "inputs": inputs, "outputs": object{"result": "object{text: text, response: " + response + ", files: list of file}"}}
 			tools[key] = object{"name": name, "structured": structured, "unsupported": unsupported(tool)}
 		}
 		catalogData, _ := json.Marshal(nodes)

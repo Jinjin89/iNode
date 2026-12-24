@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -18,12 +19,28 @@ func (p *Project) Save(name, basedOn string, value json.RawMessage) (Node, error
 	if name == "" || !filepath.IsLocal(name) || filepath.Base(name) != name {
 		return Node{}, fmt.Errorf("choose a workflow name without path separators")
 	}
-	if node, exists := p.nodes[name]; exists && node.Workflow == nil {
-		return Node{}, fmt.Errorf("node %q already exists; choose another name", name)
+	if existing, exists := p.nodes[name]; exists {
+		if existing.problem != nil {
+			return Node{}, existing.problem
+		}
+		if existing.Workflow == nil || existing.Version == "" || basedOn == "" {
+			return Node{}, fmt.Errorf("node %q already exists; choose another name", name)
+		}
+	} else if !portName(name) || strings.ContainsFunc(name, unicode.IsSpace) {
+		return Node{}, fmt.Errorf("choose a workflow name without dots, equals signs, whitespace or path separators")
 	}
 	var flow Workflow
 	if err := decode(value, &flow); err != nil {
 		return Node{}, err
+	}
+	var problems Problems
+	for _, input := range keys(flow.Inputs) {
+		if flow.Inputs[input].Optional {
+			problems = append(problems, Problem{Step: name, Input: input, Message: "workflow inputs need a value or a default; remove optional"})
+		}
+	}
+	if len(problems) > 0 {
+		return Node{}, problems
 	}
 	data, err := yaml.Marshal(flow)
 	if err != nil {

@@ -1,6 +1,7 @@
 package inode
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"time"
@@ -19,8 +21,50 @@ import (
 // notToolName matches what model APIs do not accept in a tool name.
 var notToolName = regexp.MustCompile(`[^\w-]`)
 
+// templateSlot matches {{key}} placeholders, including dotted paths such as {{user.name}}.
+var templateSlot = regexp.MustCompile(`\{\{\s*([^{}\s]+)\s*\}\}`)
+
 func builtins(dir string) map[string]Node {
 	client := &http.Client{Timeout: 30 * time.Second}
+	doHTTP := func(ctx context.Context, method, target string, headers Values, bearer, body string) (Values, error) {
+		method = strings.ToUpper(strings.TrimSpace(method))
+		if method == "" {
+			return nil, fmt.Errorf("input method: supply an HTTP method such as GET or POST")
+		}
+		var bodyReader io.Reader
+		if body != "" {
+			bodyReader = strings.NewReader(body)
+		}
+		request, err := http.NewRequestWithContext(ctx, method, target, bodyReader)
+		if err != nil {
+			return nil, err
+		}
+		for _, key := range keys(headers) {
+			value := headers[key]
+			switch value.(type) {
+			case string, float64, bool:
+				request.Header.Set(key, programText(value))
+			default:
+				return nil, fmt.Errorf("input headers.%s: supply a text, number, or bool header value", key)
+			}
+		}
+		if bearer != "" {
+			request.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		response, err := client.Do(request)
+		if err != nil {
+			return nil, err
+		}
+		defer response.Body.Close()
+		data, err := io.ReadAll(io.LimitReader(response.Body, 8<<20+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(data) > 8<<20 {
+			return nil, fmt.Errorf("response body over 8 MiB is unsupported")
+		}
+		return Values{"status": response.StatusCode, "body": string(data)}, nil
+	}
 	return map[string]Node{
 		"schedule.every": {
 			Doc: "Emit the time every interval in seconds, for example 60 for one minute.", NoOutsideEffect: true,
@@ -88,31 +132,54 @@ func builtins(dir string) map[string]Node {
 			},
 		},
 		"agent": {
-			Doc:    "Let an AI model call the given nodes as tools until it answers; the model chooses when to call them, including nodes with outside effects, and nothing asks first.",
-			Inputs: Ports{"goal": {Type: textType}, "model": {Type: typ("node(object) gives object{text: text, calls: list of object}")}, "tools": {Type: typ("list of node(any) gives any")}, "max": {Type: numberType, Default: float64(10)}}, Outputs: Ports{"result": {Type: textType}},
+			Doc: "Let an AI model call the given nodes as tools until it answers; the model chooses when to call them, including nodes with outside effects, and nothing asks first.",
+			Inputs: Ports{
+				"goal":         {Type: textType},
+				"instructions": {Type: textType, Optional: true},
+				"model":        {Type: typ("node(object) gives object{text: text, calls: list of object}")},
+				"tools":        {Type: typ("list of node(any) gives any"), Default: []any{}, acceptZeroInput: true},
+				"max":          {Type: numberType, Default: float64(10)},
+			},
+			Outputs: Ports{"result": {Type: textType}},
 			run: func(ctx context.Context, in Values, call Call) (Values, error) {
 				max, err := positiveCount(in["max"], "max")
 				if err != nil {
 					return nil, err
 				}
-				tools, open, definitions := map[string]*Step{}, map[string]string{}, []any{}
-				for _, item := range in["tools"].([]any) {
+				tools, open, openPorts, definitions := map[string]*Step{}, map[string][]string{}, map[string]Ports{}, []any{}
+				for i, item := range in["tools"].([]any) {
 					tool := item.(*Step)
 					name := notToolName.ReplaceAllString(tool.plan.Node.Name, "_")
+					if tool.Use.Workflow != nil {
+						candidate := fmt.Sprintf("tool_%d", i+1)
+						for n := 1; tools[candidate] != nil; n++ {
+							candidate = fmt.Sprintf("tool_%d", n)
+						}
+						name = candidate
+					}
+					openNames := []string{}
+					ports := Ports{}
 					fields := map[string]Type{}
-					for input, port := range tool.plan.Inputs {
+					for _, input := range keys(tool.plan.Inputs) {
+						port := tool.plan.Inputs[input]
 						if _, filled := tool.In[input]; !filled && port.required() {
-							open[name], fields[input] = input, port.Type
+							openNames = append(openNames, input)
+							ports[input] = port
+							fields[input] = port.Type
 						}
 					}
 					parameters := schema(Type{Name: "object", Fields: fields})
 					if tools[name] != nil || tool.plan.Node.Doc == "" || parameters == nil {
 						return nil, fmt.Errorf("tool %q: list each tool once, give it a description, and fill secret, file and node inputs in its box", name)
 					}
-					tools[name] = tool
+					tools[name], open[name], openPorts[name] = tool, openNames, ports
 					definitions = append(definitions, Values{"name": name, "description": tool.plan.Node.Doc, "parameters": parameters})
 				}
-				messages := []any{Values{"role": "user", "text": in["goal"]}}
+				messages := []any{}
+				if instructions, ok := in["instructions"].(string); ok && instructions != "" {
+					messages = append(messages, Values{"role": "system", "text": instructions})
+				}
+				messages = append(messages, Values{"role": "user", "text": in["goal"]})
 				for i := 0; i < max; i++ {
 					value, err := call(ctx, in["model"].(*Step), Values{"messages": messages, "tools": definitions})
 					if err != nil {
@@ -127,14 +194,42 @@ func builtins(dir string) map[string]Node {
 					for _, item := range calls {
 						request := item.(Values)
 						name, _ := request["name"].(string)
-						arguments, _ := request["input"].(Values)
 						if tools[name] == nil {
 							return nil, fmt.Errorf("the model called unknown tool %q; use a model that keeps to the given tools", name)
 						}
-						if _, err := match(arguments[open[name]], tools[name].plan.Inputs[open[name]].Type, nil); err != nil {
-							return nil, fmt.Errorf("the model called tool %q with unfit input %s: %w", name, open[name], err)
+						names, ports := open[name], openPorts[name]
+						rawArgs, hasInput := request["input"]
+						arguments, ok := rawArgs.(Values)
+						if !hasInput || !ok {
+							return nil, fmt.Errorf("the model called tool %q without an input object", name)
 						}
-						value, err := call(ctx, tools[name], arguments[open[name]])
+						for _, k := range keys(arguments) {
+							if _, ok := ports[k]; !ok {
+								return nil, fmt.Errorf("the model called tool %q with unknown input %q", name, k)
+							}
+						}
+						for _, inName := range names {
+							val, exists := arguments[inName]
+							if !exists {
+								return nil, fmt.Errorf("the model called tool %q without required input %s", name, inName)
+							}
+							if _, err := match(val, ports[inName].Type, nil); err != nil {
+								return nil, fmt.Errorf("the model called tool %q with unfit input %s: %w", name, inName, err)
+							}
+						}
+						var input any
+						switch len(names) {
+						case 0:
+						case 1:
+							input = arguments[names[0]]
+						default:
+							packed := Values{}
+							for _, inName := range names {
+								packed[inName] = arguments[inName]
+							}
+							input = packed
+						}
+						value, err := call(ctx, tools[name], input)
 						if ctx.Err() != nil {
 							return nil, ctx.Err()
 						}
@@ -193,6 +288,154 @@ func builtins(dir string) map[string]Node {
 			Inputs: Ports{"value": {Type: anyType}}, Outputs: Ports{"value": {Type: anyType}},
 			run: func(_ context.Context, in Values, _ Call) (Values, error) {
 				return Values{"value": in["value"]}, nil
+			},
+		},
+		"json.parse": {
+			Doc: "Parse JSON text into a value.", NoOutsideEffect: true,
+			Inputs: Ports{"text": {Type: textType}}, Outputs: Ports{"value": {Type: anyType}},
+			run: func(_ context.Context, in Values, _ Call) (Values, error) {
+				var value any
+				if err := json.Unmarshal([]byte(in["text"].(string)), &value); err != nil {
+					return nil, fmt.Errorf("input text: supply valid JSON: %w", err)
+				}
+				return Values{"value": value}, nil
+			},
+		},
+		"json.format": {
+			Doc: "Format a value as JSON text.", NoOutsideEffect: true,
+			Inputs: Ports{"value": {Type: anyType}}, Outputs: Ports{"text": {Type: textType}},
+			run: func(_ context.Context, in Values, _ Call) (Values, error) {
+				var buf bytes.Buffer
+				enc := json.NewEncoder(&buf)
+				enc.SetEscapeHTML(false)
+				if err := enc.Encode(in["value"]); err != nil {
+					return nil, err
+				}
+				return Values{"text": strings.TrimSuffix(buf.String(), "\n")}, nil
+			},
+		},
+		"data.equal": {
+			Doc: "Test whether two values are equal.", NoOutsideEffect: true,
+			Inputs: Ports{"a": {Type: anyType}, "b": {Type: anyType}}, Outputs: Ports{"value": {Type: boolType}},
+			run: func(_ context.Context, in Values, _ Call) (Values, error) {
+				a, err := jsonData(in["a"])
+				if err != nil {
+					return nil, err
+				}
+				b, err := jsonData(in["b"])
+				if err != nil {
+					return nil, err
+				}
+				return Values{"value": reflect.DeepEqual(a, b)}, nil
+			},
+		},
+		"bool.not": {
+			Doc: "Invert a boolean value.", NoOutsideEffect: true,
+			Inputs: Ports{"value": {Type: boolType}}, Outputs: Ports{"value": {Type: boolType}},
+			run: func(_ context.Context, in Values, _ Call) (Values, error) {
+				return Values{"value": !in["value"].(bool)}, nil
+			},
+		},
+		"bool.and": {
+			Doc: "Return true when both a and b are true.", NoOutsideEffect: true,
+			Inputs: Ports{"a": {Type: boolType}, "b": {Type: boolType}}, Outputs: Ports{"value": {Type: boolType}},
+			run: func(_ context.Context, in Values, _ Call) (Values, error) {
+				return Values{"value": in["a"].(bool) && in["b"].(bool)}, nil
+			},
+		},
+		"bool.or": {
+			Doc: "Return true when either a or b is true.", NoOutsideEffect: true,
+			Inputs: Ports{"a": {Type: boolType}, "b": {Type: boolType}}, Outputs: Ports{"value": {Type: boolType}},
+			run: func(_ context.Context, in Values, _ Call) (Values, error) {
+				return Values{"value": in["a"].(bool) || in["b"].(bool)}, nil
+			},
+		},
+		"text.template": {
+			Doc: "Replace {{key}} placeholders using values from an object, including dotted paths such as {{user.name}}.", NoOutsideEffect: true,
+			Inputs: Ports{"template": {Type: textType}, "values": {Type: Type{Name: "object"}}}, Outputs: Ports{"text": {Type: textType}},
+			run: func(_ context.Context, in Values, _ Call) (Values, error) {
+				text := in["template"].(string)
+				values := in["values"].(Values)
+				var out strings.Builder
+				last := 0
+				for _, match := range templateSlot.FindAllStringSubmatchIndex(text, -1) {
+					out.WriteString(text[last:match[0]])
+					key := text[match[2]:match[3]]
+					value, ok := values[key]
+					if !ok {
+						var err error
+						if value, err = selectPath(values, strings.Split(key, ".")); err != nil {
+							return nil, fmt.Errorf("input values: missing key %q (%s)", key, err)
+						}
+					}
+					switch value.(type) {
+					case string, float64, bool:
+						out.WriteString(programText(value))
+					default:
+						data, err := json.Marshal(value)
+						if err != nil {
+							return nil, err
+						}
+						out.Write(data)
+					}
+					last = match[1]
+				}
+				out.WriteString(text[last:])
+				return Values{"text": out.String()}, nil
+			},
+		},
+		"text.contains": {
+			Doc: "Test whether text contains part.", NoOutsideEffect: true,
+			Inputs: Ports{"text": {Type: textType}, "part": {Type: textType}}, Outputs: Ports{"value": {Type: boolType}},
+			run: func(_ context.Context, in Values, _ Call) (Values, error) {
+				return Values{"value": strings.Contains(in["text"].(string), in["part"].(string))}, nil
+			},
+		},
+		"text.split": {
+			Doc: `Split text on separator using standard string splitting (empty text returns [""]).`, NoOutsideEffect: true,
+			Inputs: Ports{"text": {Type: textType}, "separator": {Type: textType, Default: "\n"}}, Outputs: Ports{"parts": {Type: Type{Name: "list", Item: &textType}}},
+			run: func(_ context.Context, in Values, _ Call) (Values, error) {
+				raw := strings.Split(in["text"].(string), in["separator"].(string))
+				parts := make([]any, len(raw))
+				for i, part := range raw {
+					parts[i] = part
+				}
+				return Values{"parts": parts}, nil
+			},
+		},
+		"list.length": {
+			Doc: "Count the items in a list.", NoOutsideEffect: true,
+			Inputs: Ports{"items": {Type: typ("list of any")}}, Outputs: Ports{"count": {Type: numberType}},
+			run: func(_ context.Context, in Values, _ Call) (Values, error) {
+				return Values{"count": len(in["items"].([]any))}, nil
+			},
+		},
+		"list.append": {
+			Doc: "Return a new list with item appended at the end.", NoOutsideEffect: true,
+			Inputs: Ports{"items": {Type: typ("list of T")}, "item": {Type: typ("T")}}, Outputs: Ports{"result": {Type: typ("list of T")}},
+			run: func(_ context.Context, in Values, _ Call) (Values, error) {
+				items := in["items"].([]any)
+				result := make([]any, len(items)+1)
+				copy(result, items)
+				result[len(items)] = in["item"]
+				return Values{"result": result}, nil
+			},
+		},
+		"list.filter": {
+			Doc: "Call keep for each item, one at a time, returning items where keep gives true.", NoOutsideEffect: true,
+			Inputs: Ports{"over": {Type: typ("list of T")}, "keep": {Type: typ("node(T) gives bool")}}, Outputs: Ports{"result": {Type: typ("list of T")}},
+			run: func(ctx context.Context, in Values, call Call) (Values, error) {
+				result := []any{}
+				for _, item := range in["over"].([]any) {
+					value, err := call(ctx, in["keep"].(*Step), item)
+					if err != nil {
+						return nil, err
+					}
+					if value.(bool) {
+						result = append(result, item)
+					}
+				}
+				return Values{"result": result}, nil
 			},
 		},
 		"text.upper": {
@@ -279,20 +522,34 @@ func builtins(dir string) map[string]Node {
 			},
 		},
 		"http.get": {
-			Doc: "Get an HTTP response, including error statuses; requests time out after 30 seconds.", NoOutsideEffect: true,
-			Inputs: Ports{"url": {Type: textType}}, Outputs: Ports{"body": {Type: textType}, "status": {Type: numberType}},
+			Doc: "Get an HTTP response, including error statuses; bearer sets and overrides Authorization, bodies over 8 MiB fail, and requests time out after 30 seconds.", NoOutsideEffect: true,
+			Inputs: Ports{
+				"url":     {Type: textType},
+				"headers": {Type: Type{Name: "object"}, Optional: true},
+				"bearer":  {Type: Type{Name: "secret"}, Optional: true},
+			},
+			Outputs: Ports{"body": {Type: textType}, "status": {Type: numberType}},
 			run: func(ctx context.Context, in Values, _ Call) (Values, error) {
-				request, err := http.NewRequestWithContext(ctx, http.MethodGet, in["url"].(string), nil)
-				if err != nil {
-					return nil, err
-				}
-				response, err := client.Do(request)
-				if err != nil {
-					return nil, err
-				}
-				defer response.Body.Close()
-				body, err := io.ReadAll(response.Body)
-				return Values{"body": string(body), "status": response.StatusCode}, err
+				headers, _ := in["headers"].(Values)
+				bearer, _ := in["bearer"].(string)
+				return doHTTP(ctx, http.MethodGet, in["url"].(string), headers, bearer, "")
+			},
+		},
+		"http.request": {
+			Doc: "Send an HTTP request and return its status and body, including error statuses; body is sent as text (set Content-Type in headers), bearer sets and overrides Authorization, bodies over 8 MiB fail, and requests time out after 30 seconds.",
+			Inputs: Ports{
+				"method":  {Type: textType, Default: "GET"},
+				"url":     {Type: textType},
+				"headers": {Type: Type{Name: "object"}, Optional: true},
+				"body":    {Type: textType, Optional: true},
+				"bearer":  {Type: Type{Name: "secret"}, Optional: true},
+			},
+			Outputs: Ports{"status": {Type: numberType}, "body": {Type: textType}},
+			run: func(ctx context.Context, in Values, _ Call) (Values, error) {
+				headers, _ := in["headers"].(Values)
+				bearer, _ := in["bearer"].(string)
+				body, _ := in["body"].(string)
+				return doHTTP(ctx, in["method"].(string), in["url"].(string), headers, bearer, body)
 			},
 		},
 		"html.to_text": {

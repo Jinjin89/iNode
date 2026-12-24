@@ -40,6 +40,8 @@ func TestProjection(t *testing.T) {
 		{`{"type":"object","properties":{"猫":{"type":"string"}},"required":["猫"],"additionalProperties":false}`, "object{猫: text}", true},
 		{`{"type":"array","prefixItems":[{"type":"number"}],"items":{"type":"string"}}`, "any", false},
 		{`{"type":["string","null"]}`, "any", false},
+		{`{"type":"string","nullable":true}`, "any", false},
+		{`{"type":"object","nullable":true,"properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}`, "any", true},
 		{`{"oneOf":[{"type":"string"},{"type":"number"}]}`, "any", false},
 		{`{"$ref":"https://example.invalid/schema"}`, "any", false},
 		{`{"$ref":"#/$defs/recursive","$defs":{}}`, "any", false},

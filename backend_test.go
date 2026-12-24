@@ -145,7 +145,7 @@ func TestBackendOperations(t *testing.T) {
 		}
 	}
 	var id string
-	if err := json.Unmarshal(request(t, client, "run", "upper", Values{"text": "hi"}, "")[0], &id); err != nil {
+	if err := json.Unmarshal(request(t, client, "run", "upper", Values{"text": "hi"}, "", "")[0], &id); err != nil {
 		t.Fatal(err)
 	}
 	frames := request(t, client, "runs follow", id)
@@ -186,7 +186,7 @@ func TestBackendOperations(t *testing.T) {
 		op   string
 		args []any
 	}{
-		{"absent", nil}, {"show", nil}, {"show", []any{2}}, {"run", []any{"upper", Values{"extra": 1}, ""}},
+		{"absent", nil}, {"show", nil}, {"show", []any{2}}, {"run", []any{"upper", Values{"extra": 1}, "", ""}},
 		{"runs show", []any{"absent"}}, {"runs stop", []any{"absent"}}, {"runs follow", []any{"absent"}}, {"runs again", []any{"absent"}},
 	} {
 		if err := client.Call(context.Background(), test.op, test.args, func(json.RawMessage) error { return nil }); err == nil {
@@ -212,7 +212,7 @@ func TestFollowRunOrder(t *testing.T) {
 	p := fileProject(t, map[string]string{"x.flow": "steps:\n  a: {use: http.get, in: {url: " + server.URL + "/a}}\n  b: {use: http.get, after: [a], in: {url: " + server.URL + "/b}}\noutputs: {text: =b.body}"})
 	client := runningBackend(t, p.dir)
 	var id string
-	json.Unmarshal(request(t, client, "run", "x", Values{}, "")[0], &id)
+	json.Unmarshal(request(t, client, "run", "x", Values{}, "", "")[0], &id)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	select {
@@ -295,7 +295,7 @@ func TestStopRunsAndBackend(t *testing.T) {
 	client := runningBackend(t, p.dir)
 	for _, operation := range []string{"runs stop", "stop"} {
 		var id string
-		json.Unmarshal(request(t, client, "run", "x", Values{}, "")[0], &id)
+		json.Unmarshal(request(t, client, "run", "x", Values{}, "", "")[0], &id)
 		select {
 		case <-entered:
 		case <-time.After(5 * time.Second):
@@ -446,7 +446,7 @@ func TestStopDuringPluginSetup(t *testing.T) {
 	p := fileProject(t, map[string]string{"nodes/wait.node": "doc: Wait\nrun: python3 wait.py", "nodes/wait.py": "import signal\nsignal.pause()\n"})
 	client := runningBackend(t, p.dir)
 	var id string
-	json.Unmarshal(request(t, client, "run", "wait", Values{}, "")[0], &id)
+	json.Unmarshal(request(t, client, "run", "wait", Values{}, "", "")[0], &id)
 	source := pluginFolder(t)
 	manifest, err := os.ReadFile(filepath.Join(source, "plugin"))
 	if err != nil {
@@ -549,7 +549,7 @@ func TestBackendStartupServesAndWaits(t *testing.T) {
 		t.Fatal(response.Status)
 	}
 	cancelled, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	err = client.Call(cancelled, "run", []any{"first.probe", Values{"mode": "echo", "value": "must not run"}, ""}, func(json.RawMessage) error { return nil })
+	err = client.Call(cancelled, "run", []any{"first.probe", Values{"mode": "echo", "value": "must not run"}, "", ""}, func(json.RawMessage) error { return nil })
 	cancel()
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("request did not cancel its startup wait: %v", err)
@@ -563,7 +563,7 @@ func TestBackendStartupServesAndWaits(t *testing.T) {
 	ack := make(chan acknowledged, 1)
 	go func() {
 		var id string
-		err := client.Call(ctx, "run", []any{"first.probe", Values{"mode": "echo", "value": "ready"}, ""}, func(data json.RawMessage) error { return json.Unmarshal(data, &id) })
+		err := client.Call(ctx, "run", []any{"first.probe", Values{"mode": "echo", "value": "ready"}, "", ""}, func(data json.RawMessage) error { return json.Unmarshal(data, &id) })
 		ack <- acknowledged{id, err}
 	}()
 	select {
