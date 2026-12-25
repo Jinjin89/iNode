@@ -9,7 +9,7 @@ Everything is a **node**: named typed inputs, one job, named typed outputs. A **
 
 ## Procedure
 
-1. **Find nodes.** `inode nodes` lists name and description; `inode show <node>` gives exact inputs, outputs and types as JSON. Read `show` for every node before using it; do not guess port names.
+1. **Find nodes.** List them with `inode nodes`. Find matches with `inode fits agent model` for a node input or `inode fits report counts.do` for a workflow step (short for `steps.counts.in.do`). In boxes, leave `caller` inputs open and supply the inputs marked `fill`. Read `inode show <node>` for exact port names and types before using each node.
 2. **No node does the job?** Wrap a program as a `.node`, or add a plugin for a service or tool (both below). Computation is always a node: references select data and cannot calculate.
 3. **Write `name.flow`.** A new or edited workflow file, or `.node` file in `nodes/`, is live at once; nothing restarts. Trigger and plugin files are applied as described below.
 4. **`inode check name`**, fix every problem, then **`inode run name key=value …`** (or **`inode run name --to <step> key=value …`** to run only through one step and its upstream dependencies, ignoring unrelated downstream steps). Use **`inode extract <workflow> --steps s1,s2 [--inputs step.port,…] [--outputs step.port,…] [--save <name>]`** to turn steps into an inline or saved node.
@@ -35,7 +35,7 @@ outputs: {counts: =counts.result}
 - `in` fills inputs with written values or references: `=step.output`, `=inputs.name`, then dots into fields and list items (`=counts.result.0.count`; the run fails if the item is not there). A workflow input is required or has a default. References work inside written lists and objects. `==` writes a literal leading `=`.
 - A step runs as soon as what it references is ready, so independent steps run in parallel. `after: [step]` makes a step wait for another whose output it does not use.
 - Step and port names contain no dots. Give every workflow a `doc`; it is its description in `inode nodes`.
-- The page rewrites the file on save: comments are lost, and a `view` part (canvas positions) may appear. Leave `view` alone.
+- Saving in the browser rewrites the file and loses comments. Leave `view` alone. It may hold canvas positions and visual groupings of input and output ports on cards.
 
 ### Boxes: a node given to another node
 
@@ -101,14 +101,14 @@ answer:
   in:
     goal: =inputs.question
     instructions: Be brief.
-    model: {use: my_model, in: {key: model_key}}
+    model: {use: openai.chat, in: {key: model_key}}
     tools: [word_count]
     max: 5
 ```
 
 - The model calls tools without asking, outside effects included: list only tools the user accepts it using freely. `tools` defaults to `[]`; optional `instructions` prepends a `system` message when non-empty.
-- A tool is a node with zero, one, or several open plain-data inputs and one or more outputs.
-- No model node is built in; `examples/openai` provides `openai.ask` (single prompt) and `openai.chat` (for `agent.model`). `model` is any node with one open `object` input and one `object{text: text, calls: list of object}` output, usually a program node that calls a provider's API with the key as a `secret` input.
+- Give each tool a unique name, a description and at least one output. Leave only plain-data inputs open. Fill secret, file and node inputs in the box. `inode check` validates fixed tool lists. Dynamic lists are checked at run time.
+- `model` expects `node(object{messages: list of object, tools: list of object}) gives object{text: text, calls: list of object}`. No model is built in. The OpenAI starter provides `openai.chat` for this box and `openai.ask` for single prompts. For `openai.chat`, `inode check` catches an unfilled `key`. Fill it with a stored secret name. Leave only `request: object` open for `agent` to supply. Its unspecified fields make the connection unchecked.
 - It receives `{messages, tools}`. A message is `{role, text}` with role `user`, `assistant`, `tool` or `system`; an assistant message carries its `calls`, a tool message the `id` of the call it answers. A tool is `{name, description, parameters}`, `parameters` being a JSON Schema of its input.
 - It returns `{text, calls}`, each call `{id, name, input}` with `name` exactly as given in `tools`. A reply with no calls ends the step and its `text` is the result; `max` model calls without one fails.
 
@@ -187,6 +187,7 @@ setup: python3 setup.py      # optional, run once in the installed folder
 | `inode extract <workflow> --steps …` | `ExtractResult` JSON (or `{saved, extracted}` with `--save`) | errors exit 1 |
 | `inode check <workflow>` | JSON; `problems` is empty, `unchecked` lists connections only verified while running | problems exit 1, one line each naming step, input and fix |
 | `inode show <node>` | JSON description; a workflow also carries its definition | |
+| `inode fits <node or workflow> <port or path> [--all] [--json]` | ranked tab-separated name, status, detail and description. `--all` includes incompatible nodes and reasons. `--json` returns the full result. | with no matches, the default table is empty and stderr suggests what to try |
 | `inode runs` | one line per run, newest first: id, node, state, what started it | |
 | `inode runs show <id>` | JSON record: `state`, `inputs`, `outputs`, `error`, and `steps` | |
 | `inode search [query]` | tab-separated `name`, `origin`, `installed`, `source`, `doc` | |

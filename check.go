@@ -50,6 +50,8 @@ type checker struct {
 	report              CheckReport
 	root, scope         string
 	path                valuePath
+	unbound             valuePath
+	pureFills           Values
 	normalizeRootInputs bool
 }
 
@@ -67,14 +69,22 @@ func (p *Project) prepare(use Definition, inputs Values) (*Step, binding, CheckR
 }
 
 func (p *Project) prepareWith(use Definition, inputs Values, normalizeRootInputs bool) (*Step, binding, CheckReport) {
+	return checker{project: p, normalizeRootInputs: normalizeRootInputs}.prepare(use, inputs)
+}
+
+func (c checker) prepare(use Definition, inputs Values) (*Step, binding, CheckReport) {
 	use.Name = strings.TrimSuffix(use.Name, ".flow")
 	name := use.Name
 	if use.Workflow != nil {
 		name = "(inline)"
 	}
-	c := checker{project: p, root: name, scope: name, active: map[string]bool{}, normalizeRootInputs: normalizeRootInputs, report: CheckReport{
+	c.root, c.scope = name, name
+	if c.active == nil {
+		c.active = map[string]bool{}
+	}
+	c.report = CheckReport{
 		Problems: []Problem{}, Unchecked: []Problem{}, References: []Reference{}, Nodes: map[string]Node{},
-	}}
+	}
 	step := &Step{Use: use, In: inputs}
 	bound, _ := c.compile(step, name, nil, nil)
 	for i := range c.report.References {
@@ -226,11 +236,20 @@ func (c *checker) compile(step *Step, location string, tree Values, path valuePa
 	}
 	beforeBound := len(c.report.Problems)
 	c.report.Problems = append(c.report.Problems, bound.Problems...)
+	if node.check != nil {
+		for _, issue := range node.check(bound.Values) {
+			if issue.Step == "" {
+				issue.Step = location
+			}
+			c.report.Problems = append(c.report.Problems, issue)
+		}
+	}
 	if c.normalizeRootInputs && len(path) == 0 {
-		for i := range bound.Problems {
-			top := strings.SplitN(bound.Problems[i].Input, ".", 2)[0]
-			if _, explicit := step.In[top]; explicit {
-				c.report.Problems[beforeBound+i].Step = ""
+		for i := beforeBound; i < len(c.report.Problems); i++ {
+			issue := &c.report.Problems[i]
+			top := strings.SplitN(issue.Input, ".", 2)[0]
+			if _, explicit := step.In[top]; explicit && issue.Step == location {
+				issue.Step = ""
 			}
 		}
 	}
@@ -268,6 +287,9 @@ func (c *checker) compile(step *Step, location string, tree Values, path valuePa
 		value, exists := bound.Values[input]
 		if !exists && p.Inputs[input].required() {
 			value = want
+			if fill, ok := c.pureFills[input]; ok && len(path) == 0 {
+				value = fill
+			}
 		}
 		if effect := outsideEffect(value, want); p.effect == "" {
 			p.effect = effect
@@ -311,7 +333,13 @@ func (c *checker) workflow(p *plan, location string) {
 	flow := *original
 	flow.Inputs, flow.Steps, flow.Outputs = p.Inputs, map[string]Step{}, Values{}
 	p.Workflow, p.Outputs = &flow, Ports{}
-	tree := Values{"inputs": p.Inputs.tree()}
+	inputs := p.Inputs.tree()
+	if location == c.root {
+		for name, value := range c.pureFills {
+			inputs[name] = value
+		}
+	}
+	tree := Values{"inputs": inputs}
 	states := map[string]int{}
 	var get func(string) (any, error)
 	get = func(id string) (any, error) {
@@ -398,6 +426,9 @@ func (c *checker) references(location string, refs []Reference) map[string]bool 
 
 func (c *checker) expression(value any, want Type, location string, path valuePath, tree Values) any {
 	result, _ := walk(value, want, path, func(value any, want Type, path valuePath) (any, error) {
+		if c.unbound != nil && c.scope == c.root && slices.Equal(c.path.child(path...), c.unbound) {
+			return anyType, nil
+		}
 		if fileLike(value) {
 			if _, err := c.project.files(value, want, checkFiles, path...); err != nil {
 				c.error(location, path.String(), err)
@@ -607,7 +638,7 @@ func matchPort(value any, port Port, types map[string]Type) (bool, error) {
 			}
 		}
 	}
-	return match(value, port.Type, types)
+	return matchValue(value, port, types)
 }
 
 func bind(ports Ports, supplied Values, step, prefix string, types map[string]Type) binding {

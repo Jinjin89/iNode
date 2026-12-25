@@ -1133,3 +1133,66 @@ steps:
 		t.Fatalf("expected input \"team/tools.0.use\" error, got %v", err)
 	}
 }
+
+func TestRunPartInputCards(t *testing.T) {
+	p := project(t, map[string]string{"x": `inputs: {keep: text, drop: text}
+steps: {upper: {use: text.upper, in: {text: =inputs.keep}}}
+view:
+  cards:
+    inputs:
+      - {id: "", title: Main, ports: [drop]}
+      - {id: in2, title: More, ports: [drop, keep]}
+      - {id: in3, ports: [drop]}
+    outputs: [{id: out2, ports: []}]
+  positions:
+    '["inputs"]': {x: 1, y: 2}
+    '%5B%22cards%22%2C%22inputs%22%2C%22in2%22%5D': {x: 3, y: 4}
+    '["cards","inputs","in3"]': {x: 5, y: 6}
+    '["cards","outputs","in2"]': {x: 7, y: 8}
+    '["steps","upper"]': {x: 9, y: 10}`})
+	part, err := p.RunPart(Definition{Name: "x"}, "upper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Values{
+		"cards": Values{"inputs": []any{
+			Values{"id": "", "title": "Main", "ports": []any{}},
+			Values{"id": "in2", "title": "More", "ports": []any{"keep"}},
+		}},
+		"positions": Values{
+			`["inputs"]`: Values{"x": 1.0, "y": 2.0},
+			"%5B%22cards%22%2C%22inputs%22%2C%22in2%22%5D": Values{"x": 3.0, "y": 4.0},
+			`["steps","upper"]`:                            Values{"x": 9.0, "y": 10.0},
+		},
+	}
+	if !reflect.DeepEqual(part.View, want) {
+		t.Fatalf("part view: %#v", part.View)
+	}
+}
+
+func TestRunPartCardClaims(t *testing.T) {
+	p := project(t, map[string]string{"sample": `inputs: {a: text, b: text, drop: text}
+steps: {s: {use: text.contains, in: {text: =inputs.a, part: =inputs.b}}}
+view:
+  cards:
+    inputs:
+      - {id: first, ports: [drop]}
+      - {id: first, ports: [a]}
+      - {id: second, ports: [b, b]}
+      - {id: third, ports: [b]}
+  positions:
+    '["cards","inputs","first"]': {x: 1, y: 2}
+    '["cards","inputs","second"]': {x: 3, y: 4}
+    '["cards","inputs","third"]': {x: 5, y: 6}`})
+	part, err := p.RunPart(Definition{Name: "sample"}, "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Values{
+		"cards":     Values{"inputs": []any{Values{"id": "second", "ports": []any{"b"}}}},
+		"positions": Values{`["cards","inputs","second"]`: Values{"x": 3.0, "y": 4.0}},
+	}
+	if !reflect.DeepEqual(part.View, want) {
+		t.Fatalf("duplicate claims changed card ownership: %#v", part.View)
+	}
+}

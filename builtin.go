@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,6 +24,38 @@ var notToolName = regexp.MustCompile(`[^\w-]`)
 
 // templateSlot matches {{key}} placeholders, including dotted paths such as {{user.name}}.
 var templateSlot = regexp.MustCompile(`\{\{\s*([^{}\s]+)\s*\}\}`)
+
+type agentTool struct {
+	step  *Step
+	ports Ports
+}
+
+func validateAgentTools(raw any) (map[string]agentTool, []any, Problems) {
+	items, _ := raw.([]any)
+	tools, definitions := map[string]agentTool{}, []any{}
+	var problems Problems
+	for i, item := range items {
+		tool, ok := item.(*Step)
+		if !ok || tool == nil || tool.plan == nil {
+			continue // Dynamic references and broken steps have no static tool definition.
+		}
+		name := notToolName.ReplaceAllString(tool.plan.Name, "_")
+		if tool.Use.Workflow != nil {
+			name = fmt.Sprintf("tool_%d", i+1)
+			for n := 1; tools[name].step != nil; n++ {
+				name = fmt.Sprintf("tool_%d", n)
+			}
+		}
+		ports := tool.openInputs()
+		parameters := schema(typeOf(ports.tree()))
+		if tools[name].step != nil || tool.plan.Doc == "" || parameters == nil {
+			problems = append(problems, Problem{Input: "tools." + strconv.Itoa(i), Message: fmt.Sprintf("tool %q: list each tool once, give it a description, and fill secret, file and node inputs in its box", name)})
+		}
+		tools[name] = agentTool{tool, ports}
+		definitions = append(definitions, Values{"name": name, "description": tool.plan.Doc, "parameters": parameters})
+	}
+	return tools, definitions, problems
+}
 
 func builtins(dir string) map[string]Node {
 	client := &http.Client{Timeout: 30 * time.Second}
@@ -136,44 +169,23 @@ func builtins(dir string) map[string]Node {
 			Inputs: Ports{
 				"goal":         {Type: textType},
 				"instructions": {Type: textType, Optional: true},
-				"model":        {Type: typ("node(object) gives object{text: text, calls: list of object}")},
+				"model":        {Type: typ("node(object{messages: list of object, tools: list of object}) gives object{text: text, calls: list of object}")},
 				"tools":        {Type: typ("list of node(any) gives any"), Default: []any{}, acceptZeroInput: true},
 				"max":          {Type: numberType, Default: float64(10)},
 			},
 			Outputs: Ports{"result": {Type: textType}},
+			check: func(in Values) Problems {
+				_, _, problems := validateAgentTools(in["tools"])
+				return problems
+			},
 			run: func(ctx context.Context, in Values, call Call) (Values, error) {
 				max, err := positiveCount(in["max"], "max")
 				if err != nil {
 					return nil, err
 				}
-				tools, open, openPorts, definitions := map[string]*Step{}, map[string][]string{}, map[string]Ports{}, []any{}
-				for i, item := range in["tools"].([]any) {
-					tool := item.(*Step)
-					name := notToolName.ReplaceAllString(tool.plan.Node.Name, "_")
-					if tool.Use.Workflow != nil {
-						candidate := fmt.Sprintf("tool_%d", i+1)
-						for n := 1; tools[candidate] != nil; n++ {
-							candidate = fmt.Sprintf("tool_%d", n)
-						}
-						name = candidate
-					}
-					openNames := []string{}
-					ports := Ports{}
-					fields := map[string]Type{}
-					for _, input := range keys(tool.plan.Inputs) {
-						port := tool.plan.Inputs[input]
-						if _, filled := tool.In[input]; !filled && port.required() {
-							openNames = append(openNames, input)
-							ports[input] = port
-							fields[input] = port.Type
-						}
-					}
-					parameters := schema(Type{Name: "object", Fields: fields})
-					if tools[name] != nil || tool.plan.Node.Doc == "" || parameters == nil {
-						return nil, fmt.Errorf("tool %q: list each tool once, give it a description, and fill secret, file and node inputs in its box", name)
-					}
-					tools[name], open[name], openPorts[name] = tool, openNames, ports
-					definitions = append(definitions, Values{"name": name, "description": tool.plan.Node.Doc, "parameters": parameters})
+				tools, definitions, problems := validateAgentTools(in["tools"])
+				if len(problems) != 0 {
+					return nil, problems
 				}
 				messages := []any{}
 				if instructions, ok := in["instructions"].(string); ok && instructions != "" {
@@ -194,10 +206,11 @@ func builtins(dir string) map[string]Node {
 					for _, item := range calls {
 						request := item.(Values)
 						name, _ := request["name"].(string)
-						if tools[name] == nil {
+						tool := tools[name]
+						if tool.step == nil {
 							return nil, fmt.Errorf("the model called unknown tool %q; use a model that keeps to the given tools", name)
 						}
-						names, ports := open[name], openPorts[name]
+						names, ports := keys(tool.ports), tool.ports
 						rawArgs, hasInput := request["input"]
 						arguments, ok := rawArgs.(Values)
 						if !hasInput || !ok {
@@ -229,7 +242,7 @@ func builtins(dir string) map[string]Node {
 							}
 							input = packed
 						}
-						value, err := call(ctx, tools[name], input)
+						value, err := call(ctx, tool.step, input)
 						if ctx.Err() != nil {
 							return nil, ctx.Err()
 						}

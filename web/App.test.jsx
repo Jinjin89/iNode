@@ -1,5 +1,5 @@
 import { beforeEach, expect, it, vi } from 'vitest';
-import { content, diagnosticAction, emptyReport } from './model';
+import { content, diagnosticAction, emptyReport, handle } from './model';
 
 const harness = vi.hoisted(() => ({
   slots: [],
@@ -64,6 +64,7 @@ vi.mock('./Canvas', () => ({
   },
   Dialog: () => null,
   Field: () => null,
+  hasUnwiredOutputs: vi.fn(() => false),
   owner: () => null,
   ownsPage: () => true,
   press: fn => fn(),
@@ -77,22 +78,26 @@ vi.mock('./Canvas', () => ({
   useShortcuts: handlers => { harness.shortcuts = handlers; },
 }));
 vi.mock('./client', () => ({
-  op: { help: 'help', nodes: 'nodes', runs: 'runs', show: 'show', save: 'save', check: 'check', run: 'run', 'run part': 'run part', 'runs follow': 'runs follow', 'runs from': 'runs from', 'runs again': 'runs again', 'runs stop': 'runs stop', watch: 'watch', 'secret list': 'secret list', 'trigger list': 'trigger list' },
+  op: { 'plugins inspect': 'plugins inspect', search: 'search', add: 'add', plugins: 'plugins', help: 'help', nodes: 'nodes', runs: 'runs', show: 'show', save: 'save', check: 'check', run: 'run', 'run part': 'run part', 'runs follow': 'runs follow', 'runs from': 'runs from', 'runs again': 'runs again', 'runs stop': 'runs stop', watch: 'watch', 'secret list': 'secret list', 'trigger list': 'trigger list' },
   call: (operation, ...args) => {
     harness.calls.push([operation, ...args]);
     return harness.callImpl(operation, ...args);
   },
 }));
 vi.mock('./When', () => ({ When: props => { harness.whenProps = props; return null; } }));
-vi.mock('./Secrets', () => ({ Secrets: props => { harness.secretsProps = props; return null; } }));
+vi.mock('./Secrets', () => ({ NewSecretDialog: () => null, Secrets: props => { harness.secretsProps = props; return null; } }));
 vi.mock('./Runs', () => ({ Runs: () => null }));
 vi.mock('./Value', () => ({ Duration: () => null, Value: () => null }));
 vi.mock('./Guide', () => ({ Guide: () => null }));
-vi.mock('./Plugins', () => ({ Plugins: () => null }));
+vi.mock('./Plugins', async original => {
+  const plugins = await original();
+  return { ...plugins, inspectSourceWith: vi.fn(plugins.inspectSourceWith) };
+});
 vi.mock('./Icon', () => ({ Icon: () => null }));
 
+import { Plugins, PluginInspection, inspectSourceWith } from './Plugins';
 import { App } from './App';
-import { Canvas, DiagnosticAction } from './Canvas';
+import { Canvas, DiagnosticAction, hasUnwiredOutputs } from './Canvas';
 import { When } from './When';
 import { Secrets } from './Secrets';
 
@@ -141,6 +146,7 @@ beforeEach(() => {
   harness.canvasProps = null;
   harness.calls = [];
   harness.replies = [];
+  harness.replyHandlers = [];
   harness.shortcuts = null;
   harness.callImpl = () => (async function* () {})();
   globalThis.document = { querySelector: () => null, querySelectorAll: () => [], activeElement: null };
@@ -1084,6 +1090,25 @@ it('invalidates stale catalog replies on replace and safely handles Reload from 
   expect(findProps(harness.rendered, el => el.props?.className === 'notice disk-change')).toBeTruthy();
 });
 
+it.each(['Save', 'Run'])('blocks %s for an unwired output in a closed inline editor', async action => {
+  const workflow = { steps: { inner: { use: { outputs: { result: '' } } } } };
+  harness.callImpl = op => (async function* () {
+    if (op === 'show') yield { name: 'w', version: 'v1', workflow: {} };
+  })();
+  renderApp();
+  await flush();
+  await harness.canvasProps.onOpen('w');
+  renderApp();
+  harness.canvasProps.onEdit(workflow);
+  harness.canvasProps.onCheck({ document: content(workflow), report: emptyReport });
+  renderApp();
+  hasUnwiredOutputs.mockImplementationOnce(current => current === workflow);
+  findProps(harness.rendered, el => el.type === 'button' && (action === 'Save' ? el.props.children === 'Save' : el.props.className === 'primary')).onClick();
+  await flush();
+  expect(harness.calls.some(([op]) => op === 'save' || op === 'run')).toBe(false);
+  expect(JSON.stringify(findProps(harness.rendered, el => el.props?.role === 'alert'))).toContain('Connect each unwired output or choose Write value before continuing.');
+});
+
 it('retains drafts outside removable/morphed Field widgets, blocks Save/Run until discarded (#E)', async () => {
   const { Field } = await vi.importActual('./Canvas');
   const wf = { inputs: {}, steps: { a: { use: 'noop' } }, outputs: {} };
@@ -1622,6 +1647,7 @@ it('rechecks required run inputs after blur and submits the corrected value once
   findProps(harness.rendered, el => el.type === 'button' && el.props.className === 'primary').onClick();
   await flush();
   const field = () => findProps(harness.rendered, el => el.props?.label === 'count');
+  const requiredLabel = () => findProps(harness.rendered, el => el.type === 'small' && el.props.children === 'Required');
   const reportValidity = vi.fn(() => false);
   document.querySelector = selector => selector === '#run-inputs :invalid' && field()?.required ? { reportValidity } : null;
   const submit = async value => {
@@ -1630,9 +1656,414 @@ it('rechecks required run inputs after blur and submits the corrected value once
     await flush();
   };
   expect(field().value).toBe(1);
+  // Keep the label in place so blur cannot move Start run between pointerdown and click.
+  expect(requiredLabel()).toBeTruthy();
   await submit(undefined);
+  expect(requiredLabel()).toBeTruthy();
   expect(harness.calls.some(([op]) => op === 'run')).toBe(false);
   expect(reportValidity).toHaveBeenCalledOnce();
   await submit(2);
   expect(harness.calls.filter(([op]) => op === 'run')).toEqual([['run', 'w', { count: 2 }, 'w', 'v1']]);
+});
+
+it('edits the workflow description in the toolbar and undoes a focus visit together', () => {
+  renderApp();
+  const toolbar = findProps(harness.rendered, el => el.props?.className?.split(' ').includes('toolbar'));
+  const field = findProps(toolbar.children, el => el.props?.['aria-label'] === 'Workflow description');
+  expect(field.placeholder).toBe('Add a description…');
+  field.onFocus();
+  field.onChange({ target: { value: 'A' } });
+  field.onChange({ target: { value: 'A workflow' } });
+  renderApp();
+  expect(harness.canvasProps.workflow.doc).toBe('A workflow');
+  harness.shortcuts.undo();
+  renderApp();
+  expect(harness.canvasProps.workflow.doc).toBeUndefined();
+});
+
+it('inspects an available plugin on Canvas and refreshes the catalog and install log after confirmation', async () => {
+  const plugin = { name: 'api', source: 'api', version: '1' };
+  harness.callImpl = op => (async function* () {
+    if (op === 'nodes') yield [];
+    if (op === 'add') yield 'Installed api';
+    if (op === 'plugins') yield [{ ...plugin, version: '2' }];
+  })();
+  renderApp();
+  await flush();
+  const search = () => harness.replyHandlers.findLast(([op]) => op === 'search')[1];
+  const receive = search();
+  receive([plugin]);
+  renderApp();
+  expect(harness.canvasProps.availablePlugins).toEqual([plugin]);
+  inspectSourceWith.mockImplementationOnce(({ setDraft, source }) => setDraft({ source }));
+  harness.canvasProps.onAddPlugin('api');
+  renderApp();
+  expect(inspectSourceWith).toHaveBeenCalledWith(expect.objectContaining({ source: 'api', install: expect.any(Function) }));
+  expect(harness.canvasProps).toBeTruthy();
+  const inspection = findProps(harness.rendered, el => el.type === PluginInspection);
+  expect(inspection.draft).toEqual({ source: 'api' });
+  expect(harness.calls.some(([op]) => op === 'add')).toBe(false);
+  await inspection.change('add', inspection.draft, plugin);
+  inspection.setDraft(null);
+  renderApp();
+  expect(search()).not.toBe(receive);
+  findProps(harness.rendered, el => el.props?.children === 'Plugins').onClick();
+  renderApp();
+  expect(findProps(harness.rendered, el => el.type === Plugins)).toMatchObject({ log: 'Installed api', changed: { api: 'version' } });
+});
+
+it('inspects plugin workflows read-only and restores unsaved edits on Back or Escape', async () => {
+  const workflow = { inputs: {}, steps: { call: { use: 'noop' } } };
+  harness.callImpl = (op, name) => (async function* () {
+    if (op === 'show') yield { name, workflow };
+  })();
+  renderApp();
+  harness.canvasProps.onEdit({ doc: 'keep me' });
+  renderApp();
+  for (const action of ['Back', 'Escape']) {
+    await harness.canvasProps.onInspect('api.example');
+    renderApp();
+    expect(harness.canvasProps).toMatchObject({ readOnlyMode: 'plugin', workflow });
+    expect(harness.canvasProps.onEdit).toBeUndefined();
+    expect(findProps(harness.rendered, el => el.props?.children === 'Save a copy')).toBeTruthy();
+    if (action === 'Back') findProps(harness.rendered, el => el.props?.children === 'Back to editing').onClick();
+    else harness.shortcuts.close({}, false);
+    renderApp();
+    expect(harness.canvasProps.workflow.doc).toBe('keep me');
+    expect(harness.canvasProps.onEdit).toBeTypeOf('function');
+  }
+});
+
+it('runs a catalog node with no inputs immediately', async () => {
+  harness.callImpl = (op, name) => (async function* () {
+    if (op === 'show') yield { name, inputs: {} };
+    if (op === 'run') yield 'r1';
+  })();
+  renderApp();
+  await harness.canvasProps.onRunNode('noop');
+  renderApp();
+  expect(harness.calls).toContainEqual(['run', 'noop', {}, 'noop', '']);
+  expect(harness.replies).toContainEqual(['runs follow', 'r1']);
+  expect(hasRunInputsForm(harness.rendered)).toBe(false);
+});
+
+it('prefills only declared standalone inputs and runs independently of editor validation', async () => {
+  harness.callImpl = (op, name) => (async function* () {
+    if (op === 'show') yield { name, inputs: { text: { kind: 'text' }, extra: { kind: 'text', optional: true } } };
+    if (op === 'runs') yield [{ node: 'upper', inputs: { text: 'last', old: 1 } }];
+    if (op === 'run') yield 'r2';
+  })();
+  renderApp();
+  harness.canvasProps.onCheck({ document: content(harness.canvasProps.workflow), report: { ...emptyReport, problems: [{}] } });
+  await harness.canvasProps.onRunNode('upper');
+  renderApp();
+  const form = () => findProps(harness.rendered, el => el.props?.id === 'run-inputs');
+  expect(findProps(form().children, el => el.type === 'h2').children).toBe('Run upper');
+  const text = findProps(form().children, el => el.props?.label === 'text');
+  expect(text.value).toBe('last');
+  expect(findProps(form().children, el => el.props?.label === 'extra').required).toBe(false);
+  text.onChange('next');
+  renderApp();
+  form().onSubmit({ preventDefault() {} });
+  await flush();
+  expect(harness.calls).toContainEqual(['run', 'upper', { text: 'next' }, 'upper', '']);
+  expect(harness.replies).toContainEqual(['runs follow', 'r2']);
+});
+
+it('groups workflow run inputs by card while submitting flat values', async () => {
+  const workflow = { inputs: { a: 'text', b: 'text' }, view: { cards: { inputs: [{ id: 'in2', title: 'Options', ports: ['b'] }] } } };
+  renderApp();
+  harness.canvasProps.onEdit(workflow);
+  harness.canvasProps.onCheck({ document: content(workflow), report: emptyReport });
+  renderApp();
+  findProps(harness.rendered, el => el.type === 'button' && el.props.className === 'primary').onClick();
+  await flush();
+  const form = () => findProps(harness.rendered, el => el.props?.id === 'run-inputs');
+  for (const [label, title] of [['a', 'Inputs'], ['b', 'Options']]) {
+    const group = findProps(form().children, el => el.props?.className === 'run-group' && el.props.children[0].props.children === title);
+    findProps(group.children, el => el.props?.label === label).onChange(label);
+  }
+  renderApp();
+  form().onSubmit({ preventDefault() {} });
+  await flush();
+  expect(harness.calls).toContainEqual(['run', workflow, { a: 'a', b: 'b' }, 'Unsaved workflow', '']);
+});
+
+it('checks every Inputs card and its selected inspector for Run to here, excluding unrelated steps', async () => {
+  const workflow = { inputs: { a: 'text', b: 'text' }, steps: { x: { use: 'noop' }, y: { use: 'noop' } },
+    view: { cards: { inputs: [{ id: 'in2', ports: ['b'] }] } } };
+  renderApp();
+  harness.canvasProps.onEdit(workflow);
+  harness.canvasProps.onCheck({ document: content(workflow), report: emptyReport });
+  renderApp();
+  const reportValidity = vi.fn();
+  const extra = handle(['cards', 'inputs', 'in2']);
+  let selected = extra, invalidCard = extra;
+  document.querySelectorAll = selector => selector.includes('.react-flow__node') ? [handle(['inputs']), extra, handle(['steps', 'y'])].map(id => ({
+    getAttribute: () => id,
+    querySelector: () => invalidCard === id ? { reportValidity } : null,
+  })).concat(selector.includes('.editor-inspector') ? [{ getAttribute: () => selected, querySelector: () => ({ reportValidity }) }] : []) : [];
+  harness.canvasProps.onRunPart('x');
+  invalidCard = '';
+  harness.canvasProps.onRunPart('x');
+  expect(reportValidity).toHaveBeenCalledTimes(2);
+  selected = handle(['steps', 'y']);
+  harness.canvasProps.onRunPart('x');
+  await flush();
+  expect(harness.calls.filter(([op]) => op === 'run part')).toHaveLength(1);
+});
+
+it('saves the inspected workflow as a new editable copy', async () => {
+  const workflow = { doc: 'Plugin example', steps: { a: { use: 'noop' } } };
+  harness.callImpl = (op, name) => (async function* () {
+    if (op === 'show' || op === 'save') yield { name, workflow, version: name === 'copy' ? 'v1' : '' };
+  })();
+  renderApp();
+  await harness.canvasProps.onInspect('api.example');
+  renderApp();
+  findProps(harness.rendered, el => el.props?.children === 'Save a copy').onClick();
+  renderApp();
+  findProps(harness.rendered, el => el.props?.['aria-label'] === 'Workflow name').onChange({ target: { value: 'copy' } });
+  renderApp();
+  findProps(harness.rendered, el => el.type === 'form').onSubmit({ preventDefault() {} });
+  await flush(12);
+  expect(harness.calls).toContainEqual(['save', 'copy', '', workflow]);
+  expect(harness.canvasProps.workflow).toEqual(workflow);
+  expect(harness.canvasProps.onEdit).toBeTypeOf('function');
+  expect(findProps(harness.rendered, el => el.type === 'strong' && el.props.children === 'copy')).toBeTruthy();
+});
+
+function followRecord(record) {
+  harness.replyHandlers.findLast(([operation]) => operation === 'runs follow')[1](record);
+  renderApp();
+}
+
+it('runs the reviewed saved version and returns to the unsaved editor without importing or attaching results', async () => {
+  const editor = { doc: 'Keep this', view: { positions: { a: { x: 5, y: 8 } } } };
+  const other = { steps: { b: { use: 'noop' } }, view: { positions: {} } };
+  harness.callImpl = (op, name) => (async function* () {
+    if (op === 'show') yield { name, version: 'v1', workflow: other };
+    if (op === 'run') yield 'r';
+  })();
+  renderApp();
+  harness.canvasProps.onEdit(editor);
+  renderApp();
+  await harness.canvasProps.onRunNode('other');
+  renderApp();
+  expect(harness.calls).toContainEqual(['run', 'other', {}, 'other', 'v1']);
+  followRecord({ id: 'r', node: 'other', workflow: other, state: 'done', finished: '2026-01-01' });
+  expect(harness.canvasProps.workflow).toEqual(other);
+  findProps(harness.rendered, el => el.props?.children === 'Back to editing').onClick();
+  renderApp();
+  expect(harness.canvasProps.workflow).toEqual(editor);
+  expect(harness.canvasProps.onEdit).toBeTypeOf('function');
+  expect(harness.canvasProps.stepRun).toBeNull();
+  expect(harness.calls.filter(([op]) => op === 'show')).toHaveLength(1);
+});
+
+it('ignores nested form submits, pins the reviewed version and returns to plugin inspection', async () => {
+  const workflow = { doc: 'Read only' };
+  harness.callImpl = (op, name) => (async function* () {
+    if (op === 'show') yield name === 'api.demo' ? { name, workflow } : { name, inputs: { text: 'text' }, version: 'v7' };
+    if (op === 'run') yield 'r';
+  })();
+  renderApp();
+  await harness.canvasProps.onInspect('api.demo');
+  renderApp();
+  expect(harness.canvasProps.workflowName).toBe('api.demo');
+  await harness.canvasProps.onRunNode('saved');
+  renderApp();
+  findProps(harness.rendered, el => el.props?.label === 'text').onChange('hello');
+  renderApp();
+  const form = findProps(harness.rendered, el => el.props?.id === 'run-inputs');
+  form.onSubmit({ target: {}, currentTarget: form, preventDefault() {} });
+  await flush();
+  expect(harness.calls.some(([op]) => op === 'run')).toBe(false);
+  form.onSubmit({ target: form, currentTarget: form, preventDefault() {} });
+  await flush();
+  expect(harness.calls).toContainEqual(['run', 'saved', { text: 'hello' }, 'saved', 'v7']);
+  followRecord({ id: 'r', node: 'saved', workflow: { doc: 'other' }, state: 'done' });
+  findProps(harness.rendered, el => el.props?.children === 'Back to editing').onClick();
+  renderApp();
+  expect(harness.canvasProps).toMatchObject({ workflowName: 'api.demo', readOnlyMode: 'plugin', workflow });
+  expect(harness.canvasProps.onEdit).toBeUndefined();
+});
+
+it.each([{}, { text: 'text' }])('refreshes the catalog on a version conflict without retrying standalone inputs %j', async inputs => {
+  harness.callImpl = (op, name) => (async function* () {
+    if (op === 'show') yield { name, inputs, version: 'v1' };
+    if (op === 'nodes') yield [{ name: 'saved', inputs, version: 'v2' }];
+    if (op === 'run') throw new Error('workflow "saved" changed on disk');
+  })();
+  renderApp();
+  await flush();
+  harness.calls = [];
+  await harness.canvasProps.onRunNode('saved');
+  renderApp();
+  if (inputs.text) {
+    findProps(harness.rendered, el => el.props?.label === 'text').onChange('reviewed');
+    renderApp();
+    findProps(harness.rendered, el => el.props?.id === 'run-inputs').onSubmit({ preventDefault() {} });
+  }
+  await flush();
+  expect(harness.calls.filter(([op]) => op === 'run')).toEqual([['run', 'saved', inputs.text ? { text: 'reviewed' } : {}, 'saved', 'v1']]);
+  expect(harness.calls).toContainEqual(['nodes']);
+  expect(hasRunInputsForm(harness.rendered)).toBe(false);
+  expect(hasErrorNotice(harness.rendered)).toBe(true);
+});
+
+it('passes live standalone bindings, paths and plugin actions to box fields', async () => {
+  const plugin = { name: 'openai', source: 'starter:openai' };
+  harness.callImpl = op => (async function* () {
+    if (op === 'show') yield { name: 'agent', inputs: { model: { kind: 'node' }, tools: { kind: 'list' } } };
+  })();
+  renderApp();
+  harness.replyHandlers.find(([op]) => op === 'search')[1]([plugin]);
+  await harness.canvasProps.onRunNode('agent');
+  renderApp();
+  const model = () => findProps(harness.rendered, el => el.props?.label === 'model');
+  expect(model()).toMatchObject({ ownerName: 'agent', availablePlugins: [plugin], path: ['steps', 'run', 'in', 'model'],
+    workflowDefinition: { steps: { run: { use: 'agent', in: {} } } } });
+  expect(model().onAddPlugin).toBe(harness.canvasProps.onAddPlugin);
+  const tools = [{ use: 'text.upper' }];
+  findProps(harness.rendered, el => el.props?.label === 'tools').onChange(tools);
+  renderApp();
+  expect(model().workflowDefinition.steps.run.in).toEqual({ tools });
+});
+
+it.each(['navigate', 'run', 'showRun', 'open'])('ignores delayed workflow inspection after %s', async action => {
+  const slow = Promise.withResolvers();
+  harness.callImpl = (op, name) => (async function* () {
+    if (op === 'show') yield name === 'slow' ? slow.promise : { name, version: 'v1', workflow: { doc: 'newer' } };
+    if (op === 'run') yield 'r';
+  })();
+  renderApp();
+  await flush();
+  const inspect = harness.canvasProps.onInspect('slow');
+  if (action === 'navigate') findProps(harness.rendered, el => el.props?.children === 'Runs').onClick();
+  if (action === 'run') await harness.canvasProps.onRunNode('saved');
+  if (action === 'showRun') harness.canvasProps.onOpenRun('r');
+  if (action === 'open') await harness.canvasProps.onOpen('saved');
+  if (action === 'showRun' || action === 'open') slow.reject(new Error('obsolete inspection'));
+  else slow.resolve({ name: 'slow', workflow: { doc: 'stale' } });
+  await inspect;
+  renderApp();
+  expect(hasErrorNotice(harness.rendered)).toBe(false);
+  if (action === 'navigate') expect(harness.canvasProps).toBeNull();
+  else if (action === 'open') expect(harness.canvasProps).toMatchObject({ workflowName: 'saved', workflow: { doc: 'newer' } });
+  else expect(harness.replies).toContainEqual(['runs follow', 'r']);
+});
+
+it('discards cached and historical run values on rename, deletion or type change while keeping card-only edits', async () => {
+  const inputs = { key: 'secret', removed: 'text', count: 'number', keep: 'text' };
+  const workflow = { inputs, steps: { task: { use: 'noop' } } };
+  const old = { key: 'old-secret', removed: 'gone', count: 7, keep: 'keep' };
+  harness.callImpl = (op, name) => (async function* () {
+    if (op === 'show') yield { name, version: 'v1', workflow };
+    if (op === 'runs') yield [{ node: 'saved', inputs: old }];
+  })();
+  renderApp();
+  await flush();
+  await harness.canvasProps.onOpen('saved');
+  renderApp();
+  harness.canvasProps.onCheck({ document: content(workflow), report: emptyReport });
+  renderApp();
+  findProps(harness.rendered, el => el.type === 'button' && el.props.className === 'primary').onClick();
+  await flush();
+  const field = label => findProps(harness.rendered, el => el.props?.label === label);
+  const edit = async change => {
+    harness.canvasProps.onEdit(current => ({ ...current, ...change }));
+    await flush();
+  };
+  field('keep').onChange('edited');
+  field('key').onChange('new-secret');
+  renderApp();
+  await edit({ view: { cards: { inputs: [{ id: 'in2', ports: ['key'] }] } } });
+  expect(field('key').value).toBe('new-secret');
+  await edit({ inputs: { config: 'secret', removed: 'text', count: 'number', keep: 'text' } });
+  expect(field('config').value).toBeUndefined();
+  await edit({ inputs: { config: 'secret', count: 'text', keep: { type: 'text' } } });
+  expect(field('count').value).toBeUndefined();
+  await edit({ inputs });
+  expect(field('keep').value).toBe('edited');
+  for (const name of ['key', 'removed', 'count']) expect(field(name).value).toBeUndefined();
+  const references = [{ path: ['steps', 'task', 'in', 'token'], from: ['inputs', 'key'] }];
+  harness.canvasProps.onCheck({ document: content(workflow), report: { ...emptyReport, references } });
+  renderApp();
+  harness.canvasProps.onRunPart('task');
+  await flush();
+  expect(field('key').value).toBeUndefined();
+  expect(harness.calls.some(([op]) => op === 'run part')).toBe(false);
+});
+
+it('uses the recorded pruned view when opening a full partial run', () => {
+  const view = { cards: { inputs: [{ id: 'kept', ports: ['a'] }] } };
+  renderApp();
+  harness.canvasProps.onEdit({ view: { cards: { inputs: [...view.cards.inputs, { id: 'extra', ports: [] }] } } });
+  renderApp();
+  harness.canvasProps.onOpenRun('part');
+  renderApp();
+  followRecord({ id: 'part', step: 'a', node: 'saved', workflow: { view }, state: 'done' });
+  expect(harness.canvasProps.workflow.view).toEqual(view);
+});
+
+it.each([false, true])('invalidates Canvas Add when Remove opens, even if already dismissed (%s)', async dismiss => {
+  const inspection = Promise.withResolvers();
+  harness.callImpl = op => (async function* () {
+    if (op === 'plugins inspect') yield inspection.promise;
+  })();
+  renderApp();
+  await flush();
+  const pending = harness.canvasProps.onAddPlugin('slow');
+  expect(harness.calls).toContainEqual(['plugins inspect', 'slow']);
+  findProps(harness.rendered, el => el.props?.children === 'Plugins').onClick();
+  renderApp();
+  const plugins = findProps(harness.rendered, el => el.type === Plugins);
+  const remove = vi.fn();
+  plugins.ask('Remove plugin?', 'Remove the other plugin?', 'Remove plugin', remove);
+  expect(plugins.canConfirm()).toBe(false);
+  renderApp();
+  if (dismiss) {
+    findProps(harness.rendered, el => el.props?.label === 'Remove plugin?').onClose();
+    expect(plugins.canConfirm()).toBe(true);
+  }
+  inspection.resolve({ name: 'slow', source: 'slow' });
+  await pending;
+  renderApp();
+  expect(findProps(harness.rendered, el => el.props?.label === 'Install plugin?')).toBeNull();
+  expect(remove).not.toHaveBeenCalled();
+  if (!dismiss) {
+    findProps(harness.rendered, el => el.props?.children === 'Remove plugin').onClick();
+    expect(remove).toHaveBeenCalledOnce();
+    expect(plugins.canConfirm()).toBe(true);
+  }
+});
+
+it.each(['run', 'run part'])('keeps the editor %s result when Inspect resolves before the run ID', async operation => {
+  const inspection = Promise.withResolvers(), started = Promise.withResolvers();
+  const workflow = { steps: { task: { use: 'noop' } } };
+  harness.callImpl = op => (async function* () {
+    if (op === 'show') yield inspection.promise;
+    if (op === operation) yield started.promise;
+  })();
+  renderApp();
+  await flush();
+  harness.canvasProps.onEdit(workflow);
+  harness.canvasProps.onCheck({ document: content(workflow), report: emptyReport });
+  renderApp();
+  const pending = harness.canvasProps.onInspect('slow');
+  if (operation === 'run') findProps(harness.rendered, el => el.type === 'button' && el.props.className === 'primary').onClick();
+  else harness.canvasProps.onRunPart('task');
+  await flush();
+  expect(harness.calls.filter(([op]) => op === operation)).toHaveLength(1);
+  inspection.resolve({ name: 'slow', workflow: { doc: 'obsolete' } });
+  await pending;
+  renderApp();
+  expect(harness.canvasProps.workflow).toEqual(workflow);
+  expect(harness.canvasProps.onEdit).toBeTypeOf('function');
+  started.resolve('run-id');
+  await flush();
+  expect(harness.replies).toContainEqual(['runs follow', 'run-id']);
+  if (operation === 'run part') expect(harness.canvasProps.stepRun).toMatchObject({ id: 'run-id', step: 'task' });
+  else expect(harness.canvasProps.onEdit).toBeUndefined();
 });

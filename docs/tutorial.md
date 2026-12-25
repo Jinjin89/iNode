@@ -22,7 +22,7 @@ A **plugin** is a folder of more nodes.
 ```
 
 ## Try it
-Click or arrow to a step and Escape to go back; double-click its name to rename it. Press 1–5 to switch screens, ? or Ctrl/⌘+K for all shortcuts. Select one or more steps and click **Make a node** to turn them into a node (saving it optionally to reuse).
+Press Ctrl/⌘+B to hide or show **Nodes**, `/` to find a node and `?` for all shortcuts. Double-click a step's name to rename it. Select steps and click **Make a node** to reuse them together.
 
 **1. Start a project.**
 - Copy `examples/` to your own folder.
@@ -33,43 +33,38 @@ Click or arrow to a step and Escape to go back; double-click its name to rename 
 Canvas opens an empty new workflow.
 
 **2. Run one node.**
-- Find `text.upper` in the list on the left.
-- Click it to add a step.
-- Type `hi` into its `text` field.
-- Press **Run**.
+- In **Nodes** on the left, click `text.upper` to add a step.
+- Select the step to open the editor on the right. Choose **Expand on canvas** if you prefer to edit the card.
+- Type `hi` into `text` and press **Run to here**.
 
-The step returns `HI`. You are now looking at a **run**, a read-only record.
-- Press **Back to editing** to return to the workflow.
+You'll see `HI` under **Returned** without leaving the canvas.
 
 **3. Connect steps.**
-- Add `text.join`.
+- Add `text.join` and choose **Expand on canvas**.
 - In `parts`, click **Add item** twice.
 - Type `Hello` in the first row.
 - Drag a line from the first step's `text` output to the second row's dot.
 - Add a second `text.upper` (press `/` to search for it).
 - Connect `text.join`'s output to the last step's `text` input.
-- Click a step and press **Run to here** to check progress right on the editing canvas (and optionally **Use this** on its inline result), or press **Run** for the full read-only run.
-- Click a step to see **Received** and **Returned**.
+- Press **Run** to see a read-only record of the whole workflow.
+- Click any step to see **Received** and **Returned**.
 
 The last step returns `HELLO HI`.
 
 **4. Make your own node.**
-- If you ran the full workflow, press **Back to editing**.
-- Click the first step's `text` row.
-- Point at its field and choose **Ask for this when run**.
-- Click the last step's `text` output row and choose **Give this back**.
-- Press **Save**.
-- Name the workflow `welcome`.
-- Press **Save** again.
+- Press **Back to editing** and select the first step.
+- In the editor, choose **Ask for this when run** beside `text`. The value you typed, `hi`, becomes the default.
+- Select **Inputs** and click **Clear** beside **Default** so `map` can supply a different word each time.
+- Select the last step. In the editor, choose **Give this back** beside its `text` output.
+- Press **Save**, name the workflow `welcome` and press **Save** again.
 
-Your saved workflow is now a node with one input and one output, listed under **Your workflows**.
+Find `welcome` under **Your workflows**. As a workflow grows, you can group its ports on extra **Inputs** and **Outputs** cards anywhere on the canvas.
 
 **5. Do it many times.**
 `map` needs to know what to do for each item, so you give it a node in its box.
 - Press **New**.
 - Add `map`.
-- Find `welcome` in the list.
-- Drop it into the `do` box.
+- In the `do` box, choose `welcome`.
 - In `over`, click **Add item**.
 - Type `hi`.
 - Add a second item.
@@ -107,13 +102,12 @@ The workflow now gives back only the first greeting.
 - Switch the trigger off again.
 
 **8. Get more nodes.**
-- Open **Plugins** (or run `inode search` on the command line).
-- Under **Available plugins**, find `tiny_plugin` and click **Add**.
-- For an unlisted source, enter its folder or URL and click **Add plugin** instead.
-- Read what the plugin says it accesses.
-- Click **Install plugin** to confirm.
+- Search **Nodes** or **Plugins** for a starter like `openai` and click **Add**.
+- For an unlisted source, enter its folder or URL in **Plugins** and click **Add plugin**.
+- Review what the plugin can access, then confirm with **Install plugin**.
+- At a secret input, choose **+ New secret…** to store a value in place, or run `inode secret set <name>`.
 
-Its nodes appear in the list. Plugins shows other accepted sources; each becomes an ordinary plugin. Any program that reads and prints JSON (named values as text) can be a node. Enter a path for a file input; use `file.save` to copy a returned file.
+The plugin’s nodes appear in **Nodes**. You can also turn a program that reads and prints JSON into a node. For file inputs, enter a path. Use `file.save` to copy a returned file.
 
 ## The same from the command line
 ```sh
@@ -121,6 +115,7 @@ Its nodes appear in the list. Plugins shows other accepted sources; each becomes
 inode nodes
 # See a node's inputs and outputs.
 inode show text.upper
+inode fits agent model  # What fits the model box?
 # Check the workflow saved above.
 inode check welcome
 # Run it once, or only up to one step.

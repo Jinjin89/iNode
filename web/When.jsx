@@ -3,7 +3,7 @@ import { Field, Messages, useProposal, useReply } from './Canvas';
 import { call, op } from './client';
 import { content, emptyReport, inputs, problems, set } from './model';
 
-export function When({ catalog, onSave, perform, pending, ask, fail, showRun, showRuns, revision = '' }) {
+export function When({ catalog, onSave, perform, pending, ask, fail, showRun, showRuns, showSecrets, revision = '' }) {
   const [rows, setRows] = useState([]);
   const [draft, edit] = useState({ inputs: {}, steps: { event: { use: '', in: {} }, run: { use: '', in: {}, after: ['event'] } }, outputs: {} });
   const [notice, propose] = useProposal(draft, edit, '(inline)', revision);
@@ -64,7 +64,7 @@ export function When({ catalog, onSave, perform, pending, ask, fail, showRun, sh
             </select>{step.use && <><p>{node?.doc}</p>
             <Messages items={fresh ? problems(report, '(inline)/' + key, 'use') : []} />
             {Object.entries(ports).map(([name, port]) => <div className="port" key={name}>
-              <Field label={name} port={port} value={step.in[name]} catalog={catalog} path={['steps', key, 'in', name]} onSave={onSave} revision={revision} propose={propose} onChange={next => edit(set(draft, ['steps', key, 'in', name], next))} />
+              <Field label={name} port={port} value={step.in[name]} catalog={catalog} path={['steps', key, 'in', name]} onSave={onSave} onManageSecrets={showSecrets} revision={revision} propose={propose} onChange={next => edit(set(draft, ['steps', key, 'in', name], next))} />
               {key === 'run' && <select aria-label={'Event output for ' + name} value="" onChange={event => edit(set(draft, ['steps', key, 'in', name], '=event.' + event.target.value))}>
                 <option value="" disabled>Use event output</option>{Object.keys(event?.outputs || {}).map(name => <option key={name}>{name}</option>)}
               </select>}

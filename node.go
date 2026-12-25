@@ -187,6 +187,7 @@ type Node struct {
 	Version         string    `json:"version,omitempty"`
 	run             func(context.Context, Values, Call) (Values, error)
 	watch           func(context.Context, Values) (watch, error)
+	check           func(Values) Problems
 	problem         error
 }
 

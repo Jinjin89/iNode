@@ -508,3 +508,40 @@ outputs: {words: =each.result}`,
 		t.Fatalf("generic box: %v, %v", run, err)
 	}
 }
+
+func TestBoxFillAdvice(t *testing.T) {
+	p := project(t, map[string]string{
+		"zero":   `steps: {r: {use: retry, in: {times: 1, do: number.add}}}`,
+		"branch": `steps: {c: {use: choose, in: {if: true, then: file.write, else: {use: text.upper, in: {text: ok}}}}}`,
+		"packed": `steps:
+  m:
+    use: {inputs: {do: "node(object{a: number, b: number}) gives number"}, steps: {}}
+    in:
+      do: {use: {inputs: {a: number, b: number, c: number}, steps: {}, outputs: {v: =inputs.a}}}`,
+	})
+	for name, want := range map[string]string{
+		"zero":   "fill a, b in this box",
+		"branch": "fill path, text in this box",
+		"packed": "fill c in this box; the caller supplies a, b",
+	} {
+		if problems := p.Check(Definition{Name: name}).Problems; len(problems) != 1 || problems[0].Message != want {
+			t.Fatalf("%s: %v", name, problems)
+		}
+	}
+}
+
+func TestNoFillAdviceForEffectfulRetry(t *testing.T) {
+	p := project(t, map[string]string{
+		"write": `inputs: {path: text, text: text}
+steps: {w: {use: file.write, in: {path: =inputs.path, text: =inputs.text}}}
+outputs: {v: =w.path}`,
+		"direct":   `steps: {r: {use: retry, in: {times: 1, do: file.write}}}`,
+		"workflow": `steps: {r: {use: retry, in: {times: 1, do: write}}}`,
+	})
+	for _, name := range []string{"direct", "workflow"} {
+		message := Problems(p.Check(Definition{Name: name}).Problems).Error()
+		if !strings.Contains(message, "requires a node with no outside effect") || strings.Contains(message, "fill path, text in this box") {
+			t.Fatalf("%s: %s", name, message)
+		}
+	}
+}

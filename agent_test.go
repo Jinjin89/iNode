@@ -552,3 +552,67 @@ func TestOpenAIAskNode(t *testing.T) {
 		t.Fatalf("non-string arguments error: %v", err)
 	}
 }
+
+func TestAgentStaticChecks(t *testing.T) {
+	for _, tc := range []struct{ tools, input, name string }{
+		{"[text.upper, text.upper]", "tools.1", "text_upper"},
+		{"[{use: {steps: {}, outputs: {v: hi}}}]", "tools.0", "tool_1"},
+		{"[sec]", "tools.0", "sec"},
+		{"[file.save]", "tools.0", "file_save"},
+		{"[map]", "tools.0", "map"},
+	} {
+		p, _ := agentProject(t, tc.tools)
+		problems := p.Check(Definition{Name: "ask"}).Problems
+		if len(problems) != 1 || problems[0].Step != "ask/a" || problems[0].Input != tc.input ||
+			!strings.Contains(problems[0].Message, fmt.Sprintf("tool %q: list each tool once, give it a description, and fill secret, file and node inputs in its box", tc.name)) {
+			t.Fatalf("%s: %+v", tc.tools, problems)
+		}
+	}
+
+	p := project(t, map[string]string{
+		"dynamic": `inputs: {tools: list of node(any) gives any}
+steps:
+  a:
+    use: agent
+    in:
+      goal: go
+      model: {use: {inputs: {request: object}, steps: {}, outputs: {reply: {text: ok, calls: []}}}}
+      tools: =inputs.tools`,
+	})
+	if report := p.Check(Definition{Name: "dynamic"}); len(report.Problems) != 0 {
+		t.Fatal(report.Problems)
+	}
+	if _, err := p.Start(t.Context(), "dynamic", Values{"tools": []any{"text.upper", "text.upper"}}); err == nil || !strings.Contains(err.Error(), "list each tool once") {
+		t.Fatalf("dynamic duplicates must fail at runtime: %v", err)
+	}
+}
+
+func TestAgentModelInputs(t *testing.T) {
+	p := project(t, map[string]string{
+		"missing": `steps: {a: {use: agent, in: {goal: go, model: openai.chat}}}`,
+		"filled":  `steps: {a: {use: agent, in: {goal: go, model: {use: openai.chat, in: {key: model_key}}}}}`,
+	})
+	addOpenAI(t, p)
+	if err := p.SetSecret("model_key", "example"); err != nil {
+		t.Fatal(err)
+	}
+	if problems := p.Check(Definition{Name: "missing"}).Problems; len(problems) != 1 || problems[0].Input != "model" || problems[0].Message != "fill key in this box; the caller supplies request" {
+		t.Fatal(problems)
+	}
+	if problems := p.Check(Definition{Name: "filled"}).Problems; len(problems) != 0 {
+		t.Fatal(problems)
+	}
+}
+
+func TestAgentStandaloneToolProblem(t *testing.T) {
+	p, _ := agentProject(t, "[text.upper, text.upper]")
+	_, err := p.Start(t.Context(), "agent", Values{"goal": "go", "model": "script", "tools": []any{"text.upper", "text.upper"}})
+	problems, ok := err.(Problems)
+	if !ok || len(problems) != 1 || problems[0].Step != "" || problems[0].Input != "tools.1" {
+		t.Fatalf("expected a standalone tools.1 error: %v", err)
+	}
+	_, err = p.Start(t.Context(), "ask", Values{"goal": "go"})
+	if problems, ok = err.(Problems); !ok || len(problems) != 1 || problems[0].Step != "ask/a" || problems[0].Input != "tools.1" {
+		t.Fatalf("expected a nested step error: %v", err)
+	}
+}

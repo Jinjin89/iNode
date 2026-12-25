@@ -2,7 +2,19 @@ export type Values = Record<string, any>;
 export type Port = string | { type: string; kind?: string; item?: Port; fields?: Record<string, Port>; default?: any; optional?: boolean };
 export type Definition = string | Workflow;
 export type Step = { use: Definition; in?: Values; after?: string[] };
-export type Workflow = { doc?: string; inputs?: Record<string, Port>; steps?: Record<string, Step>; outputs?: Values; view?: Values };
+type Boundary = 'inputs' | 'outputs';
+export type BoundaryCardSpec = { id: string; title?: string; ports: string[] };
+export type BoundaryCard = { nodeId: string; cardId: string; kind: Boundary; title: string; ports: string[]; primary: boolean };
+export type Workflow = { doc?: string; inputs?: Record<string, Port>; steps?: Record<string, Step>; outputs?: Values;
+  view?: Values & { cards?: Partial<Record<Boundary, BoundaryCardSpec[]>> } };
+export type PluginEntry = { name: string; doc: string; source: string; origin: string; installed: boolean };
+export type BoxSlotInfo = { caller_inputs?: string[]; fill_inputs?: string[]; accepts_zero?: boolean; needs_no_effect?: boolean };
+export type FitCandidate = {
+  name: string; doc: string; mode: 'box' | 'wire' | 'after'; status: 'ready' | 'needs_fill' | 'unchecked' | 'incompatible';
+  port?: string; wrap_list?: boolean; caller_inputs?: string[]; fill_inputs?: string[]; reason?: string;
+};
+export type FitsResult = { kind: 'box' | 'value' | 'after' | 'output'; expected?: string; box?: BoxSlotInfo; candidates: FitCandidate[] };
+export const INPUT_TYPE_PRESETS = ['text', 'number', 'bool', 'secret', 'file', 'list of text', 'list of number', 'list of object', 'object', 'any'] as const;
 export type Description = { name?: string; doc?: string; trigger?: boolean; inputs?: Record<string, Port>; outputs?: Record<string, Port>; workflow?: Workflow; version?: string };
 export type Source = { run: string; step: string; inputs: Record<string, string[]> };
 export type Run = { id?: string; node: string; step?: string; unsaved?: boolean; trigger?: string; source?: Source; created?: string; started?: string; finished?: string; state: string; inputs: Values; outputs: Values; steps?: Record<string, Run>; workflow?: Workflow; error?: string };
@@ -44,6 +56,40 @@ export function fileInput(text: string): any {
 export const textPreview = (text: string): string => text.split('\n').slice(0, 8).join('\n').slice(0, 400);
 export const canReference = (path: Path): boolean => path.length >= 2 && path.every(part => !String(part).includes('.'));
 export const filterRuns = (runs: Run[], node: string, state: string, trigger = ''): Run[] => runs.filter(run => (!node || run.node === node) && (!state || run.state === state) && (!trigger || run.trigger === trigger));
+
+export function filterPlugins(available: PluginEntry[], query: string, onlyUninstalled = true): PluginEntry[] {
+  const search = query.trim().toLowerCase();
+  return available.filter(plugin => (!onlyUninstalled || !plugin.installed)
+    && [plugin.name, plugin.doc, plugin.source].some(text => text.toLowerCase().includes(search)));
+}
+
+export function lastFinishedStep(record?: Run): string | undefined {
+  if (!record?.workflow || (!record.finished && record.state !== 'done') || Object.keys(record.workflow.outputs || {}).length) return;
+  const consumed = new Set<string>();
+  const visit = (value: any) => {
+    if (reference(value)) consumed.add(value.slice(1).split('.')[0]);
+    else if (value && typeof value === 'object') {
+      for (const [key, child] of Object.entries(value)) {
+        if (key === 'use' && child && typeof child === 'object' && ('steps' in child || 'inputs' in child || 'outputs' in child)) continue;
+        visit(child);
+      }
+    }
+  };
+  for (const step of Object.values(record.workflow.steps || {})) {
+    for (const dependency of step.after || []) consumed.add(dependency);
+    visit(step.in);
+  }
+  let last: string | undefined, best = -1, latest = '';
+  for (const [name, step] of Object.entries(record.steps || {})) {
+    const rank = step.state !== 'done' ? 0 : consumed.has(name) ? 1 : 2;
+    // Go records UTC times with up to nine fractional digits. Date.parse loses sub-millisecond order.
+    const time = step.finished?.replace(/Z$/, '') || '';
+    if (rank > best || (rank === best && time >= latest)) {
+      last = name; best = rank; latest = time;
+    }
+  }
+  return last;
+}
 
 export function runTrail(run: Run, path: string[]) {
   const trail = [{ run, label: run.node, path: [] as string[] }];
@@ -95,6 +141,102 @@ export function set(value: any, path: Path, next: any): any {
   return copy;
 }
 
+export function boundaryCardNodeId(kind: Boundary, cardId = ''): string {
+  return handle(cardId ? ['cards', kind, cardId] : [kind]);
+}
+
+export function parseBoundaryCard(nodeId: string): Pick<BoundaryCard, 'kind' | 'cardId' | 'primary'> | undefined {
+  let path: Path;
+  try { path = parseHandle(nodeId); } catch { return; }
+  if (!Array.isArray(path)) return;
+  const [head, kind, cardId] = path;
+  if (path.length === 1 && (head === 'inputs' || head === 'outputs')) return { kind: head, cardId: '', primary: true };
+  if (path.length === 3 && head === 'cards' && (kind === 'inputs' || kind === 'outputs') && typeof cardId === 'string' && cardId)
+    return { kind, cardId, primary: false };
+}
+
+function cardSpec(id: string, ports: string[], title?: string): BoundaryCardSpec {
+  const text = typeof title === 'string' ? title.trim() : '';
+  return text ? { id, title: text, ports } : { id, ports };
+}
+
+// Keep implicit primary ports out of the stored order. Each explicit claim wins once, in file order.
+function cardSpecs(workflow: Workflow, kind: Boundary) {
+  const specs = workflow.view?.cards?.[kind], unclaimed = new Set(Object.keys(workflow[kind] || {}));
+  const cards = new Map<string, BoundaryCardSpec>();
+  if (Array.isArray(specs)) for (const spec of specs) {
+    if (typeof spec?.id !== 'string' || cards.has(spec.id)) continue;
+    const ports = Array.isArray(spec.ports) ? spec.ports.filter(name => unclaimed.delete(name)) : [];
+    cards.set(spec.id, cardSpec(spec.id, ports, spec.title));
+  }
+  return { cards, unclaimed };
+}
+
+export function boundaryCards(workflow: Workflow, kind: Boundary): BoundaryCard[] {
+  const { cards, unclaimed } = cardSpecs(workflow, kind);
+  const primary = cards.get('') || { id: '', ports: [] };
+  cards.delete('');
+  return [primary, ...cards.values()].map(({ id, title, ports }) => ({
+    nodeId: boundaryCardNodeId(kind, id), kind, cardId: id, primary: !id,
+    title: title || (kind === 'inputs' ? 'Inputs' : 'Outputs'), ports: id ? ports : [...ports, ...unclaimed],
+  }));
+}
+
+function storeCards(workflow: Workflow, kind: Boundary, cards: Map<string, BoundaryCardSpec>): Workflow {
+  const specs = [...cards.values()].filter(card => card.id || card.title || card.ports.length);
+  const view = { ...workflow.view }, next = { ...view.cards };
+  if (specs.length) next[kind] = specs;
+  else delete next[kind];
+  if (Object.keys(next).length) view.cards = next;
+  else delete view.cards;
+  return set(workflow, ['view'], Object.keys(view).length ? view : undefined);
+}
+
+function detachPorts(cards: Map<string, BoundaryCardSpec>, ports: Set<string>) {
+  for (const card of cards.values()) card.ports = card.ports.filter(name => !ports.has(name));
+}
+
+export function addBoundaryCard(workflow: Workflow, kind: Boundary, title?: string, ports: string[] = [], position?: { x: number; y: number }): { workflow: Workflow; card: BoundaryCard } {
+  const { cards } = cardSpecs(workflow, kind), prefix = kind === 'inputs' ? 'in' : 'out';
+  let n = 2;
+  while (cards.has(prefix + n)) n++;
+  const id = prefix + n, moved = new Set(ports.filter(name => Object.hasOwn(workflow[kind] || {}, name)));
+  detachPorts(cards, moved);
+  cards.set(id, cardSpec(id, [...moved], title));
+  let next = storeCards(workflow, kind, cards);
+  const card = boundaryCards(next, kind).at(-1)!;
+  if (position) next = set(next, ['view', 'positions', card.nodeId], position);
+  return { workflow: next, card };
+}
+
+export function movePortToCard(workflow: Workflow, kind: Boundary, port: string, targetCardId: string): Workflow {
+  const { cards } = cardSpecs(workflow, kind);
+  if (!Object.hasOwn(workflow[kind] || {}, port) || (targetCardId && !cards.has(targetCardId))) return workflow;
+  detachPorts(cards, new Set([port]));
+  if (targetCardId) cards.get(targetCardId)!.ports.push(port);
+  return storeCards(workflow, kind, cards);
+}
+
+export function renameBoundaryCard(workflow: Workflow, kind: Boundary, cardId: string, title: string): Workflow {
+  const { cards } = cardSpecs(workflow, kind);
+  if (cardId && !cards.has(cardId)) return workflow;
+  cards.set(cardId, cardSpec(cardId, cards.get(cardId)?.ports || [], title));
+  return storeCards(workflow, kind, cards);
+}
+
+export function removeBoundaryCard(workflow: Workflow, kind: Boundary, cardId: string): Workflow {
+  const { cards } = cardSpecs(workflow, kind);
+  if (!cardId || !cards.delete(cardId)) return workflow;
+  const positions = { ...workflow.view?.positions };
+  delete positions[boundaryCardNodeId(kind, cardId)];
+  return storeCards(set(workflow, ['view', 'positions'], Object.keys(positions).length ? positions : undefined), kind, cards);
+}
+
+export function deleteBoundaryPort(workflow: Workflow, kind: Boundary, port: string): Workflow {
+  const next = set(workflow, [kind, port], undefined);
+  return workflow.view?.cards?.[kind] ? storeCards(next, kind, cardSpecs(next, kind).cards) : next;
+}
+
 export const outputPorts = (info: Description): Record<string, Port> => ({ ...Object.fromEntries(Object.keys(info.workflow?.outputs || {}).map(key => [key, 'any'])), ...info.outputs });
 
 export function describe(use: Definition, catalog: Description[]): Description {
@@ -116,6 +258,11 @@ export function rename(workflow: Workflow, collection: 'steps' | 'inputs' | 'out
     for (const [old, name] of present) next = set(next, where(name), at(where(old)));
   };
   relocate(name => [collection, name]);
+  if (collection !== 'steps' && workflow.view?.cards?.[collection]) {
+    const { cards } = cardSpecs(workflow, collection);
+    for (const card of cards.values()) card.ports = card.ports.map(to);
+    next = storeCards(next, collection, cards);
+  }
   if (collection === 'outputs') return next;
   for (const ref of report.references) {
     const from = [...ref.from];
@@ -208,7 +355,7 @@ function resolveSocketTarget(raw: any, path: Path, port: Port | undefined, boxPa
   return resolveSocketTarget(source?.[head], rest, childPort, [...boxPath, head], boxInputs);
 }
 
-export function extend(workflow: Workflow, use: string, position: { x: number; y: number }, origin: Origin, catalog: Description[], report: Report = emptyReport) {
+export function extend(workflow: Workflow, use: string, position: { x: number; y: number }, origin: Origin, catalog: Description[], report: Report = emptyReport, candidate?: FitCandidate) {
   const added = add(workflow, use, position), name = created(workflow, added);
   const boxInputs = resolveBoxInputs(catalog, report);
   let listTarget = false, originPort: Port | undefined;
@@ -219,18 +366,27 @@ export function extend(workflow: Workflow, use: string, position: { x: number; y
         ?? describe(step.use, catalog).inputs?.[portName];
       const basePath = origin.path.slice(0, 4);
       const { port: socketPort, raw: socketRaw } = resolveSocketTarget(step.in?.[portName], origin.path.slice(4), originPort, basePath, boxInputs);
-      listTarget = socketRaw === undefined && isListPort(socketPort);
+      listTarget = isListPort(socketPort) && (socketRaw === undefined || Array.isArray(socketRaw) && !socketRaw.length);
     }
+  }
+  const choices = candidates(name, describe(use, catalog), origin, listTarget);
+  if (candidate?.mode === 'wire' && candidate.port) {
+    const port = candidate.port, parts = port.split('.'), wrapList = !!candidate.wrap_list;
+    const source = origin.type === 'target' ? [name, ...parts] : origin.path;
+    const dest = origin.type === 'target' ? origin.path : ['steps', name, 'in', ...parts];
+    const target = wrapList ? [...dest, '0'] : dest;
+    const duplicate = choices.findIndex(choice => choice.port === port && !!choice.wrapList === wrapList);
+    if (duplicate >= 0) choices.splice(duplicate, 1);
+    choices.unshift({ source, target, port, wrapList });
   }
   return {
     workflow: added,
     name,
-    tries: candidates(name, describe(use, catalog), origin, listTarget)
-      .map(({ source, target, port, wrapList }) => ({
-        workflow: connectAt(added, source, target, origin.type === 'target' ? originPort : undefined, wrapList, boxInputs),
-        path: target,
-        port,
-      })),
+    tries: choices.map(({ source, target, port, wrapList }) => ({
+      workflow: connectAt(added, source, target, origin.type === 'target' ? originPort : undefined, wrapList, boxInputs),
+      path: target,
+      port,
+    })),
   };
 }
 
@@ -287,13 +443,51 @@ export function connect(workflow: Workflow, source: Path, target: Path, wrapList
   return connectAt(workflow, source, target, Array.isArray(fallbackList) ? { type: 'list', kind: 'list', default: fallbackList } : undefined, wrapList);
 }
 
-export function expose(workflow: Workflow, boundary: 'inputs' | 'outputs', step: string, port: string, description?: Port): Workflow {
-  const name = unique(workflow[boundary], port);
-  const input = boundary === 'inputs';
-  const value = typeof description === 'object' ? description.default : undefined;
-  const declaration = value === undefined ? { type: type(description) } : { type: type(description), default: value };
-  const next = set(workflow, [boundary, name], input ? declaration : '');
-  return connect(next, input ? ['inputs', name] : [step, port], input ? ['steps', step, 'in', port] : ['outputs', name]);
+// Only a node port introduces a new scope. Its captures still belong to the enclosing workflow.
+function expressionChildren(value: Values, port: Port | undefined, boxInputs: BoxInputResolver | undefined, path: Path): [string, any, Port | undefined, Path][] {
+  if (box(port)) {
+    const fields = value.use && (boxInputs?.(path, value.use) ?? value.use.inputs);
+    return Object.entries(value.in || {}).map(([key, child]) => [key, child, fields?.[key], [...path, 'in', key]]);
+  }
+  const spec = typeof port === 'object' ? port : undefined;
+  return Object.entries(value).map(([key, child]) => [key, child,
+    spec?.kind === 'list' ? spec.item : spec?.kind === 'object' ? spec.fields?.[key] : undefined, [...path, key]]);
+}
+
+export function hasReference(value: any, port?: Port, boxInputs?: BoxInputResolver, boxPath: Path = []): boolean {
+  if (!value || typeof value !== 'object') return reference(value);
+  return expressionChildren(value, port, boxInputs, boxPath).some(([, child, spec, path]) => hasReference(child, spec, boxInputs, path));
+}
+
+export function decodeEscapedLiterals(value: any, port?: Port, boxInputs?: BoxInputResolver, boxPath: Path = []): any {
+  if (!value || typeof value !== 'object') return typeof value === 'string' && value.startsWith('==') ? value.slice(1) : value;
+  const entries = expressionChildren(value, port, boxInputs, boxPath)
+    .map(([key, child, spec, path]) => [key, decodeEscapedLiterals(child, spec, boxInputs, path)] as const);
+  if (Array.isArray(value)) return entries.map(([, child]) => child);
+  if (box(port)) return value.in ? { ...value, in: Object.fromEntries(entries) } : value;
+  return Object.fromEntries(entries);
+}
+
+export function expose(workflow: Workflow, boundary: Boundary, step: string, port: string, description?: Port, options: {
+  path?: Path; currentValue?: any; cardId?: string; newCardPosition?: { x: number; y: number }; newCardTitle?: string;
+  boxInputs?: BoxInputResolver; targetPort?: Port;
+} = {}): Workflow {
+  const { path, currentValue, cardId, newCardPosition, newCardTitle } = options;
+  const name = unique(workflow[boundary], boundary === 'outputs' ? String(path?.at(-1) ?? port) : port);
+  let next: Workflow;
+  if (boundary === 'inputs') {
+    const target = path ?? ['steps', step, 'in', port];
+    const value = currentValue !== undefined && !hasReference(currentValue, description, options.boxInputs, target)
+      ? decodeEscapedLiterals(currentValue, description, options.boxInputs, target)
+      : typeof description === 'object' ? description.default : undefined;
+    const declaration = value === undefined ? { type: type(description) } : { type: type(description), default: value };
+    next = set(workflow, ['inputs', name], declaration);
+    next = connectAt(next, ['inputs', name], target, options.targetPort, false, options.boxInputs);
+  } else {
+    next = connectAt(workflow, path ?? [step, port], ['outputs', name]);
+  }
+  if (newCardPosition || newCardTitle !== undefined) return addBoundaryCard(next, boundary, newCardTitle, [name], newCardPosition).workflow;
+  return cardId === undefined ? next : movePortToCard(next, boundary, name, cardId);
 }
 
 export function copy(workflow: Workflow, names: string[], report: Report, positions: Record<string, { x: number; y: number }>): string {
@@ -338,6 +532,21 @@ export function move(values: any[], from: number, to: number): any[] {
 
 export const objectFields = (port?: Port): [string, Port][] =>
   kind(port) === 'object' && port && typeof port === 'object' && port.fields ? Object.entries(port.fields) : [];
+
+export function workflowOutputSources(workflow: Workflow, catalog: Description[], report: Report) {
+  const sources: { label: string; value: string; type: string }[] = [];
+  const addSource = (path: string[], port: Port) => {
+    if (!canReference(path)) return;
+    const label = path.join('.');
+    sources.push({ label, value: '=' + label, type: type(port) });
+    for (const [field, child] of objectFields(port)) addSource([...path, field], child);
+  };
+  for (const [name, step] of Object.entries(workflow.steps || {})) {
+    const info = report.nodes[JSON.stringify(['steps', name])] || describe(step.use, catalog);
+    for (const [key, port] of Object.entries(outputPorts(info))) addSource([name, key], port);
+  }
+  return sources;
+}
 
 export function stepLabel(step: string, scope = '(inline)'): string {
   const root = step === scope ? step : step.startsWith(scope + '/') ? step.slice(scope.length + 1) : step;
@@ -539,18 +748,31 @@ export function layout(
   const input = handle(['inputs']), output = handle(['outputs']);
   const { width: cardWidth, gap } = cardGeometry, column = cardWidth + cardGeometry.column;
   const height = (id: string) => sizes[id]?.height || cardGeometry.header + cardGeometry.name + 2 * (cardGeometry.row + cardGeometry.border);
-  const steps = ids.filter(id => id !== input && id !== output);
-  const depth = (id: string, seen: string[] = []): number => seen.includes(id) ? 0 : Math.max(1, ...edges
-    .filter(edge => edge.target === id && steps.includes(edge.source))
+  const boundaries = new Map(ids.map(id => [id, parseBoundaryCard(id)]));
+  const steps = ids.filter(id => !boundaries.get(id));
+  const stepEdges = edges.filter(edge => steps.includes(edge.source) && steps.includes(edge.target));
+  const depth = (id: string, seen: string[] = []): number => seen.includes(id) ? 0 : Math.max(1, ...stepEdges
+    .filter(edge => edge.target === id)
     .map(edge => 1 + depth(edge.source, [...seen, id])));
   const columns = Object.fromEntries(steps.map(id => [id, depth(id)]));
-  columns[input] = 0; columns[output] = Math.max(0, ...Object.values(columns)) + 1;
+  const maxCol = Math.max(0, ...Object.values(columns)) + 1;
+  columns[input] = 0; columns[output] = maxCol;
+  for (const [id, card] of boundaries) {
+    if (!card || card.primary) continue;
+    if (card.kind === 'inputs') {
+      const consumers = edges.filter(edge => edge.source === id && steps.includes(edge.target));
+      columns[id] = consumers.length ? Math.max(0, Math.min(...consumers.map(edge => columns[edge.target])) - 1) : 0;
+    } else {
+      const producers = edges.filter(edge => edge.target === id && steps.includes(edge.source));
+      columns[id] = producers.length ? Math.min(maxCol, Math.max(...producers.map(edge => columns[edge.source])) + 1) : maxCol;
+    }
+  }
   const positions = Object.fromEntries(ids.filter(id => stored[id]).map(id => [id, stored[id]]));
   const left = stored[input]?.x ?? Math.min(0, ...steps.filter(id => stored[id]).map(id => stored[id].x - column));
-  const right = Math.max(left + columns[output] * column, ...steps.filter(id => stored[id]).map(id => stored[id].x + column), steps.length ? 0 : width - cardWidth);
+  const right = Math.max(left + maxCol * column, ...steps.filter(id => stored[id]).map(id => stored[id].x + column), steps.length ? 0 : width - cardWidth);
   for (const id of [...ids].sort((a, b) => columns[a] - columns[b])) {
     if (stored[id]) continue;
-    const x = id === output ? right : left + columns[id] * column;
+    const x = columns[id] === maxCol ? right : left + columns[id] * column;
     let y = 0, collision;
     while ((collision = ids.find(other => positions[other]
       && x < positions[other].x + (sizes[other]?.width || cardWidth) + gap
@@ -573,11 +795,22 @@ export function problems(report: Report, where: string, input?: string): Problem
 
 export function graph(workflow: Workflow, catalog: Description[], record?: Run, report: Report = emptyReport, scope = '(inline)', width = 0) {
   const records = record?.workflow ? record.steps || {} : record ? { node: record } : {};
+  const inputCards = boundaryCards(workflow, 'inputs'), outputCards = boundaryCards(workflow, 'outputs');
+  const owners = (cards: BoundaryCard[]) => new Map(cards.flatMap(card => card.ports.map(name => [name, card.nodeId] as const)));
+  const inputCardByPort = owners(inputCards), outputCardByPort = owners(outputCards);
+  const cardNode = ({ nodeId, kind, cardId, title, primary, ports }: BoundaryCard) => ({
+    id: nodeId, type: 'step', position: { x: 0, y: 0 }, data: {
+      kind, cardId, title, primary, record,
+      ports: Object.fromEntries(ports.map(name => [name, kind === 'inputs'
+        ? workflowDescription(report)?.inputs?.[name] ?? workflow.inputs![name] : workflow.outputs![name]])),
+    },
+  });
   const edges: { id: string; source: string; target: string; sourceHandle: string; targetHandle: string; className: string; from?: string[] }[] = [];
   for (const ref of report.references) {
-    const target = ref.path[0] === 'outputs' ? ['outputs'] : ['steps', ref.path[1]];
     edges.push({
-      id: handle(ref.path), source: handle(ref.from[0] === 'inputs' ? ['inputs'] : ['steps', ref.from[0]]), target: handle(target),
+      id: handle(ref.path),
+      source: ref.from[0] === 'inputs' ? inputCardByPort.get(ref.from[1]) ?? handle(['inputs']) : handle(['steps', ref.from[0]]),
+      target: ref.path[0] === 'outputs' ? outputCardByPort.get(String(ref.path[1])) ?? handle(['outputs']) : handle(['steps', ref.path[1]]),
       sourceHandle: handle(ref.from.slice(0, 2)), targetHandle: handle(ref.path), from: ref.from,
       className: !record && ref.bad ? 'bad' : !record && ref.unchecked ? 'unchecked' : '',
     });
@@ -590,7 +823,7 @@ export function graph(workflow: Workflow, catalog: Description[], record?: Run, 
     }));
   }
   const nodes = [
-    { id: handle(['inputs']), type: 'step', position: { x: 0, y: 0 }, data: { kind: 'inputs', ports: Object.fromEntries(Object.entries(workflow.inputs || {}).map(([name, port]) => [name, workflowDescription(report)?.inputs?.[name] || port])), record } },
+    ...inputCards.map(cardNode),
     ...Object.entries(workflow.steps || {}).map(([name, step]) => {
       const info = report.nodes[JSON.stringify(['steps', name])] || describe(records[name]?.workflow || step.use, catalog);
       const returned = records[name]?.outputs;
@@ -604,7 +837,7 @@ export function graph(workflow: Workflow, catalog: Description[], record?: Run, 
         inputs: { ...Object.fromEntries(Object.keys(records[name]?.inputs || {}).map(key => [key, 'any'])), ...inputs(step.use, step.in, catalog), ...info.inputs },
       } };
     }),
-    { id: handle(['outputs']), type: 'step', position: { x: 0, y: 0 }, data: { kind: 'outputs', ports: workflow.outputs || {}, record } },
+    ...outputCards.map(cardNode),
   ];
   const subRows = (ports: Record<string, Port>) => Object.values(ports).reduce((sum, port) => sum + objectFields(port).length, 0);
   const sizes = Object.fromEntries(nodes.map(node => [node.id, { width: cardGeometry.width,
@@ -632,6 +865,7 @@ export function runWorkflow(run: Run, catalog: Description[]): Workflow {
 
 const shortcutTable: Record<string, [string, string, string][]> = {
   'Move around': [
+    ['catalog', 'Mod B', 'Toggle nodes panel'],
     ['pan', 'Space drag / Middle drag', 'Pan'], ['scroll', 'scroll / Shift scroll', 'Pan, or pan sideways'], ['pinch', 'Mod scroll / pinch', 'Zoom'],
     ['zoomIn', '+ / =', 'Zoom in'], ['zoomOut', '-', 'Zoom out'], ['fit', 'Shift Digit1', 'Fit the whole workflow'], ['fitSelected', 'Shift Digit2', 'Fit the selected steps'],
     ['walk', 'ArrowLeft / ArrowRight / ArrowUp / ArrowDown', 'Select the next step'], ['screen', 'Digit1 / Digit2 / Digit3 / Digit4 / Digit5', 'Switch screens: Canvas, Runs, When, Plugins, Secrets'],

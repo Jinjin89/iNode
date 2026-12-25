@@ -22,7 +22,13 @@ func secretRecord(t *testing.T, p *Project, run *Record, value string) {
 func TestSecretOperations(t *testing.T) {
 	p := project(t, nil)
 	client := runningBackend(t, p.dir)
-	request(t, client, "secret set", "demo_token", "first")
+	request(t, client, "secret create", "demo_token", "first")
+	if err := client.Call(t.Context(), "secret create", []any{"demo_token", "conflict"}, nil); err == nil || err.Error() != `secret "demo_token" already exists` {
+		t.Fatalf("create conflict: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(p.dir, ".inode", "secrets", "demo_token.secret")); err != nil || string(data) != "first" {
+		t.Fatalf("create conflict changed the original: %v", err)
+	}
 	request(t, client, "secret set", "demo_token", "second\n")
 	data, err := os.ReadFile(filepath.Join(p.dir, ".inode", "secrets", "demo_token.secret"))
 	if err != nil || string(data) != "second\n" {
@@ -40,7 +46,7 @@ func TestSecretOperations(t *testing.T) {
 		t.Fatalf("removed secret still listed: %s", got)
 	}
 	for _, name := range []string{"", "../outside", "/absolute", "a/b"} {
-		if err := p.SetSecret(name, "hi"); err == nil {
+		if p.SetSecret(name, "hi") == nil || p.CreateSecret(name, "hi") == nil {
 			t.Fatalf("invalid secret name accepted: %q", name)
 		}
 	}
@@ -189,4 +195,29 @@ outputs: {name: =pick.result, length: =length.length}`,
 		t.Fatalf("control node must forward the name: %s, %v", data, err)
 	}
 	secretRecord(t, p, run, "hidden-token")
+}
+
+func TestConcurrentCreateSecret(t *testing.T) {
+	p := project(t, nil)
+	type result struct {
+		value string
+		err   error
+	}
+	done := make(chan result, 2)
+	for _, value := range []string{"one", "two"} {
+		go func() {
+			done <- result{value, p.CreateSecret("shared", value)}
+		}()
+	}
+	winner, conflict := <-done, <-done
+	if winner.err != nil {
+		winner, conflict = conflict, winner
+	}
+	if winner.err != nil || conflict.err == nil || conflict.err.Error() != `secret "shared" already exists` {
+		t.Fatalf("expected one successful create: %v, %v", winner.err, conflict.err)
+	}
+	path, _ := p.secretFile("shared")
+	if data, err := os.ReadFile(path); err != nil || string(data) != winner.value {
+		t.Fatalf("winning secret was not preserved: %v", err)
+	}
 }

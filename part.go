@@ -79,6 +79,44 @@ func (p *Project) RunPart(use Definition, selected string) (*Workflow, error) {
 	}
 	part := &Workflow{Doc: original.Doc, Inputs: inputs, Steps: steps, Outputs: Values{}}
 	if view, ok := original.View.(map[string]any); ok {
+		partView := Values{}
+		keptCards := map[string]bool{}
+		unclaimed := maps.Clone(original.Inputs)
+		cards, _ := view["cards"].(Values)
+		specs, _ := cards["inputs"].([]any)
+		var retained []any
+		for _, raw := range specs {
+			spec, _ := raw.(Values)
+			id, ok := spec["id"].(string)
+			if _, seen := keptCards[id]; !ok || seen {
+				continue
+			}
+			keptCards[id] = false
+			ports, _ := spec["ports"].([]any)
+			names := []any{}
+			for _, rawName := range ports {
+				name, ok := rawName.(string)
+				if _, exists := unclaimed[name]; !ok || !exists {
+					continue
+				}
+				delete(unclaimed, name)
+				if _, exists := inputs[name]; exists {
+					names = append(names, name)
+				}
+			}
+			if id != "" {
+				if len(names) == 0 {
+					continue
+				}
+				keptCards[id] = true
+			}
+			card := maps.Clone(spec)
+			card["ports"] = names
+			retained = append(retained, card)
+		}
+		if len(retained) > 0 {
+			partView["cards"] = Values{"inputs": retained}
+		}
 		if positions, ok := view["positions"].(map[string]any); ok {
 			keptPos := Values{}
 			for key, val := range positions {
@@ -86,13 +124,16 @@ func (p *Project) RunPart(use Definition, selected string) (*Workflow, error) {
 				if !valid {
 					continue
 				}
-				if id, _, isStep := parseStepHandle(key); isStep && kept[id] || parseInputsHandle(key) {
+				if id, _, isStep := parseStepHandle(key); isStep && kept[id] || parseInputsHandle(key) || keptCards[parseInputCardHandle(key)] {
 					keptPos[key] = pos
 				}
 			}
 			if len(keptPos) > 0 {
-				part.View = Values{"positions": keptPos}
+				partView["positions"] = keptPos
 			}
+		}
+		if len(partView) > 0 {
+			part.View = partView
 		}
 	}
 	checked, _, partReport := p.prepare(Definition{Workflow: part}, nil)
@@ -538,27 +579,33 @@ func parseStepHandle(key string) (string, bool, bool) {
 	if id, isStep := strings.CutPrefix(key, "step:"); isStep {
 		return id, false, true
 	}
-	decoded, err := url.PathUnescape(key)
-	if err != nil {
-		return "", false, false
-	}
-	var parts []string
-	if err := json.Unmarshal([]byte(decoded), &parts); err == nil && len(parts) == 2 && parts[0] == "steps" {
+	parts := handleParts(key)
+	if len(parts) == 2 && parts[0] == "steps" {
 		return parts[1], true, true
 	}
 	return "", false, false
 }
 
-func parseInputsHandle(key string) bool {
-	if key == "inputs" {
-		return true
-	}
+func handleParts(key string) []string {
 	decoded, err := url.PathUnescape(key)
-	if err != nil {
-		return false
-	}
 	var parts []string
-	return json.Unmarshal([]byte(decoded), &parts) == nil && len(parts) == 1 && parts[0] == "inputs"
+	if err != nil || json.Unmarshal([]byte(decoded), &parts) != nil {
+		return nil
+	}
+	return parts
+}
+
+func parseInputsHandle(key string) bool {
+	parts := handleParts(key)
+	return key == "inputs" || len(parts) == 1 && parts[0] == "inputs"
+}
+
+func parseInputCardHandle(key string) string {
+	parts := handleParts(key)
+	if len(parts) == 3 && parts[0] == "cards" && parts[1] == "inputs" {
+		return parts[2]
+	}
+	return ""
 }
 
 func validPos(raw any) (Values, bool) {

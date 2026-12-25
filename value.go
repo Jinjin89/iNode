@@ -2,6 +2,8 @@ package inode
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -165,7 +167,107 @@ func normalise(value any) (any, error) {
 	})
 }
 
+func (step *Step) openInputs() Ports {
+	open := Ports{}
+	for name, port := range step.plan.Inputs {
+		if _, filled := step.In[name]; !filled && port.required() {
+			open[name] = port
+		}
+	}
+	return open
+}
+
+// Validate the residual signature, including its output, before suggesting
+// any fills. A tie can guide a candidate but is not advice for an existing box.
+func (step *Step) splitInputs(port Port) ([]string, []string, *Step, bool) {
+	caller, fill, unique := partitionInputs(step.openInputs(), port)
+	trial := *step
+	trial.In = Values{}
+	maps.Copy(trial.In, step.In)
+	for _, name := range fill {
+		trial.In[name] = step.plan.Inputs[name].Type
+	}
+	// Match the type to avoid recursively diagnosing this same step.
+	if _, err := matchPort(typeOf(&trial), port, nil); err != nil {
+		return nil, nil, step, false
+	}
+	return caller, fill, &trial, unique
+}
+
+// Multiple open inputs are packed into an object. For a typed object the
+// only possible multi-port subset is its exact field set. Otherwise the
+// whole object fits or we need a single port.
+func partitionInputs(open Ports, port Port) (caller, fill []string, unique bool) {
+	names := keys(open)
+	want, takesInput := port.Type.Fields["open input"]
+	if !takesInput {
+		return nil, names, true
+	}
+	if port.acceptZeroInput && isAnyNode(port.Type) {
+		for _, name := range names {
+			if schema(open[name].Type) == nil {
+				fill = append(fill, name)
+			} else {
+				caller = append(caller, name)
+			}
+		}
+		return caller, fill, true
+	}
+	if len(names) > 1 {
+		if _, err := match(typeOf(open.tree()), want, nil); err == nil {
+			return names, nil, true
+		}
+		if want.Name == "object" && len(want.Fields) > 1 {
+			fields := Values{}
+			for name := range want.Fields {
+				if input, ok := open[name]; ok {
+					fields[name] = input.Type
+				}
+			}
+			if _, err := match(fields, want, nil); err == nil {
+				caller, unique = keys(fields), true
+			}
+		}
+	}
+	if len(caller) == 0 {
+		best := -1
+		for _, name := range names {
+			t := open[name].Type
+			unknown, err := match(t, want, nil)
+			if err != nil {
+				continue
+			}
+			score := 0
+			if !unknown {
+				score += 2
+			}
+			if schema(t) != nil {
+				score++
+			}
+			if score > best {
+				caller, best, unique = []string{name}, score, true
+			} else if score == best {
+				unique = false
+			}
+		}
+	}
+	if len(caller) == 0 {
+		return nil, nil, false
+	}
+	for _, name := range names {
+		if !slices.Contains(caller, name) {
+			fill = append(fill, name)
+		}
+	}
+	return caller, fill, unique
+}
+
 func match(value any, want Type, types map[string]Type) (bool, error) {
+	return matchValue(value, Port{Type: want}, types)
+}
+
+func matchValue(value any, port Port, types map[string]Type) (bool, error) {
+	want := port.Type
 	got := typeOf(value)
 	if want.variable() {
 		if bound, exists := types[want.Name]; exists {
@@ -213,7 +315,28 @@ func match(value any, want Type, types map[string]Type) (bool, error) {
 		}
 		return false, nil
 	case *Step:
-		return match(got, want, types)
+		unknown, err := match(got, want, types)
+		if err == nil || want.Name != "node" || v.contract != nil {
+			return unknown, err
+		}
+		open := v.openInputs()
+		if len(open) > 1 {
+			port.Type = want.substitute(types)
+			if _, outputErr := match(got.Fields["output"], port.Type.Fields["output"], nil); outputErr != nil {
+				return false, fmt.Errorf("field %q: %w", "output", outputErr)
+			}
+			caller, fill, _, unique := v.splitInputs(port)
+			if unique && len(fill) > 0 {
+				if port.NoOutsideEffect && !v.plan.NoOutsideEffect {
+					return false, fmt.Errorf("open inputs %s do not match %s", strings.Join(keys(open), ", "), port.Type)
+				}
+				if len(caller) == 0 {
+					return false, fmt.Errorf("fill %s in this box", strings.Join(fill, ", "))
+				}
+				return false, fmt.Errorf("fill %s in this box; the caller supplies %s", strings.Join(fill, ", "), strings.Join(caller, ", "))
+			}
+		}
+		return unknown, err
 	case []any:
 		if want.Name != "list" {
 			break

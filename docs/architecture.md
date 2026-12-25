@@ -2,7 +2,7 @@
 
 How the model in `design.md` is built. This document follows the model and never the other way round: it may only use concepts defined there (node, run, trigger, plugin). If something here would require the user to learn a new idea, either `design.md` is changed on purpose or this document is simplified.
 
-**Built so far:** the core, boxes with `map`, `choose`, `repeat`, `retry`, `try` and `agent`, bundled nodes including `file.save`, program text/file bindings, an immutable file store, folder/git (`.flow` and `.node`) and running-process plugins, the stdio MCP and OpenAPI adapters, secrets, backend/command line, triggers with `schedule.every`, `schedule.daily` and `folder.new_file`, run to here, run from here, extract, plugin search, project watch, and Canvas, Runs, When, Plugins and Secrets. Not built yet: opening files from the page, "move into box" and web-request triggers; the plugin contract lists its unbuilt capabilities.
+**Built so far:** the core, boxes with `map`, `choose`, `repeat`, `retry`, `try` and `agent`, bundled nodes including `file.save`, program text/file bindings, an immutable file store, folder/git (`.flow` and `.node`) and running-process plugins, the stdio MCP and OpenAPI adapters, secrets, backend/command line, triggers with `schedule.every`, `schedule.daily` and `folder.new_file`, run to here, run from here, extract, `fits` (what can connect here), plugin search, project watch, and Canvas, Runs, When, Plugins and Secrets. Not built yet: opening files from the page, "move into box" and web-request triggers; the plugin contract lists its unbuilt capabilities.
 
 ## Shape
 
@@ -14,7 +14,7 @@ The interface is grouped by what the user manages:
 |---|---|
 | Help | tutorial text, source labels |
 | Nodes | list, describe |
-| Workflows | open, save (a save based on an out-of-date copy is rejected), check, extract, "what can connect here", watch project |
+| Workflows | open, save (reject stale copies), check, extract, `fits` (what can connect here), watch project |
 | Runs | start, run part, stop, list, show, watch live, run again, run from here |
 | Triggers | add, remove, list, switch on or off, clear waiting events |
 | Plugins | inspect a source, search local/starter plugins, list missing, install, remove |
@@ -65,7 +65,7 @@ The Guide panel stays beside the work and opens when a project has no runs. Its 
 
 Five screens:
 
-- **Canvas.** Node list, steps, ports (including typed `object` sub-field handles and a `Manage secrets` link on secret fields), lines for references or `after`. A `node` input is a box holding a saved node or inline workflow; outside values cross its edge once. Inline workflows open in a full editor (Back, Save as). Closed cards show a line per port; selecting one opens it with **Run to here**, showing results inline with **Use this** without leaving edit mode. Cards drag from anywhere but fields, buttons and sockets; double-click a name or F2 renames. `/` adds a step here; a line dropped on empty canvas also connects it when the checker accepts a port. Select one or more steps to **Make a node** (choosing inputs/outputs and optionally saving it as a reusable node). Copy and paste carry steps as text. One table in `model.ts` drives keys, tooltips and the `?` list. Edits undo together. Unchecked connections are marked; Tidy clears positions. A project watch refreshes the catalog and Canvas automatically when files, plugins or secrets change. Runs keep the closed layout; a selected step shows Received, Returned and child runs.
+- **Canvas.** Ctrl/⌘+B toggles **Nodes**. The panel offers **Run** for installed nodes, **Open** for local workflows and **Inspect** for plugin workflows. Inspection is read-only with **Save a copy** for editing. **Add** asks for confirmation before installing an available plugin. Clicking a step, Inputs or Outputs card, or connection opens the right-hand editor. Cards stay compact until **Expand on canvas**. Box pickers use `fits` to rank nodes and distinguish inputs the caller supplies from those to fill. Secret fields can store a new secret in place. Inline workflows open in a full editor. Multiple Inputs and Outputs cards group ports visually while `.flow` inputs, outputs and CLI arguments stay flat. Wires can start at typed object fields. Unchecked connections are marked. Drop a wire on empty canvas to add a matching node or expose a workflow input or output. `/` adds a step. **Make a node** extracts selected steps. One table in `model.ts` drives shortcuts, tooltips and `?`. **Run to here** shows results with **Use this** in the editor. Runs show Received, Returned and child runs. Successful runs without declared outputs select the last finished step to show its result. Project watch refreshes the catalog and canvas.
 - **Runs.** Every run, newest first, with what started it, filtered by node, state or trigger. Opening one shows the canvas as it was, with results. Run again and Run from here are offered here. Run again starts a fresh run with the same inputs: of the node as it is now (re-running up to that step when the run was a part run of a saved workflow), or, when the run was of a workflow with unsaved changes, of that run's own snapshot. Reuse rules are in `design.md`.
 - **When.** Triggers read as “When this, run that”, with their settings and inputs. Each shows its on/off switch, current run, waiting-event count, last run and last failure; a link opens Runs filtered to it. The two halves of the add form use the same fields and show the checker’s problems beside them.
 - **Plugins.** Inspect a source, read its name/version/accesses, program and bindings, then confirm. Inspection supplies editable fields, a manifest preview and working folder; drafts survive a visit to Secrets. The list answers during startup, showing installed/missing or starting/running/unavailable, reason and nodes. Add again reopens inspection; the log stays until dismissed. Inspection does not pin a source; changed installed details are shown on its row.
@@ -84,6 +84,7 @@ A thin client of the same interface.
 | `inode run [--to <step>] <node> key=value` | starts a run (or only through `<step>`) and prints its outputs |
 | `inode extract <workflow> --steps … [--inputs …] [--outputs …] [--save <name>]` | extracts steps into a node and optionally saves it |
 | `inode nodes`, `inode show <node>` | lists and describes nodes |
+| `inode fits <node or workflow> <port or path> [--all] [--json]` | ranks nodes that fit a port or box and shows what to fill |
 | `inode runs`, `inode runs show/follow/stop/again <id>` | lists, shows, follows, stops and repeats runs |
 | `inode runs from <id> <step> [--start]` | previews a run from that step of a past run; `--start` starts it |
 | `inode trigger add <kind> key=value run=<node> key=value` | adds a trigger, which starts off and is given a name such as `schedule.daily-1` |
@@ -112,7 +113,7 @@ my-project/
 
 - Everything outside `.inode/` is plain text that can be read, edited by hand, and put under version control. Saving a workflow from the frontend rewrites its file, so comments written by hand in it are lost.
 - Having a project's files is not permission to run its contents. A copied project reports its missing plugins and waits for an explicit install; its triggers start as off; its secrets are asked for.
-- A `.flow` file may carry a `view` part with the positions of steps on the canvas. It is preserved when saving and in the snapshots kept with run records, and has no effect on checking, running, or deciding whether a workflow has changed.
+- A `.flow` file stores canvas positions and visual input/output card groupings only in its optional `view`. Saves and run snapshots preserve it. Checking, running and change detection ignore it.
 
 ## Reach
 

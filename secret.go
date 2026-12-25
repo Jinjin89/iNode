@@ -16,6 +16,14 @@ func (p *Project) secretFile(name string) (string, error) {
 }
 
 func (p *Project) SetSecret(name, value string) error {
+	return p.writeSecret(name, value, true)
+}
+
+func (p *Project) CreateSecret(name, value string) error {
+	return p.writeSecret(name, value, false)
+}
+
+func (p *Project) writeSecret(name, value string, replace bool) error {
 	path, err := p.secretFile(name)
 	if err != nil {
 		return err
@@ -23,7 +31,32 @@ func (p *Project) SetSecret(name, value string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	return writeFile(path, []byte(value), 0600, true)
+	if replace {
+		return writeFile(path, []byte(value), 0600, true)
+	}
+	// Publish the complete file only if the name is still free.
+	dir := filepath.Dir(path)
+	temp, err := os.CreateTemp(dir, ".pending-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(temp.Name())
+	if _, err = temp.WriteString(value); err == nil {
+		err = temp.Sync()
+	}
+	if closeErr := temp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.Link(temp.Name(), path); err != nil {
+		if os.IsExist(err) {
+			return fmt.Errorf("secret %q already exists", name)
+		}
+		return err
+	}
+	return syncDirectory(dir)
 }
 
 func (p *Project) SecretNames() ([]string, error) {

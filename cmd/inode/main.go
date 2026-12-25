@@ -22,7 +22,8 @@ import (
 	"inode"
 )
 
-const usage = "usage: inode run [--to <step>] <node> key=value ... | extract <workflow> --steps s1,s2 [--inputs step.port,...] [--outputs step.port,...] [--save <name>] | nodes | show <node> | check <workflow or JSON> | save <workflow> <version> <JSON> | runs [show|stop|follow|again <id>] | runs from <id> <step> [--start] | trigger add <kind> key=value ... run=<node> key=value ... | trigger list/on/off/remove/clear [name] | secret set <name> (prompt or stdin; one trailing line ending removed) | secret list | secret remove <name> | search [query] | watch | add <plugin source or its answers as JSON> | remove <plugin> | plugins [inspect <plugin source>] | start | stop | help | skill (the guide for AI agents) | version"
+const fitsUsage = "fits <node or workflow> <port or path> [--all] [--json]"
+const usage = "usage: inode run [--to <step>] <node> key=value ... | extract <workflow> --steps s1,s2 [--inputs step.port,...] [--outputs step.port,...] [--save <name>] | nodes | show <node> | " + fitsUsage + " | check <workflow or JSON> | save <workflow> <version> <JSON> | runs [show|stop|follow|again <id>] | runs from <id> <step> [--start] | trigger add <kind> key=value ... run=<node> key=value ... | trigger list/on/off/remove/clear [name] | secret create <name> | secret set <name> (prompt or stdin; one trailing line ending removed) | secret list | secret remove <name> | search [query] | watch | add <plugin source or its answers as JSON> | remove <plugin> | plugins [inspect <plugin source>] | start | stop | help | skill (the guide for AI agents) | version"
 
 var (
 	stdinReader     io.Reader
@@ -67,17 +68,18 @@ func command(ctx context.Context, args []string, out, diagnostic io.Writer) erro
 		}
 	}
 	n, exists := inode.OperationArgs(operation)
-	if operation == "secret set" {
+	readsSecret := operation == "secret set" || operation == "secret create"
+	if readsSecret {
 		n = 1
 	}
 	if operation == "start" && len(rest) == 0 {
 		exists = true
 	}
-	commands := map[string]func(context.Context, *inode.Client, []string, io.Writer, io.Writer) error{"run": run, "extract": extract, "trigger add": addTrigger}
+	commands := map[string]func(context.Context, *inode.Client, []string, io.Writer, io.Writer) error{"run": run, "extract": extract, "fits": fits, "trigger add": addTrigger}
 	arguments := make([]any, len(rest))
 	for i, value := range rest {
 		arguments[i] = value
-		if commands[operation] == nil && operation != "search" && (strings.HasPrefix(value, "{") || strings.HasPrefix(value, "[")) {
+		if !readsSecret && commands[operation] == nil && operation != "search" && (strings.HasPrefix(value, "{") || strings.HasPrefix(value, "[")) {
 			if err := json.Unmarshal([]byte(value), &arguments[i]); err != nil {
 				return err
 			}
@@ -104,6 +106,11 @@ func command(ctx context.Context, args []string, out, diagnostic io.Writer) erro
 	}
 	if operation == "extract" {
 		if _, _, _, _, _, err := parseExtractArgs(rest); err != nil {
+			return err
+		}
+	}
+	if operation == "fits" {
+		if _, _, _, _, err := parseFitsArgs(rest); err != nil {
 			return err
 		}
 	}
@@ -140,7 +147,7 @@ func command(ctx context.Context, args []string, out, diagnostic io.Writer) erro
 	if command := commands[operation]; command != nil {
 		return command(ctx, client, rest, out, diagnostic)
 	}
-	if operation == "secret set" {
+	if readsSecret {
 		var value []byte
 		fd := int(os.Stdin.Fd())
 		if term.IsTerminal(fd) {
@@ -595,6 +602,142 @@ func parseRunArgs(args []string) (node, step string, inputs []string, err error)
 		return "", "", nil, fmt.Errorf("%s", usage)
 	}
 	return node, step, inputs, nil
+}
+
+func parseFitsArgs(args []string) (targetUse string, path []string, showAll, asJSON bool, err error) {
+	var positional []string
+	seen := map[string]bool{}
+	for i, arg := range args {
+		if arg == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if !strings.HasPrefix(arg, "-") {
+			positional = append(positional, arg)
+			continue
+		}
+		if arg != "--all" && arg != "--json" {
+			return "", nil, false, false, fmt.Errorf("unknown flag %q; use --all or --json", arg)
+		}
+		if seen[arg] {
+			return "", nil, false, false, fmt.Errorf("%s is repeated; supply it once", arg)
+		}
+		seen[arg] = true
+	}
+	if len(positional) != 2 || positional[0] == "" {
+		return "", nil, false, false, fmt.Errorf("usage: inode %s", fitsUsage)
+	}
+	targetUse, raw := positional[0], positional[1]
+	if object := strings.TrimSpace(targetUse); strings.HasPrefix(object, "{") {
+		if !json.Valid([]byte(object)) {
+			return "", nil, false, false, fmt.Errorf("fits needs a valid workflow JSON object")
+		}
+		targetUse = object
+	}
+	if array := strings.TrimSpace(raw); strings.HasPrefix(array, "[") {
+		if err := json.Unmarshal([]byte(array), &path); err != nil {
+			return "", nil, false, false, fmt.Errorf("fits path must be a JSON array of strings: %w", err)
+		}
+	} else {
+		separator := "."
+		if !strings.Contains(raw, ".") && strings.Contains(raw, "/") {
+			separator = "/"
+		}
+		path = strings.Split(raw, separator)
+		if len(path) == 2 && !slices.Contains([]string{"in", "steps", "outputs", "source"}, path[0]) {
+			if path[1] == "after" {
+				path = []string{"steps", path[0], "after"}
+			} else {
+				path = []string{"steps", path[0], "in", path[1]}
+			}
+		}
+	}
+	if len(path) == 0 || slices.Contains(path, "") {
+		return "", nil, false, false, fmt.Errorf("fits needs a non-empty path with no empty parts")
+	}
+	return targetUse, path, seen["--all"], seen["--json"], nil
+}
+
+func fits(ctx context.Context, client *inode.Client, args []string, out, diagnostic io.Writer) error {
+	targetUse, path, showAll, asJSON, err := parseFitsArgs(args)
+	if err != nil {
+		return err
+	}
+	var use any = targetUse
+	selfName := targetUse
+	if strings.HasPrefix(targetUse, "{") {
+		use = json.RawMessage(targetUse)
+		selfName = ""
+	}
+	return client.Call(ctx, "fits", []any{use, path, selfName}, func(data json.RawMessage) error {
+		return formatFits(data, showAll, asJSON, out, diagnostic)
+	})
+}
+
+type fitRow struct {
+	Name, Status, Mode, Port, Reason, Doc string
+	WrapList                              bool     `json:"wrap_list"`
+	CallerInputs                          []string `json:"caller_inputs"`
+	FillInputs                            []string `json:"fill_inputs"`
+}
+
+func formatFitsDetail(row fitRow) string {
+	if row.Status == "incompatible" && row.Reason != "" {
+		return row.Reason
+	}
+	switch row.Mode {
+	case "box":
+		var parts []string
+		if len(row.FillInputs) > 0 {
+			parts = append(parts, "fill: "+strings.Join(row.FillInputs, ", "))
+		}
+		if len(row.CallerInputs) > 0 {
+			parts = append(parts, "caller: "+strings.Join(row.CallerInputs, ", "))
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, "; ")
+		}
+	case "wire":
+		if row.WrapList {
+			return "port: " + row.Port + " (list)"
+		}
+		return "port: " + row.Port
+	}
+	return row.Mode
+}
+
+func formatFits(data json.RawMessage, showAll, asJSON bool, out, diagnostic io.Writer) error {
+	if asJSON {
+		encoder := json.NewEncoder(out)
+		encoder.SetIndent("", "  ")
+		return encoder.Encode(data)
+	}
+	var result struct {
+		Expected   string
+		Candidates []fitRow
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		return err
+	}
+	clean := inode.SanitizeTerminal
+	printed := false
+	for _, row := range result.Candidates {
+		if !showAll && row.Status == "incompatible" {
+			continue
+		}
+		if _, err := fmt.Fprintf(out, "%s\t%s\t%s\t%s\n", clean(row.Name), clean(row.Status), clean(formatFitsDetail(row)), clean(row.Doc)); err != nil {
+			return err
+		}
+		printed = true
+	}
+	if !printed && !showAll {
+		if result.Expected == "" {
+			result.Expected = "this target"
+		}
+		_, err := fmt.Fprintf(diagnostic, "no installed nodes fit %s; try inode search or --all\n", clean(result.Expected))
+		return err
+	}
+	return nil
 }
 
 func parseExtractArgs(args []string) (workflow string, steps, inputs, outputs []string, save string, err error) {

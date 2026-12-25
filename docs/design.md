@@ -7,7 +7,7 @@ iNode is a local, self-hosted workflow framework inspired by n8n and ComfyUI. Th
 Four tests keep iNode usable with almost nothing to learn first:
 
 - **Nothing to memorise.** Every node describes itself, and the frontend and command line show that description wherever the node is used.
-- **Detectable mistakes are prevented.** A connection that cannot work cannot be made. What can only be known while running (a missing field in a reply, an expired credential) is marked as unchecked beforehand and explained in terms of the user's workflow when it fails.
+- **Detectable mistakes are prevented.** The backend tells both clients what fits each port or box (`fits`), including which inputs the caller supplies and which you must fill. Impossible connections are blocked. What can only be known while running (a missing field in a reply, an expired credential) is marked as unchecked beforehand and explained in terms of the user's workflow when it fails.
 - **Everything is visible.** After a run, each step shows what it received and what it returned.
 - **What you see is how it runs.** Order is set by nesting and connections, and both are drawn. There are no hidden execution rules.
 
@@ -63,7 +63,7 @@ A node passed this way has at least one output and any number of open inputs. Si
 | `repeat(start: T, do: node(T) gives object{state: T, done: bool}, max: number)` | Calls `do` with the state until `done`. `result: T`, the final state. Reaching `max` calls without `done` fails. Covers paging and polling. |
 | `retry(do: node() gives T, times: number)` | Calls `do` up to `times` times in total until it succeeds. `result: T`. Accepts only nodes with no outside effect. |
 | `try(do: node() gives T, on_error: node(error: object) gives T)` | Calls `on_error` with the failed step's name and message when `do` fails. `result: T`. |
-| `agent(goal: text, model: node(object) gives object{text: text, calls: list of object}, tools: list of node(any) gives any = [], instructions?: text, max: number)` | Calls `model` with `{messages, tools}` (prepending a `system` message when `instructions` is non-empty) until a reply has no calls, executing requested tools sequentially as child runs and reporting tool failures to the model. `result: text`. A tool's name, description and open inputs define it; tools take zero, one, or several plain-data inputs and return one or more outputs. The model chooses outside effects without approval. Reaching `max` model calls fails. |
+| `agent(goal: text, model: node(object{messages: list of object, tools: list of object}) gives object{text: text, calls: list of object}, tools: list of node(any) gives any = [], instructions?: text, max: number)` | Calls `model` with `{messages, tools}` (prepending a `system` message when `instructions` is non-empty) until a reply has no calls, executing requested tools sequentially as child runs and reporting tool failures to the model. `result: text`. A tool's name, description and open inputs define it; tools take zero, one, or several plain-data inputs and return one or more outputs. The model chooses outside effects without approval. Reaching `max` model calls fails. |
 
 A step can also list other steps in `after`. It then waits for them to succeed without using their outputs. The frontend draws this as its own kind of line. It orders side effects; it does not undo or clean up anything on failure.
 

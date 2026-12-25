@@ -6,6 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -287,8 +290,12 @@ func TestTriggerCommands(t *testing.T) {
 func TestSecretCommands(t *testing.T) {
 	cliProject(t)
 	var out, diagnostic bytes.Buffer
-	if err := invokeCLI(t.Context(), []string{"secret", "set", "token", "argument-value"}, &out, &diagnostic); err == nil || !strings.Contains(err.Error(), "usage:") {
-		t.Fatalf("secret set must refuse an argument value: %v", err)
+	for _, action := range []string{"create", "set"} {
+		out.Reset()
+		diagnostic.Reset()
+		if err := invokeCLI(t.Context(), []string{"secret", action, "token", "argument-value"}, &out, &diagnostic); err == nil || !strings.Contains(err.Error(), "usage:") || strings.Contains(err.Error(), "argument-value") {
+			t.Fatalf("secret %s must refuse an argument value: %v", action, err)
+		}
 	}
 	if _, err := os.Stat(".inode"); !os.IsNotExist(err) {
 		t.Fatal("invalid command started a backend")
@@ -303,19 +310,39 @@ func TestSecretCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, test := range []struct {
-		input string
-		want  int
-	}{{"abc", 3}, {"abc\n", 3}, {"abc\r\n", 3}, {"abc\n\n", 4}, {"abc\r", 4}} {
+		action, input string
+		want          int
+		conflict      bool
+	}{
+		{"create", "abc\r\n", 3, false},
+		{"create", "replacement\n", 3, true},
+		{"set", "abc", 3, false},
+		{"set", "abc\n", 3, false},
+		{"set", "abc\r\n", 3, false},
+		{"set", "abc\n\n", 4, false},
+		{"set", "abc\r", 4, false},
+	} {
 		out.Reset()
 		diagnostic.Reset()
-		cmd := exec.Command(cliBinary, "secret", "set", "123")
+		cmd := exec.CommandContext(t.Context(), cliBinary, "secret", test.action, "123")
 		cmd.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0")
 		cmd.Stdin = strings.NewReader(test.input)
 		cmd.Stdout, cmd.Stderr = &out, &diagnostic
-		if err := cmd.Run(); err != nil {
-			t.Fatalf("set from stdin: %s, %v", &diagnostic, err)
+		err := cmd.Run()
+		if test.conflict {
+			if err == nil || !strings.Contains(diagnostic.String(), `secret "123" already exists`) {
+				t.Fatalf("duplicate create: %s, %v", &diagnostic, err)
+			}
+			if value, err := os.ReadFile(".inode/secrets/123.secret"); err != nil || string(value) != "abc" {
+				t.Fatalf("duplicate create did not preserve the original secret: %v", err)
+			}
+		} else if err != nil {
+			t.Fatalf("%s from stdin: %s, %v", test.action, &diagnostic, err)
 		}
-		if err := invokeCLI(t.Context(), []string{"run", "length", "token=123"}, &out, &diagnostic); err != nil || !strings.Contains(out.String(), fmt.Sprintf(`"length": %d`, test.want)) || strings.Contains(out.String()+diagnostic.String(), "abc") {
+		if strings.Contains(out.String()+diagnostic.String(), strings.TrimSpace(test.input)) {
+			t.Fatalf("secret %s echoed stdin", test.action)
+		}
+		if err := invokeCLI(t.Context(), []string{"run", "length", "token=123"}, &out, &diagnostic); err != nil || !strings.Contains(out.String(), fmt.Sprintf(`"length": %d`, test.want)) {
 			t.Fatalf("stdin %q: %s, %v", test.input, &out, err)
 		}
 	}
@@ -340,7 +367,7 @@ func TestSecretTerminalPrompt(t *testing.T) {
 	script := `import os, pty, select, subprocess, sys, termios, time
 master, slave = pty.openpty()
 initial = termios.tcgetattr(slave)
-process = subprocess.Popen([sys.argv[1], "secret", "set", "token"], stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+process = subprocess.Popen([sys.argv[1], "secret", sys.argv[2], "token"], stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 try:
     diagnostic = b""
     while not diagnostic.endswith(b"Secret value: "):
@@ -366,10 +393,12 @@ finally:
     os.close(master)
     os.close(slave)
 `
-	cmd := exec.CommandContext(t.Context(), "python3", "-c", script, cliBinary)
-	cmd.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0")
-	if data, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("terminal prompt: %s, %v", data, err)
+	for _, action := range []string{"create", "set"} {
+		cmd := exec.CommandContext(t.Context(), "python3", "-c", script, cliBinary, action)
+		cmd.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0")
+		if data, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("secret %s terminal prompt: %s, %v", action, data, err)
+		}
 	}
 	value, err := os.ReadFile(".inode/secrets/token.secret")
 	if err != nil || string(value) != "abc" {
@@ -623,6 +652,155 @@ outputs: {out: =broken.value}
 	}
 	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &rerun); err != nil || rerun.State != "done" || rerun.Outputs["text"] != "HI?" {
 		t.Fatalf("runs again should reflect updated saved workflow: %s, %v", lines[len(lines)-1], err)
+	}
+}
+
+func TestParseFitsArgs(t *testing.T) {
+	flow := `{"steps":{"a":{"use":"agent"}}}`
+	for _, test := range []struct {
+		args        []string
+		use         string
+		path        []string
+		all, asJSON bool
+	}{
+		{[]string{"agent", "model"}, "agent", []string{"model"}, false, false},
+		{[]string{"--", "-demo", "a.text"}, "-demo", []string{"steps", "a", "in", "text"}, false, false},
+		{[]string{"--json", "--", "-demo", "--all"}, "-demo", []string{"--all"}, false, true},
+		{[]string{" \n" + flow + "\t", " \t[\"steps\",\"a\",\"in\",\"model\"]\n"}, flow, []string{"steps", "a", "in", "model"}, false, false},
+		{[]string{"agent", "--all", "in.model"}, "agent", []string{"in", "model"}, true, false},
+		{[]string{"--json", "flow.flow", "a.model", "--all"}, "flow.flow", []string{"steps", "a", "in", "model"}, true, true},
+		{[]string{"flow", "a.after", "--json"}, "flow", []string{"steps", "a", "after"}, false, true},
+		{[]string{"flow", "steps.a.in.tools.0"}, "flow", []string{"steps", "a", "in", "tools", "0"}, false, false},
+		{[]string{"flow", "steps/a/in/model"}, "flow", []string{"steps", "a", "in", "model"}, false, false},
+		{[]string{"flow", "outputs.result"}, "flow", []string{"outputs", "result"}, false, false},
+		{[]string{"flow", "source.page.body"}, "flow", []string{"source", "page", "body"}, false, false},
+		{[]string{"flow", "source.page"}, "flow", []string{"source", "page"}, false, false},
+		{[]string{"flow", "steps.a"}, "flow", []string{"steps", "a"}, false, false},
+		{[]string{flow, `["steps","a","in","model"]`}, flow, []string{"steps", "a", "in", "model"}, false, false},
+		{[]string{flow, `["a","b.c"]`}, flow, []string{"a", "b.c"}, false, false},
+	} {
+		use, path, all, asJSON, err := parseFitsArgs(test.args)
+		if err != nil || use != test.use || !slices.Equal(path, test.path) || all != test.all || asJSON != test.asJSON {
+			t.Errorf("%q: got %q %q all=%v json=%v, %v", test.args, use, path, all, asJSON, err)
+		}
+	}
+	for _, test := range []struct {
+		args []string
+		want string
+	}{
+		{nil, "usage:"},
+		{[]string{"agent", "--json"}, "usage:"},
+		{[]string{"agent", "model", "extra"}, "usage:"},
+		{[]string{"--bad", "agent", "model"}, "unknown flag"},
+		{[]string{"--all", "agent", "--all", "model"}, "--all is repeated"},
+		{[]string{"agent", "--json", "model", "--json"}, "--json is repeated"},
+		{[]string{"{", "model"}, "workflow JSON"},
+		{[]string{" \n{", "model"}, "workflow JSON"},
+		{[]string{"agent", "  ["}, "array of strings"},
+		{[]string{"agent", "["}, "array of strings"},
+		{[]string{"agent", `["tools",0]`}, "array of strings"},
+		{[]string{"agent", "[]"}, "empty"},
+		{[]string{"agent", "steps..in.model"}, "empty"},
+	} {
+		if _, _, _, _, err := parseFitsArgs(test.args); err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Errorf("%q: got %v, want %q", test.args, err, test.want)
+		}
+	}
+}
+
+func TestFormatFits(t *testing.T) {
+	data := json.RawMessage(`{"kind":"box","box":{"accepts_zero":true},"candidates":[
+		{"name":"chat","status":"needs_fill","mode":"box","fill_inputs":["key"],"caller_inputs":["request"],"doc":"Send\ta\nmessage"},
+		{"name":"upper","status":"ready","mode":"box","caller_inputs":["text"]},
+		{"name":"fetch","status":"needs_fill","mode":"box","fill_inputs":["url","token"]},
+		{"name":"zero","status":"ready","mode":"box"},
+		{"name":"plain","status":"ready","mode":"wire","port":"text"},
+		{"name":"list","status":"unchecked","mode":"wire","port":"text","wrap_list":true},
+		{"name":"next","status":"ready","mode":"after"},
+		{"name":"bad\r","status":"incompatible","mode":"box","reason":"wrong\u001btype","doc":"Bad"}
+	]}`)
+	want := "chat\tneeds_fill\tfill: key; caller: request\tSend\\ta\\nmessage\n" +
+		"upper\tready\tcaller: text\t\nfetch\tneeds_fill\tfill: url, token\t\nzero\tready\tbox\t\n" +
+		"plain\tready\tport: text\t\nlist\tunchecked\tport: text (list)\t\nnext\tready\tafter\t\n"
+	for _, all := range []bool{false, true} {
+		var out, diagnostic bytes.Buffer
+		if all {
+			want += "bad\\r\tincompatible\twrong\\x1btype\tBad\n"
+		}
+		if err := formatFits(data, all, false, &out, &diagnostic); err != nil || out.String() != want || diagnostic.Len() != 0 {
+			t.Errorf("all=%v: %q, %q, %v", all, &out, &diagnostic, err)
+		}
+	}
+	var out, diagnostic, pretty bytes.Buffer
+	if err := json.Indent(&pretty, data, "", "  "); err != nil {
+		t.Fatal(err)
+	}
+	if err := formatFits(data, false, true, &out, &diagnostic); err != nil || out.String() != pretty.String()+"\n" || diagnostic.Len() != 0 {
+		t.Errorf("JSON: %s, %s, %v", &out, &diagnostic, err)
+	}
+	out.Reset()
+	empty := json.RawMessage(`{"expected":"text\n","candidates":[{"status":"incompatible"}]}`)
+	if err := formatFits(empty, false, false, &out, &diagnostic); err != nil || out.Len() != 0 || diagnostic.String() != "no installed nodes fit text\\n; try inode search or --all\n" {
+		t.Errorf("empty: %q, %q, %v", &out, &diagnostic, err)
+	}
+}
+
+func TestFitsRequest(t *testing.T) {
+	for _, test := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--", "-demo", "a.text"}, `["fits","-demo",["steps","a","in","text"],"-demo"]`},
+		{[]string{"demo.flow", "a.after"}, `["fits","demo.flow",["steps","a","after"],"demo.flow"]`},
+		{[]string{`  {"steps":{}}  `, `  ["outputs","result"]  `}, `["fits",{"steps":{}},["outputs","result"],""]`},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil || string(body) != test.want {
+				t.Errorf("fits %q: got %s, %v, want %s", test.args, body, err, test.want)
+			}
+			fmt.Fprintln(w, `{"value":{"kind":"value","candidates":[]}}`)
+		}))
+		client := &inode.Client{Address: server.Listener.Addr().String()}
+		err := fits(t.Context(), client, test.args, io.Discard, io.Discard)
+		server.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestFitsCommand(t *testing.T) {
+	cliProject(t)
+	flow := `{"steps":{"a":{"use":"text.upper","in":{"text":"hi"}}},"outputs":{"result":"=a.text"}}`
+	for _, name := range []string{"flow.flow", "-demo.flow"} {
+		if err := os.WriteFile(name, []byte(flow), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out, diagnostic bytes.Buffer
+	if err := invokeCLI(t.Context(), []string{"fits", "flow", "a.text", "--bad"}, &out, &diagnostic); err == nil || !strings.Contains(err.Error(), "unknown flag") {
+		t.Fatalf("invalid flag: %v", err)
+	}
+	if _, err := os.Stat(".inode"); !os.IsNotExist(err) {
+		t.Fatal("invalid fits flags started a backend")
+	}
+	for _, test := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"fits", "flow.flow", "a.text"}, "text.upper\tready\tport: text\t"},
+		{[]string{"fits", "--", "-demo", "a.text"}, "text.upper\tready\tport: text\t"},
+		{[]string{"fits", "flow", "a.after"}, "text.upper\tready\tafter\t"},
+		{[]string{"fits", "text.upper", "--all", "text"}, "number.add\tincompatible\t"},
+		{[]string{"fits", "--json", "\n" + flow + " ", `  ["steps","a","in","text"]  `}, `"kind": "value"`},
+	} {
+		out.Reset()
+		diagnostic.Reset()
+		err := invokeCLI(t.Context(), test.args, &out, &diagnostic)
+		if err != nil || !strings.Contains(out.String(), test.want) || slices.Contains(test.args, "--json") && !json.Valid(out.Bytes()) {
+			t.Errorf("%q: %s, %s, %v", test.args, &out, &diagnostic, err)
+		}
 	}
 }
 

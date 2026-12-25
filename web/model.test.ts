@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { addBoundaryCard, boundaryCardNodeId, boundaryCards, deleteBoundaryPort, filterPlugins, lastFinishedStep, movePortToCard, parseBoundaryCard, removeBoundaryCard, renameBoundaryCard, resolveBoxInputs, workflowOutputSources } from './model';
 import { add, box, candidates, extend, place, quick, canReference, connect, connectAt, connectionProblem, content, copyText, commandText, diagnosticAction, duration, emptyReport, emptyValue, expose, extractChoices, formatPartError, copy, paste, clipboard, shortcut, shortcuts, findShortcuts, keysText, tip, filterRuns, graph, groups, handle, history, inputValues, isBoxPort, isListPort, isPartInputError, kind, move, parseHandle, layout, objectFields, reference, rename, runMessages, runTrail, runWorkflow, reveal, neighbour, set, stepLabel, textPreview, type, upstreamInputs, upstreamSteps, workflowDescription, fileInput, fileLabel, fileValue, type Workflow, type Description, type Port, type Reference, type Report, type History, type Run } from './model';
 
 it('shows literal program arguments as a command with safe quoting', () => {
@@ -43,6 +44,149 @@ const refs: Reference[] = [
   { step: '(inline)', input: 'outputs.text', from: ['b', 'text'], path: ['outputs', 'text'] },
 ];
 const report = { ...emptyReport, references: refs };
+
+describe('boundary cards', () => {
+  it('distinguishes cards from step IDs, sockets and invalid handles', () => {
+    for (const kind of ['inputs', 'outputs'] as const) {
+      expect(boundaryCardNodeId(kind)).toBe(handle([kind]));
+      expect(boundaryCardNodeId(kind, 'extra')).toBe(handle(['cards', kind, 'extra']));
+      for (const cardId of ['', 'extra']) {
+        expect(parseBoundaryCard(boundaryCardNodeId(kind, cardId))).toEqual({ kind, cardId, primary: !cardId });
+      }
+    }
+    for (const id of ['a', handle(['steps', 'inputs']), handle(['inputs', 'text']), handle(['cards', 'outputs', '']), handle(['cards', 'steps', 'a'])]) {
+      expect(parseBoundaryCard(id)).toBeUndefined();
+    }
+  });
+
+  it('keeps valid claims in order, including empty cards and ordered primary ports', () => {
+    expect(boundaryCards(tiny, 'inputs')).toEqual([
+      { kind: 'inputs', nodeId: handle(['inputs']), cardId: '', title: 'Inputs', primary: true, ports: ['text'] },
+    ]);
+    const flow: Workflow = { outputs: { a: '', b: '', c: '', d: '', e: '', f: '' }, view: { cards: { outputs: [
+      { id: 'one', ports: ['b', 'gone', 'b'] }, { id: 'one', ports: ['a'] },
+      { id: '', title: 'Results', ports: ['e', 'b', 'd'] },
+      { id: 'two', title: '   ', ports: ['d', 'b', 'gone'] }, { id: 'three', ports: ['c'] },
+    ] } } };
+    expect(boundaryCards(flow, 'outputs').map(({ cardId, title, ports }) => [cardId, title, ports])).toEqual([
+      ['', 'Results', ['e', 'd', 'a', 'f']], ['one', 'Outputs', ['b']], ['two', 'Outputs', []], ['three', 'Outputs', ['c']],
+    ]);
+  });
+
+  it('moves and merges without changing the document or its other positions', () => {
+    const at = { x: 60, y: -20 }, other = handle(['steps', 'b']);
+    const original: Workflow = { ...tiny, view: { positions: { [other]: at }, note: 'keep' } };
+    const first = addBoundaryCard(original, 'inputs', '  Ask  ', ['text', 'text', 'gone'], at);
+    const second = addBoundaryCard(first.workflow, 'inputs', undefined, ['text']);
+    expect(first.card).toMatchObject({ title: 'Ask', cardId: 'in2', ports: ['text'] });
+    expect(second.card.cardId).toBe('in3');
+    expect(second.workflow.view?.positions[first.card.nodeId]).toEqual(at);
+    expect(content(second.workflow)).toBe(content(original));
+    const ports = (flow: Workflow) => boundaryCards(flow, 'inputs').map(card => card.ports);
+    expect(ports(first.workflow)).toEqual([[], ['text']]);
+    expect(ports(second.workflow)).toEqual([[], [], ['text']]);
+    const moved = movePortToCard(second.workflow, 'inputs', 'text', 'in2');
+    expect(ports(moved)).toEqual([[], ['text'], []]);
+    expect(ports(movePortToCard(moved, 'inputs', 'text', ''))).toEqual([['text'], [], []]);
+    expect(removeBoundaryCard(moved, 'inputs', '')).toEqual(moved);
+    const merged = removeBoundaryCard(moved, 'inputs', 'in2');
+    expect(ports(merged)).toEqual([['text'], []]);
+    expect(removeBoundaryCard(merged, 'inputs', 'in3')).toEqual(original);
+    expect(original.view).toEqual({ positions: { [other]: at }, note: 'keep' });
+  });
+
+  it('resets titles and keeps both input and output assignments through port edits', () => {
+    const inputs = addBoundaryCard(tiny, 'inputs', 'Prompt', ['text']).workflow;
+    const both = addBoundaryCard(inputs, 'outputs', 'Reply', ['text']).workflow;
+    const titled = renameBoundaryCard(both, 'inputs', '', '  Main ');
+    expect(titled.view?.cards?.inputs).toContainEqual({ id: '', title: 'Main', ports: [] });
+    const reset = renameBoundaryCard(titled, 'inputs', 'in2', ' ');
+    expect(boundaryCards(reset, 'inputs').map(card => card.title)).toEqual(['Main', 'Inputs']);
+    const renamed = rename(rename(reset, 'inputs', { text: 'word' }, report), 'outputs', { text: 'result' }, report);
+    expect(renamed.steps?.a.in?.text).toBe('=inputs.word');
+    expect(renamed.view?.cards?.inputs?.[0].ports).toEqual(['word']);
+    expect(renamed.view?.cards?.outputs?.[0].ports).toEqual(['result']);
+    const deleted = deleteBoundaryPort(renamed, 'outputs', 'result');
+    expect(deleted.outputs).toEqual({});
+    expect(deleted.view?.cards?.outputs).toEqual([{ id: 'out2', title: 'Reply', ports: [] }]);
+    expect(deleted.view?.cards?.inputs).toEqual(renamed.view?.cards?.inputs);
+    expect(renamed.outputs).toEqual({ result: '=b.text' });
+  });
+
+  it('routes checked sub-fields and output wires through their owners with canonical sockets', () => {
+    const source = addBoundaryCard(tiny, 'inputs', 'Request', ['text']);
+    const target = addBoundaryCard(source.workflow, 'outputs', 'Response', ['text']);
+    const port = { type: 'object', kind: 'object', fields: { body: { type: 'text', kind: 'text' } } };
+    const from = ['inputs', 'text', 'body'];
+    const checked = { ...report, nodes: { null: { inputs: { text: port } } }, references: [{ ...refs[0], from }, ...refs.slice(1)] };
+    const { nodes, edges } = graph(target.workflow, catalog, undefined, checked);
+    expect(nodes).toHaveLength(6);
+    expect(nodes.find(node => node.id === source.card.nodeId)?.data).toMatchObject({
+      kind: 'inputs', primary: false, cardId: 'in2', title: 'Request', ports: { text: port },
+    });
+    expect(nodes.find(node => node.id === target.card.nodeId)?.data).toMatchObject({ ports: tiny.outputs, title: 'Response' });
+    expect(nodes[0].data).toMatchObject({ primary: true, ports: {} });
+    expect(edges[0]).toMatchObject({ source: source.card.nodeId, sourceHandle: handle(from), target: handle(['steps', 'a']) });
+    expect(edges[2]).toMatchObject({ target: target.card.nodeId, targetHandle: handle(['outputs', 'text']) });
+    const stale = graph(deleteBoundaryPort(target.workflow, 'inputs', 'text'), catalog, undefined, checked);
+    expect(stale.edges[0].source).toBe(handle(['inputs']));
+  });
+});
+
+it('matches available plugins by name, description or source and optionally includes installed ones', () => {
+  const plugin = { name: 'openai', doc: 'Chat completion', source: 'github.com/example', origin: 'catalog', installed: false };
+  const installed = { ...plugin, name: 'local', installed: true };
+  for (const query of [' OPEN ', 'Chat', 'EXAMPLE', '']) expect(filterPlugins([plugin, installed], query)).toEqual([plugin]);
+  expect(filterPlugins([plugin, installed], 'chat', false)).toEqual([plugin, installed]);
+  expect(filterPlugins([plugin], 'catalog')).toEqual([]);
+});
+
+it('lists wireable step outputs and typed fields using checked descriptions and catalog fallbacks', () => {
+  const flow = { steps: { ...tiny.steps, inline: { use: tiny } } };
+  const reply = { type: 'object', kind: 'object', fields: { text: 'text', 'skip.me': 'any', meta: { type: 'object', kind: 'object', fields: { count: 'number' } } } };
+  const nodes = { [JSON.stringify(['steps', 'a'])]: { outputs: { reply } } };
+  expect(workflowOutputSources(flow, catalog, { ...emptyReport, nodes })).toEqual([
+    { label: 'a.reply', value: '=a.reply', type: 'object' },
+    { label: 'a.reply.text', value: '=a.reply.text', type: 'text' },
+    { label: 'a.reply.meta', value: '=a.reply.meta', type: 'object' },
+    { label: 'a.reply.meta.count', value: '=a.reply.meta.count', type: 'number' },
+    { label: 'b.text', value: '=b.text', type: 'text' },
+    { label: 'inline.text', value: '=inline.text', type: 'any' },
+  ]);
+});
+
+describe('finished workflows without outputs', () => {
+  const done = (finished?: string): Run => ({ node: 'text.upper', state: 'done', inputs: {}, outputs: {}, finished });
+  const earlier = done('2026-01-01T00:00:01Z'), later = done('2026-01-01T00:00:02Z');
+  const run = { ...later, workflow: { steps: tiny.steps }, steps: { a: later, b: earlier } };
+  it('prefers completed leaves, tracking nested references and ordering but ignoring escaped literals', () => {
+    const workflow = { steps: {
+      first: { use: 'read' }, second: { use: 'read' }, other: { use: 'read' },
+      leaf: { use: 'map', after: ['first'], in: { over: ['=second.items.0', '==other.text'] } },
+    } };
+    const steps = { first: later, second: later, other: later, leaf: earlier };
+    expect(lastFinishedStep({ ...run, workflow, steps })).toBe('other');
+    expect(lastFinishedStep({ ...run, workflow, steps: { ...steps, other: { ...later, state: 'failed' } } })).toBe('leaf');
+    expect(lastFinishedStep(run)).toBe('b');
+  });
+  it('falls back to the latest completed step then insertion order', () => {
+    expect(lastFinishedStep({ ...run, steps: { a: later, b: { ...earlier, state: 'waiting' } } })).toBe('a');
+    expect(lastFinishedStep({ ...run, workflow: {}, steps: { a: later, b: earlier } })).toBe('a');
+    expect(lastFinishedStep({ ...run, workflow: {}, steps: { a: done(), b: done() } })).toBe('b');
+  });
+  it('keeps sub-millisecond finish order and ignores references scoped to inline workflows', () => {
+    const steps = { a: done('2026-01-01T00:00:01.000000001Z'), b: earlier };
+    const workflow = { steps: { a: { use: 'read' }, b: { use: 'map', in: { do: { use: tiny } } } } };
+    expect(lastFinishedStep({ ...run, workflow, steps })).toBe('a');
+  });
+  it('leaves direct node runs, ongoing workflows and declared outputs alone', () => {
+    expect(lastFinishedStep()).toBeUndefined();
+    expect(lastFinishedStep(later)).toBeUndefined();
+    expect(lastFinishedStep({ ...run, steps: {} })).toBeUndefined();
+    expect(lastFinishedStep({ ...run, state: 'running', finished: undefined })).toBeUndefined();
+    expect(lastFinishedStep({ ...run, workflow: tiny })).toBeUndefined();
+  });
+});
 
 describe('document edits', () => {
   it('ignores only root view for checking and choosing a saved definition', () => {
@@ -497,6 +641,64 @@ describe('canvas building', () => {
     expect(given.outputs?.text2).toBe('=a.text');
     expect(tiny.inputs?.text).toBe('text');
   });
+  it('keeps explicit literals as defaults and never turns a wire into a default', () => {
+    for (const currentValue of ['hello', '', false, 0, ['x'], { a: 1 }, null]) {
+      const asked = expose(tiny, 'inputs', 'a', 'value', { type: 'any', default: 'fallback' }, { currentValue });
+      expect(asked.inputs?.value).toEqual({ type: 'any', default: currentValue });
+    }
+    for (const currentValue of ['=b.text', undefined, ['=a.text', '==literal'], { nested: ['=inputs.text'] }, { use: tiny, in: { key: '=a.text' } }]) {
+      const asked = expose(tiny, 'inputs', 'a', 'value', { type: 'text', default: 'fallback' }, { currentValue });
+      expect(asked.inputs?.value).toEqual({ type: 'text', default: 'fallback' });
+    }
+  });
+  it('checks use and inputs as ordinary data when exposing data.value and object ports', () => {
+    const flow = { steps: { u: { use: 'text.upper' }, v: { use: 'data.value' } } };
+    const typed = { type: 'object', kind: 'object', fields: { use: { type: 'object', kind: 'object', fields: { inputs: 'text' } } } };
+    for (const port of ['any', 'object', typed]) {
+      const ask = (inputs: string) => expose(flow, 'inputs', 'v', 'value', port, { currentValue: { use: { inputs } } }).inputs?.value;
+      expect(ask('=u.text')).toEqual({ type: type(port) });
+      expect(ask('==literal')).toEqual({ type: type(port), default: { use: { inputs: '=literal' } } });
+    }
+  });
+  it('decodes literal escapes once outside typed inline workflows and never persists captured references', () => {
+    const use = { steps: { a: { use: 'text.upper', in: { text: '==unchanged' } } }, outputs: { out: '=a.text' } };
+    const node = { kind: 'node', type: 'node() gives text' };
+    const port = { kind: 'object', type: 'object', fields: { tools: { kind: 'list', type: 'list', item: node } } };
+    const boxPath = ['steps', 'a', 'in', 'value', 'tools', '0'];
+    const boxInputs = resolveBoxInputs([], { ...emptyReport, nodes: { [JSON.stringify(boxPath)]: { inputs: { child: node } } } });
+    const options = (text: string) => ({ tools: [{ use: 'wrapper', in: { child: { use, in: { text: [text, 1] } } } }] });
+    const ask = (currentValue: any) => expose(tiny, 'inputs', 'a', 'value', port, { currentValue, boxInputs }).inputs?.value;
+    const currentValue = options('===nested');
+    expect(ask(currentValue)).toEqual({ type: 'object', default: options('==nested') });
+    expect(ask(options('=b.text'))).toEqual({ type: 'object' });
+    expect(currentValue).toEqual(options('===nested'));
+    expect(use.steps.a.in.text).toBe('==unchanged');
+    expect(expose(tiny, 'inputs', 'a', 'key', 'secret', { currentValue: '==key' }).inputs?.key).toEqual({ type: 'secret', default: '=key' });
+  });
+  it('exposes a secret inside a box on a chosen card, preserving the box and its other values', () => {
+    const model = { use: 'chat', in: { key: 'my_key', temperature: 0 } };
+    const flow = addBoundaryCard({ steps: { a: { use: 'agent', in: { model } } } }, 'inputs', 'Secrets');
+    const path = ['steps', 'a', 'in', 'model', 'in', 'key'];
+    const options = { path, targetPort: { type: 'node', kind: 'node' }, currentValue: model.in.key,
+      boxInputs: resolveBoxInputs([{ name: 'chat', inputs: { key: 'secret' } }]), cardId: flow.card.cardId };
+    const asked = expose(flow.workflow, 'inputs', 'a', 'key', 'secret', options);
+    expect(asked.inputs).toEqual({ key: { type: 'secret', default: 'my_key' } });
+    expect(asked.steps?.a.in?.model).toEqual({ use: 'chat', in: { key: '=inputs.key', temperature: 0 } });
+    expect(boundaryCards(asked, 'inputs')[1].ports).toEqual(['key']);
+    expect(model.in.key).toBe('my_key');
+    const shorthand = expose(set(flow.workflow, path.slice(0, 4), 'chat'), 'inputs', 'a', 'key', 'secret', { path });
+    expect(shorthand.steps?.a.in?.model).toEqual({ use: 'chat', in: { key: '=inputs.key' } });
+  });
+  it('names an exposed field after the leaf and places it on a new card at the drop', () => {
+    const at = { x: -50, y: 210 };
+    const flow = expose(tiny, 'outputs', 'chat', 'reply', undefined, {
+      path: ['chat', 'reply', 'text'], newCardPosition: at, newCardTitle: 'Answer',
+    });
+    expect(flow.outputs).toEqual({ text: '=b.text', text2: '=chat.reply.text' });
+    const card = boundaryCards(flow, 'outputs')[1];
+    expect(card).toMatchObject({ cardId: 'out2', title: 'Answer', ports: ['text2'] });
+    expect(flow.view?.positions[card.nodeId]).toEqual(at);
+  });
   it('reorders and removes list values without losing references', () => {
     const list = ['hi', '=a.text', 'yo'];
     expect(move(list, 1, 0)).toEqual(['=a.text', 'hi', 'yo']);
@@ -565,6 +767,22 @@ describe('neighbour', () => {
 
 describe('layout', () => {
   const input = handle(['inputs']), output = handle(['outputs']);
+  it('puts extra cards by the first consumer or last producer and stacks unused cards at the ends', () => {
+    const ask = boundaryCardNodeId('inputs', 'x'), give = boundaryCardNodeId('outputs', 'y');
+    const left = boundaryCardNodeId('inputs', 'empty'), right = boundaryCardNodeId('outputs', 'empty');
+    const ids = [input, ask, left, 'a', 'b', 'c', give, right, output];
+    const edges = [['a', 'b'], ['b', 'c'], [ask, 'c'], [ask, 'b'], ['b', give], ['a', give]].map(([source, target]) => ({ source, target }));
+    const { positions, depths } = layout(ids, edges, {}, { [ask]: { height: 500 } });
+    expect(ids.map(id => depths[id])).toEqual([0, 1, 0, 1, 2, 3, 3, 4, 4]);
+    for (const [a, b] of [[input, left], [ask, 'a'], ['c', give], [right, output]]) {
+      expect(positions[a].x).toBe(positions[b].x);
+      expect(positions[b].y - positions[a].y).toBeGreaterThanOrEqual(a === ask ? 500 : 96);
+    }
+    const pinned = { x: 0, y: 0 };
+    const moved = layout(ids, edges, { [give]: pinned }).positions;
+    expect(moved[give]).toEqual(pinned);
+    expect(moved[input].y).toBeGreaterThan(0);
+  });
   it('puts boundaries on either side and steps by dependency depth, including disconnected steps', () => {
     const { positions } = layout([input, 'a', 'b', 'c', output], [{ source: 'a', target: 'c' }], {}, { a: { height: 600 } });
     expect(positions[input].x).toBeLessThan(positions.a.x);
@@ -641,6 +859,29 @@ describe('adding a step where you are working', () => {
     expect(result.tries.map(item => item.path)).toEqual([['steps', 'generic', 'in', 'a'], ['steps', 'generic', 'in', 'b']]);
     const back = extend({ ...flow, steps: { ...flow.steps, b: { use: 'text.join', after: ['a'] } } }, 'generic', { x: 0, y: 0 }, { type: 'target', path: ['steps', 'b', 'after'] }, catalog);
     expect(back.tries.map(item => item.workflow.steps!.b.after)).toEqual([['a', 'generic']]);
+  });
+
+  it('tries the exact fitted sub-field or list binding first in both directions, without duplicate fallbacks', () => {
+    const at = { x: 0, y: 0 };
+    const nodes = [
+      { name: 'openai.chat', outputs: { reply: 'object', text: 'text' } },
+      { name: 'text.join', inputs: { title: 'text', parts: { type: 'list of text', kind: 'list', item: 'text' } } },
+    ];
+    const target = { type: 'target' as const, path: ['steps', 'sink', 'in', 'parts'] };
+    const sink = { steps: { sink: { use: 'text.join', in: { parts: [] } } } };
+    const recommended = { name: 'openai.chat', doc: '', mode: 'wire', status: 'ready', port: 'reply.text' } as const;
+    const reverse = (wrap_list: boolean) => extend(sink, 'openai.chat', at, target, nodes, emptyReport, { ...recommended, wrap_list }).tries;
+    expect(reverse(false)[0].workflow.steps!.sink.in!.parts).toBe('=chat.reply.text');
+    expect(reverse(true)[0].workflow.steps!.sink.in!.parts).toEqual(['=chat.reply.text']);
+    expect(reverse(true)[0].path).toEqual([...target.path, '0']);
+    const fallback = extend(sink, 'openai.chat', at, target, nodes).tries;
+    expect(fallback.at(-1)!.workflow.steps!.sink.in!.parts).toEqual(['=chat.text']);
+    const source = { type: 'source' as const, path: ['inputs', 'word'] };
+    const forward = (port: string, wrap_list = false) => extend(flow, 'text.join', at, source, nodes, emptyReport,
+      { ...recommended, name: 'text.join', port, wrap_list }).tries;
+    expect(forward('parts', true)[0].workflow.steps!.join.in).toEqual({ parts: ['=inputs.word'] });
+    expect(forward('parts', true).map(item => item.path.join('.'))).toEqual(['steps.join.in.parts.0', 'steps.join.in.title', 'steps.join.in.parts']);
+    expect(forward('options.title')[0].workflow.steps!.join.in).toEqual({ options: { title: '=inputs.word' } });
   });
 
   it('orders direct, list-item, and optional/defaulted input candidates in four strict tiers with string list indices', () => {
@@ -852,6 +1093,8 @@ describe('shortcuts', () => {
 
   it('uses Control elsewhere and Command on a Mac, and no other modifier', () => {
     expect(shortcut(key('s', { ctrlKey: true }), false, false)).toBe('save');
+    expect(shortcut(key('b', { ctrlKey: true }), false, false)).toBe('catalog');
+    expect(shortcut(key('b', { metaKey: true }), false, true)).toBe('catalog');
     expect(shortcut(key('s', { metaKey: true }), false, false)).toBeUndefined();
     expect(shortcut(key('s', { metaKey: true }), false, true)).toBe('save');
     expect(shortcut(key('s', { ctrlKey: true }), false, true)).toBeUndefined();
