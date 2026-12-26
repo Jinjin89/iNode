@@ -48,7 +48,7 @@ Types are names, checked when connecting:
 
 ## Workflow
 
-A workflow is a node made of steps, with required or defaulted inputs. Step inputs hold values or references to steps (`=page.body`), nested data (`=resp.json.user.name`), list items (`=feed.items.0.title`) or workflow inputs (`=inputs.url`). References can sit inside written lists or objects; `==` writes a literal leading `=`. Step and port names contain no dots. Any input can be **exposed** as a workflow input, and any output as a workflow output.
+A workflow is a node made of steps, with required or defaulted inputs. Step inputs hold values or references to steps (`=page.body`), nested data (`=resp.json.user.name`), list items (`=feed.items.0.title`) or workflow inputs (`=inputs.url`). References can sit inside written lists or objects; `==` writes a literal leading `=`. Step and port names contain no dots. A step’s optional one-line `doc` note appears on its card and never affects which results **Run from here** can reuse. Any input can be **exposed** as a workflow input, and any output as a workflow output.
 
 **A node in a `node` input is not a step.** It does not run by itself; the receiving step calls it. In the frontend the input is a box. A box holds a saved node or steps built directly inside it (an inline workflow, the same thing without a file name). Anything inside the box runs when the box's owner calls it.
 

@@ -3,17 +3,20 @@ import { createRoot } from 'react-dom/client';
 import { act } from 'react';
 import { createPortal } from 'react-dom';
 import { afterEach, expect, it, vi } from 'vitest';
-import { ReactFlow } from '@xyflow/react';
+import { getNodesBounds, getViewportForBounds, ReactFlow } from '@xyflow/react';
 import { Canvas, DiagnosticAction, Dialog, Field, NodeList, hasUnwiredOutputs, useProposal } from './Canvas';
 import { NewSecretDialog } from './Secrets';
+import { Value } from './Value';
 import { call } from './client';
-import { boundaryCardNodeId, boundaryCards, emptyReport, handle } from './model';
+import { boundaryCardNodeId, boundaryCards, cardGeometry, content, emptyReport, handle } from './model';
 
 const getInternalNode = vi.hoisted(() => vi.fn());
+const setViewport = vi.hoisted(() => vi.fn());
 const nodeLookup = vi.hoisted(() => new Map());
 vi.mock('./client', () => ({ op: { fits: 'fits', check: 'check' }, call: vi.fn() }));
 vi.mock('@xyflow/react', async importOriginal => ({
-  ...await importOriginal(), useUpdateNodeInternals: () => () => {}, useReactFlow: () => ({ getInternalNode, screenToFlowPosition: point => point }), useKeyPress: () => false,
+  ...await importOriginal(), useUpdateNodeInternals: () => () => {}, useReactFlow: () => ({ getInternalNode, setViewport, screenToFlowPosition: point => point }), useKeyPress: () => false,
+  Handle: ({ id, style }) => <i data-handle={id} style={style} />,
   useStore: read => read({ width: 1000, height: 700, nodeLookup, transform: [0, 0, 1] }),
 }));
 
@@ -29,7 +32,14 @@ vi.mock('react', async importOriginal => {
   return {
     ...react,
     useState: value => active ? slot(typeof value === 'function' ? value : () => value) : react.useState(value),
-    useMemo: (fn, deps) => active ? slot(fn)[0] : react.useMemo(fn, deps),
+    useMemo: (fn, deps) => {
+      if (!active) return react.useMemo(fn, deps);
+      const [previous, remember] = slot(() => null);
+      if (previous && deps?.every((value, i) => Object.is(value, previous.deps[i]))) return previous.value;
+      const value = fn();
+      remember({ deps, value });
+      return value;
+    },
     useRef: value => active ? slot(() => ({ current: value }))[0] : react.useRef(value),
     useCallback: (fn, deps) => active ? fn : react.useCallback(fn, deps),
     useId: () => active ? 'picker' : react.useId(),
@@ -329,8 +339,292 @@ const byClass = (tree, name) => find(tree, el => el.props?.className?.split(' ')
 async function check(render, report = emptyReport) {
   call.mockImplementationOnce(async function* () { yield report; });
   render.runEffects(deps => deps?.[0] === 'check');
-  await vi.waitFor(() => expect(inspector(render()).props.data.fresh).toBe(true));
+  await vi.waitFor(() => expect(drawing(render()).nodes[0].data.fresh).toBe(true));
 }
+
+function stepCard(tree, name) {
+  const flow = drawing(tree);
+  return mount({ type: flow.nodeTypes.step, props: flow.nodes.find(node => node.data.name === name) })();
+}
+
+it('keeps malformed inline boxes inspectable and replaceable without mounting their canvas', () => {
+  const nullPort = { inputs: { x: null } };
+  for (const use of [{ steps: { bad: null } }, { doc: 123 }, { steps: { bad: { use: 'read', doc: 123 } } },
+    nullPort, { steps: { bad: { use: nullPort } } }]) {
+    const change = vi.fn();
+    const field = mount(<Field port={{ kind: 'node' }} value={{ use }} onChange={change} issues={[{ message: 'Invalid step' }]} />)();
+    expect(renderToStaticMarkup(field)).toContain('Node in box');
+    expect(byClass(field, 'box-inputs')).toBeUndefined();
+    const editor = mount(find(field, el => el.props?.workflow === use));
+    byClass(editor(), 'open-box').props.onClick();
+    const dialog = find(editor(), el => el.type === Dialog);
+    expect(byClass(dialog, 'box-captures')).toBeUndefined();
+    expect(find(dialog, el => el.type === Canvas)).toBeUndefined();
+    expect(byClass(dialog, 'toolbar-description').props.value).toBe('');
+    expect(renderToStaticMarkup(dialog.props.children)).toMatch(/Invalid step.*Invalid inline workflow/);
+    button(dialog, 'Back').props.onClick();
+    expect(find(editor(), el => el.type === Dialog)).toBeUndefined();
+    button(field, 'Clear').props.onClick();
+    expect(change).toHaveBeenCalledWith(undefined);
+  }
+});
+
+it('ignores non-string notes and inline descriptions on cards and in inspectors', () => {
+  const flow = { steps: { bad: { doc: 123, use: { doc: 456, steps: { bad: null } } } } };
+  const id = handle(['steps', 'bad']), edit = vi.fn();
+  const render = select(id, { workflow: flow, onEdit: edit });
+  const panel = mount(inspector(render()))(), note = byClass(panel, 'step-note-input');
+  expect(note.props.value).toBe('');
+  note.props.onBlur();
+  expect(edit).not.toHaveBeenCalled();
+  inspector(render()).props.data.choose({});
+  const card = stepCard(render(), 'bad');
+  expect(byClass(card, 'step-note')).toBeUndefined();
+  expect(byClass(card, 'node-name-doc')).toBeUndefined();
+  for (const props of [{ readOnlyMode: 'plugin' }, { record: { workflow: flow, steps: {} } }]) {
+    const tree = select(id, { workflow: flow, ...props })();
+    expect(renderToStaticMarkup(byClass(tree, 'inspector'))).not.toMatch(/123|456/);
+  }
+});
+
+it('keeps full values in the tooltips of compact box, list and object previews', () => {
+  const preview = (value, port) => mount(<Value value={value} port={port} compact />)().props;
+  const box = { use: 'data.value', in: { value: '预算内' } };
+  const list = [{ category: '餐饮' }, { category: '交通' }];
+  const object = { total: 50, paid: false, fee: 0 };
+  expect(preview(box, { kind: 'node' })).toMatchObject({ children: '"预算内" · data.value', title: JSON.stringify(box, null, 2) });
+  expect(preview(list)).toMatchObject({ children: '2 items · 餐饮, 交通', title: JSON.stringify(list, null, 2) });
+  expect(preview(object)).toMatchObject({ children: 'total: 50, paid: false +1', title: JSON.stringify(object, null, 2) });
+});
+
+it('interprets references only in authored previews and skips unused closed field serialization', () => {
+  const value = { text: '=read.body', limit: '=inputs.budget' };
+  const preview = references => mount(find(mount(<Field closed value={value} references={references} />)(), el => el.type === Value))().props.children;
+  expect(preview(true)).toBe('body, budget');
+  expect(preview(false)).toBe('text: "=read.body", limit: "=inputs.budget"');
+  const toJSON = vi.fn(() => value);
+  mount(<Field closed value={{ toJSON }} />)();
+  expect(toJSON).not.toHaveBeenCalled();
+});
+
+it('groups note edits by focus and restores the node hint when the note is cleared', () => {
+  const edit = vi.fn(), render = select(handle(['steps', 'read']), { onEdit: edit });
+  const step = inspector(render()), note = byClass(mount(step)(), 'step-note-input');
+  expect(note.props['aria-label']).toBe('Step note');
+  note.props.onFocus();
+  note.props.onChange({ target: { value: 'Read' } });
+  note.props.onChange({ target: { value: 'Read receipts' } });
+  note.props.onFocus();
+  note.props.onChange({ target: { value: '' } });
+  expect(edit.mock.calls[0][1]).toBe(edit.mock.calls[1][1]);
+  expect(edit.mock.calls[2][1]).not.toBe(edit.mock.calls[1][1]);
+  const noted = edit.mock.calls[1][0](workflow), cleared = edit.mock.calls[2][0](noted);
+  expect(cleared.steps.read).not.toHaveProperty('doc');
+  step.props.data.choose({});
+  const card = stepCard(render({ workflow: noted }), 'read');
+  expect(byClass(card, 'step-note').props).toMatchObject({ title: 'Read receipts', children: 'Read receipts' });
+  expect(byClass(card, 'node-name-doc')).toBeUndefined();
+  const line = byClass(stepCard(render({ workflow: cleared }), 'read'), 'node-name');
+  expect(line.props.title).toBe('Read a page');
+  expect(renderToStaticMarkup(byClass(line, 'node-name-doc'))).toContain('· Read a page');
+});
+
+it('trims notes on blur in the same undo group and ignores whitespace-only notes', () => {
+  const edit = vi.fn(), render = select(handle(['steps', 'read']), { onEdit: edit });
+  const panel = mount(inspector(render()));
+  const note = byClass(panel(), 'step-note-input');
+  note.props.onFocus();
+  note.props.onChange({ target: { value: '  Read receipts  ' } });
+  const padded = edit.mock.calls[0][0](workflow);
+  expect(padded.steps.read.doc).toBe('  Read receipts  ');
+  byClass(panel(inspector(render({ workflow: padded })).props), 'step-note-input').props.onBlur();
+  expect(edit.mock.calls[1][1]).toBe(edit.mock.calls[0][1]);
+  expect(edit.mock.calls[1][0](padded).steps.read.doc).toBe('Read receipts');
+  note.props.onChange({ target: { value: '   ' } });
+  expect(edit.mock.calls[2][0](padded).steps.read).not.toHaveProperty('doc');
+  inspector(render()).props.data.choose({});
+  const card = stepCard(render({ workflow: { steps: { read: { use: 'read', doc: '  ' } } } }), 'read');
+  expect(byClass(card, 'step-note')).toBeUndefined();
+  expect(byClass(card, 'node-name-doc')).toBeDefined();
+});
+
+it('labels closed inputs with their source and resolved run value, box slots and exposed outputs', async () => {
+  const flow = { inputs: { budget: 'number' }, steps: { compare: { use: 'compare', in: { limit: '=inputs.budget', then: 'notify' } } },
+    outputs: { over_budget: '=compare.result' } };
+  const nodes = [{ name: 'compare', inputs: { limit: 'number', then: { kind: 'node' } }, outputs: { result: 'bool' } }];
+  const render = select(handle(['outputs']), { workflow: flow, catalog: nodes, onEdit: vi.fn() });
+  await check(render, { ...emptyReport, references: [{ path: ['steps', 'compare', 'in', 'limit'], from: ['inputs', 'budget'] }] });
+  const html = props => renderToStaticMarkup(stepCard(render(props), 'compare'));
+  expect(html()).toContain('title="=inputs.budget">← budget</span>');
+  expect(html()).not.toContain('>=inputs.budget<');
+  expect(html()).toContain('field summary is-box');
+  expect(html()).toContain('title="Workflow output: over_budget">→ over_budget</span>');
+  const record = { workflow: flow, steps: { compare: { inputs: { limit: 800 } } } };
+  expect(html({ onEdit: undefined, record })).toContain('← budget</span><span class="value-preview" title="800">800</span>');
+  const stepRun = { id: 'live', snapshot: content(flow), step: 'compare', record };
+  expect(html({ stepRun })).toContain('← budget</span><span class="value-preview" title="800">800</span>');
+  const edited = { ...flow, steps: { compare: { use: 'compare', in: { limit: 450 } } } };
+  const stale = render({ workflow: edited, stepRun });
+  const card = renderToStaticMarkup(stepCard(stale, 'compare'));
+  expect(card).toContain('>450</span>');
+  expect(card).not.toMatch(/← budget|800/);
+  expect(renderToStaticMarkup(byClass(stale, 'step-result'))).toMatch(/From earlier run.*800/);
+  expect(html({ stepRun, workflow: { ...flow, doc: 'changed' } })).not.toContain('800');
+});
+
+it('shows current live and recorded boundary values while keeping defaults and partial runs separate', async () => {
+  const flow = { inputs: { budget: { type: 'number', default: 100 } }, outputs: { total: '=inputs.budget', ok: false } };
+  const render = select(handle(['inputs']), { workflow: flow, onEdit: vi.fn() });
+  await check(render, { ...emptyReport, references: [{ path: ['outputs', 'total'], from: ['inputs', 'budget'] }] });
+  const record = { workflow: flow, inputs: { budget: 800 }, outputs: { total: 800, ok: false } };
+  const stepRun = { id: 'live', snapshot: content(flow), record };
+  expect(find(boundary(render({ stepRun })), el => el.type === Field).props.value).toBe(100);
+  inspector(render()).props.data.choose({});
+  const html = (kind, props) => {
+    const rf = drawing(render(props));
+    return renderToStaticMarkup(mount({ type: rf.nodeTypes.step, props: rf.nodes.find(node => node.data.kind === kind) })());
+  };
+  expect(html('inputs', { stepRun })).toContain('>800</span>');
+  expect(html('outputs')).toContain('title="=inputs.budget">← budget</span>');
+  for (const props of [{ stepRun }, { record, onEdit: undefined }]) {
+    expect(html('outputs', props)).toContain('← budget</span><span class="value-preview" title="800">800</span>');
+  }
+  expect(html('outputs', { stepRun: { ...stepRun, step: 'compare' } })).not.toContain('800');
+  const edited = { workflow: { ...flow, outputs: { total: 0 } }, stepRun };
+  expect(html('inputs', edited)).toContain('>100</span>');
+  expect(html('outputs', edited)).toContain('>0</span>');
+  expect(html('outputs', edited)).not.toMatch(/← budget|800/);
+});
+
+it('removes stale wires and protects edited literals from a delayed connection delete', async () => {
+  const flow = { inputs: { budget: 'number' }, steps: { compare: { use: 'compare', in: { limit: '=inputs.budget' } } },
+    outputs: { result: '=inputs.budget' } };
+  const edit = vi.fn(), render = select(handle(['outputs']), { workflow: flow, onEdit: edit });
+  const references = [['steps', 'compare', 'in', 'limit'], ['outputs', 'result']].map(path => ({ path, from: ['inputs', 'budget'] }));
+  await check(render, { ...emptyReport, references });
+  const changed = { ...flow, steps: { compare: { use: 'compare', in: { limit: 900 } } }, outputs: { result: '' } };
+  for (const edge of drawing(render()).edges) {
+    drawing(render()).onEdgeClick(null, edge);
+    const remove = button(render(), 'Delete connection');
+    const stale = render({ workflow: changed });
+    expect(drawing(stale).edges).toHaveLength(0);
+    expect(drawing(stale).nodes[0].data.report.references).toEqual([]);
+    expect(button(stale, 'Delete connection')).toBeUndefined();
+    expect(renderToStaticMarkup(stepCard(stale, 'compare'))).toContain('>900</span>');
+    remove.props.onClick();
+    expect(edit.mock.calls.at(-1)[0](changed)).toBe(changed);
+    expect(hasUnwiredOutputs(changed)).toBe(false);
+  }
+  expect(edit).toHaveBeenCalledTimes(2);
+  expect(edit.mock.calls[0][0](flow).steps.compare.in).not.toHaveProperty('limit');
+  const disconnected = edit.mock.calls[1][0](flow);
+  expect(disconnected.outputs.result).toBe('');
+  expect(hasUnwiredOutputs(disconnected)).toBe(true);
+});
+
+it('keeps mixed nested input previews and hides only fully wired direct summaries', async () => {
+  const values = { pair: { amount: '=spending.total', rate: 42 } };
+  const flow = { steps: { spending: { use: 'sum' }, report: { use: 'report', in: { values, totals: { amount: '=spending.total' } } } } };
+  const render = select(handle(['outputs']), { workflow: flow, onEdit: vi.fn() });
+  const references = [['values', 'pair', 'amount'], ['totals', 'amount']].map(parts => ({
+    path: ['steps', 'report', 'in', ...parts], from: ['spending', 'total'],
+  }));
+  await check(render, { ...emptyReport, references });
+  const card = stepCard(render(), 'report');
+  const parent = key => renderToStaticMarkup(find(card, el => el.type === Field && el.props.label === key));
+  expect(parent('values')).toContain('rate: 42');
+  expect(parent('values')).toContain('&quot;rate&quot;: 42');
+  expect(parent('totals')).not.toContain('value-preview');
+});
+
+it('gives each nested wire one target, grouping repeated keys and placing overflow on the parent', async () => {
+  const values = { first: ['=inputs.a', '=inputs.b'], second: '=inputs.b', third: '=inputs.a', fourth: '=inputs.a', fifth: ['=inputs.b', '=inputs.a'], sixth: '=inputs.a' };
+  const number = { type: 'number', kind: 'number' };
+  const flow = { inputs: { a: number, b: number }, steps: { report: { use: 'report', in: { values } } } };
+  const path = ['steps', 'report', 'in', 'values'];
+  const references = Object.entries(values).flatMap(([key, value]) => [value].flat().map((source, i) => ({
+    path: Array.isArray(value) ? [...path, key, i] : [...path, key], from: source.slice(1).split('.'),
+  })));
+  const render = select(handle(['outputs']), { workflow: flow, onEdit: vi.fn() });
+  await check(render, { ...emptyReport, references });
+  const card = stepCard(render(), 'report'), html = renderToStaticMarkup(card);
+  expect(html.match(/class="port sub-input-port"/g)).toHaveLength(4);
+  expect(html).toContain('+3 more links');
+  for (const ref of references) expect(html.split('data-handle="' + handle(ref.path) + '"')).toHaveLength(2);
+  const first = renderToStaticMarkup(byClass(card, 'sub-input-port'));
+  expect(first).toContain('· first');
+  expect(first).toContain('← a');
+  expect(first).toContain('title="=inputs.a, =inputs.b">+1</span>');
+  expect(find(byClass(card, 'sub-input-port'), el => el.props?.id === handle(references[0].path)).props['data-type']).toBe('number');
+  expect(first).toContain('data-handle="' + handle(references[0].path) + '"');
+  expect(first).toContain('data-handle="' + handle(references[1].path) + '" style="visibility:hidden"');
+  const parent = renderToStaticMarkup(find(card, el => el.type === Field));
+  expect(parent).toContain('value-preview');
+  expect(parent).toContain('data-handle="' + handle(references.at(-1).path) + '" style="visibility:hidden"');
+  const record = { workflow: flow, steps: { report: { inputs: { values: { first: [500, 300], second: 0 } } } } };
+  const run = stepCard(render({ record, onEdit: undefined }), 'report');
+  expect(renderToStaticMarkup(run)).toContain('>0</span>');
+  expect(renderToStaticMarkup(byClass(run, 'sub-input-port'))).not.toContain('500');
+
+  byClass(card, 'sub-input-port').props.onClickCapture({ target: { closest: () => null }, stopPropagation() {} });
+  const panel = mount(inspector(render())), tree = panel(), textarea = { focus: vi.fn() };
+  const slot = { querySelector: selector => selector.includes('textarea') ? textarea : null };
+  tree.props.ref.current = { querySelector: selector => selector === '[data-port="' + handle(path) + '"]' ? slot : null };
+  panel.runEffects(deps => deps?.[0] === handle(['steps', 'report']));
+  expect(textarea.focus).toHaveBeenCalledWith({ preventScroll: false });
+});
+
+it('routes long wires around intervening cards and spotlights hovered and selected connections in runs', async () => {
+  const flow = { inputs: { page: 'text' }, steps: { read: { use: 'read', in: { url: '=inputs.page' } },
+    print: { use: 'print', in: { text: '=read.body', url: '=inputs.page' } } } };
+  const render = select(handle(['steps', 'read']), { workflow: flow, record: { id: 'run', workflow: flow } });
+  await check(render, { ...emptyReport, references: [
+    { path: ['steps', 'read', 'in', 'url'], from: ['inputs', 'page'] },
+    { path: ['steps', 'print', 'in', 'text'], from: ['read', 'body'] },
+    { path: ['steps', 'print', 'in', 'url'], from: ['inputs', 'page'] },
+  ] });
+  const rf = drawing(render()), [input, text, skip] = rf.edges;
+  expect(skip.type).toBe('flow');
+  expect(skip.className).toContain('skip-wire');
+  const route = (data, targetX = 300) => rf.edgeTypes.flow({ sourceX: 0, sourceY: 50, targetX, targetY: 60, data }).props.path;
+  expect(route(skip.data)).toContain('Q 24 ' + skip.data.laneY + ' ');
+  expect(route({ ...skip.data, laneY: -100 })).toContain('Q 24 -100 ');
+  expect(route({ ...skip.data, skipLane: -2, laneY: undefined })).toContain('Q 24 ' + (skip.data.obstacleBottom + 32) + ' ');
+  expect(route({ ...skip.data, obstacleTop: 80, obstacleBottom: 160 })).toBe(route(input.data));
+  expect(route({ ...skip.data, obstacleTop: -60, obstacleBottom: 30 })).toBe(route(input.data));
+  for (const x of [-50, 56]) expect(route(skip.data, x)).toBe(route(input.data, x));
+  const highlighted = () => drawing(render()).edges.filter(e => e.className.includes('highlighted')).map(e => e.id);
+  expect(highlighted()).toEqual([input.id, text.id]);
+  expect(skip.className).toContain('dimmed');
+  rf.onNodeMouseEnter(null, { id: skip.target });
+  expect(highlighted()).toEqual([text.id, skip.id]);
+  rf.onNodeMouseLeave();
+  rf.onEdgeMouseEnter(null, input);
+  expect(highlighted()).toEqual([input.id]);
+  rf.onEdgeMouseLeave();
+  expect(highlighted()).toEqual([input.id, text.id]);
+  rf.onEdgeClick(null, skip);
+  expect(highlighted()).toEqual([skip.id]);
+  const panel = byClass(render(), 'inspector');
+  expect(renderToStaticMarkup(panel)).toContain('inputs.page</code> → <code>print.in.url');
+  expect(button(panel, 'Delete connection')).toBeUndefined();
+  byClass(panel, 'close').props.onClick();
+  expect(byClass(render(), 'inspector')).toBeUndefined();
+  expect(drawing(render()).edges.every(edge => !/highlighted|dimmed/.test(edge.className))).toBe(true);
+});
+
+it('fits the routed lane margins for included connections only', () => {
+  const tree = select(handle(['inputs']), { onEdit: vi.fn() })();
+  const fit = find(tree, el => el.props?.ready !== undefined && el.props?.nodes);
+  expect(fit.props.edges).toBe(drawing(tree).edges);
+  const nodes = fit.props.nodes.slice(0, 2);
+  const edge = (laneY, target = nodes[1].id) => ({ source: nodes[0].id, target, data: { skipLane: 1, laneY } });
+  const render = mount(fit);
+  render({ ready: true, nodes, edges: [edge(-500), edge(900), edge(2000, 'outside')] });
+  render.runEffects(() => true);
+  const box = { ...getNodesBounds(nodes), y: -514, height: 1428 };
+  expect(setViewport).toHaveBeenCalledWith(getViewportForBounds(box, 1000, 700, 0.15, 1, 0.06));
+});
 
 it('jumps from diagnostics to the offending field and keeps the repair action separate', async () => {
   const secrets = vi.fn();
@@ -710,7 +1004,7 @@ it('selects a pinned card without blurring its control and fits its current dime
   const size = () => find(render(), el => el.props?.ready !== undefined && el.props?.nodes).props.nodes.find(node => node.id === id).measured;
   const collapsed = size();
   inspector(render()).props.data.toggle();
-  const expanded = { width: 310, height: 640 };
+  const expanded = { width: cardGeometry.open, height: 640 };
   nodeLookup.set(id, { measured: expanded });
   expect(size()).toEqual(expanded);
   inspector(render()).props.data.choose({ ids: [handle(['outputs'])] });
@@ -991,16 +1285,18 @@ it('rejects a stale wire drop and a rewired Quick Add target, and uses the drop 
   render();
   render.runEffects(deps => !deps);
   listeners.keydown({ ...noModifiers, key: '/', target: { closest: () => null }, preventDefault() {} });
-  const popup = () => find(render(), el => el.props?.spliceEdgeId === id);
+  const rewired = { ...workflow, outputs: { ...workflow.outputs, wired: '=inputs.page' } };
+  const current = () => render({ workflow: rewired });
+  expect(drawing(current()).edges).toHaveLength(0);
   call.mockImplementationOnce(async function* () { yield report(['inputs', 'page']); });
   render.runEffects(deps => deps?.[0] === 'check');
-  await vi.waitFor(() => expect(drawing(render()).edges[0].sourceHandle).toBe(handle(['inputs', 'page'])));
-  await popup().props.onChoose('trim');
-  expect(byClass(render(), 'notice').props.children).toContain('connection changed');
+  await vi.waitFor(() => expect(drawing(current()).edges[0]?.sourceHandle).toBe(handle(['inputs', 'page'])));
+  await find(current(), el => el.props?.spliceEdgeId === id).props.onChoose('trim');
+  expect(byClass(current(), 'notice').props.children).toContain('connection changed');
   expect(edit).not.toHaveBeenCalled();
-  byClass(render(), 'drawing').props.onDragOver(event);
-  byClass(render(), 'drawing').props.onDrop({ ...event, target: { closest: () => null } });
-  expect(edit.mock.calls[0][0](workflow).outputs.wired).toBe('=read.body');
+  byClass(current(), 'drawing').props.onDragOver(event);
+  byClass(current(), 'drawing').props.onDrop({ ...event, target: { closest: () => null } });
+  expect(edit.mock.calls[0][0](rewired).outputs.wired).toBe('=inputs.page');
   expect(call).toHaveBeenCalledTimes(2);
 });
 
@@ -1141,6 +1437,16 @@ it('remembers unwired outputs across remount and history changes, including clos
   expect(hasUnwiredOutputs(outer)).toBe(true);
   render = open(inner);
   expect(data().unwiredOutputs.has('result')).toBe(true);
+  const selected = drawing(render()), Card = selected.nodeTypes.step;
+  const active = selected.nodes.find(node => node.data.kind === 'outputs');
+  expect(active.data.active).toBe(true);
+  expect(renderToStaticMarkup(<Card {...active} />)).not.toMatch(/value-preview|data-unwired/);
+  data().choose({});
+  const rf = drawing(render()), node = rf.nodes.find(node => node.data.kind === 'outputs');
+  const html = renderToStaticMarkup(mount({ type: rf.nodeTypes.step, props: node })());
+  expect(html).toContain('data-unwired');
+  expect(html).not.toContain('value-preview');
+  node.data.choose({ ids: [node.id] });
   data(literal);
   expect(data(literal).unwiredOutputs.size).toBe(0);
   data(inner);

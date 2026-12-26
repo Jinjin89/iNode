@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Icon } from './Icon';
-import { box, canReference, copyText, duration, fileLabel, fileValue, kind, nodeName, textPreview, type } from './model';
+import { box, brief, canReference, copyText, duration, fileLabel, fileValue, kind, textPreview, type } from './model';
 
 export function Duration({ record }) {
   const [now, setNow] = useState(Date.now);
@@ -12,15 +12,15 @@ export function Duration({ record }) {
   return <time className="duration">{duration(record, now)}</time>;
 }
 
-export function Value({ value, port = {}, path = [], onUse, level = 0, compact = false }) {
+export function Value({ value, port = {}, path = [], onUse, level = 0, compact = false, references = false }) {
   const [open, setOpen] = useState(level === 0);
   const [all, showAll] = useState(false);
   const [copied, setCopied] = useState('');
   useEffect(() => { setCopied(''); showAll(false); }, [value]);
   if (compact) {
-    const use = typeof value === 'string' ? value : value?.use;
-    const text = fileValue(value) || kind(port) === 'file' ? fileLabel(value) : box(port) && use !== undefined ? nodeName(use) : copyText(value);
-    return <span className="value-preview" title={text}>{text}</span>;
+    const text = brief(value, port, references);
+    const full = fileValue(value) ? fileLabel(value) : copyText(value) || text;
+    return <span className="value-preview" title={full}>{text}</span>;
   }
   const list = Array.isArray(value), tree = value !== null && typeof value === 'object' && !fileValue(value);
   const entries = tree ? Object.entries(value) : [];

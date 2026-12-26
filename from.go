@@ -215,6 +215,7 @@ func problemAt(problems []Problem, scope string) error {
 }
 
 func snapshot(step Step, catalog map[string]Node, body bool) Step {
+	step.Doc = ""
 	ports := catalog[step.Use.Name].Inputs
 	if step.plan != nil {
 		ports = step.plan.Inputs

@@ -7,7 +7,7 @@
   --success: #327154; --success-soft: #eaf4ee; --danger: #b33332; --danger-soft: #fff0ee;
   --warning: #815c18; --warning-soft: #fff5dd; --grid: #dce1e7; --clear: transparent; --backdrop: #18233540;
   --type-text: #55768a; --type-number: #9c6e34; --type-bool: #5c8066; --type-list: #7963a0;
-  --type-object: #427e7b; --type-node: #a35d40; --type-secret: #955f8d; --type-any: #7b818c;
+  --type-object: #427e7b; --type-node: #5b5bd6; --type-secret: #955f8d; --type-any: #7b818c;
   --text-sm: 13px; --text-base: 14px; --text-lg: 16px; --text-title: 22px; --text-brand: 20px;
   --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px; --space-5: 20px; --space-6: 24px; --space-8: 32px; --space-10: 40px;
   --radius-sm: 4px; --radius: 6px; --radius-card: 10px; --radius-dialog: 14px; --radius-round: 50%;
@@ -125,8 +125,8 @@ nav { display: flex; gap: var(--space-2); }
 .toolbar > .toolbar-problems { padding: var(--space-1) var(--space-2); border-radius: var(--radius-dialog); color: var(--danger); background: var(--danger-soft); font-size: var(--text-sm); font-weight: 550; }
 .toolbar > strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .toolbar-description { flex: 1 1 180px; max-width: 420px; border-color: transparent; background: transparent; padding: var(--space-1) var(--space-2); color: var(--muted); font-size: var(--text-sm); }
-.toolbar-description:hover { border-color: var(--border); background: var(--surface-soft); }
-.toolbar-description:focus { border-color: var(--accent); outline: 2px solid var(--accent-soft); background: var(--surface); color: var(--ink); }
+.toolbar-description:hover, .step-note-input:hover { border-color: var(--border); background: var(--surface-soft); }
+.toolbar-description:focus, .step-note-input:focus { border-color: var(--accent); outline: 2px solid var(--accent-soft); background: var(--surface); color: var(--ink); }
 .read-only-bar, .run-bar { background: var(--surface-soft); border-bottom-color: var(--border); gap: var(--space-3); }
 .read-only-bar > div, .run-bar > div { margin-right: auto; min-width: 0; overflow-wrap: anywhere; }
 .run-bar strong { display: block; margin: var(--space-1) 0; }
@@ -211,8 +211,11 @@ nav { display: flex; gap: var(--space-2); }
 @keyframes flow { to { stroke-dashoffset: -24; } }
 .step.done { border-color: var(--success); }
 .step.failed, .step.interrupted, .step.has-problem { border-color: var(--danger); }
-.node-name { position: relative; padding: 0 10px; height: var(--card-name); font-size: var(--text-sm); color: var(--muted); font-weight: normal; }
-.node-name > span:first-child { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.node-name { position: relative; display: flex; align-items: center; gap: var(--space-1); padding: 0 10px; height: var(--card-name); font-size: var(--text-sm); color: var(--muted); font-weight: normal; }
+.node-name > span:first-child { flex: 0 1 auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.node-name-doc { flex: 1 1 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 12px; }
+.step-note { height: var(--card-name); line-height: var(--card-name); padding: 0 10px; font-size: 12px; color: var(--ink); background: var(--surface-soft); border-bottom: 1px solid var(--border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.step-note-input { width: 100%; margin-top: var(--space-2); padding: var(--space-1) var(--space-2); border-color: transparent; background: var(--surface-soft); font-size: var(--text-sm); color: var(--ink); }
 .node-doc { font-size: var(--text-sm); color: var(--muted); margin: var(--space-2) 0; }
 .port { position: relative; padding: var(--space-2) var(--space-3); font-size: var(--text-sm); }
 .port > label, .port > span { display: block; font-weight: 550; margin-bottom: var(--space-1); }
@@ -224,9 +227,19 @@ nav { display: flex; gap: var(--space-2); }
 .step.empty-boundary > header { border-radius: var(--radius-card); border-bottom: 0; background: var(--surface-soft); }
 .step.closed > header .add-boundary-port { padding: 1px var(--space-2); font-weight: 650; color: var(--accent-solid); }
 .step.closed .port { height: var(--card-row); display: flex; align-items: center; gap: var(--space-2); padding: 0 var(--card-padding); }
-.step.closed .port > :is(label, span):not(.value-preview) { max-width: 48%; margin: 0; flex: 0 0 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.step.closed .output > span { order: 2; }
-.step.closed .output .value-preview { text-align: right; }
+.step.closed .port > :where(label, span:not(.value-preview, .exposed-tag)) { max-width: 65%; margin: 0; flex: 0 0 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-weight: 500; }
+.step.closed .port.output:has(.exposed-tag) > span:first-child { max-width: 50%; flex: 0 1 auto; }
+.step.closed .value-preview { color: var(--ink); text-align: right; }
+.source-tag, .exposed-tag { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.source-tag { flex: 0 1 auto; color: var(--muted); font-weight: 450; }
+.source-tag:has(+ .value-preview) { flex-shrink: 0; max-width: 55%; }
+.source-tag + .value-preview { flex: 0 1 auto; }
+.source-count { flex: 0 0 auto; color: var(--muted); font-size: 11px; font-weight: 500; }
+.port > .exposed-tag { flex: 0 2 auto; max-width: 38%; margin: 0; color: var(--success); font-weight: 500; }
+.step.closed .sub-input-port { padding-left: calc(var(--card-padding) + 8px); color: var(--muted); }
+.sub-input-port > .react-flow__handle { width: 12px; height: 12px; left: -6px; }
+.step.closed .sub-input-key { font-weight: normal; font-size: 12px; }
+.step.closed .sub-input-overflow { font-size: 12px; font-style: italic; color: var(--muted); }
 .step.closed .sub-port { justify-content: flex-end; color: var(--muted); }
 .step.closed .sub-port > span { font-weight: normal; font-size: var(--text-sm); }
 .sub-port > .react-flow__handle { width: 12px; height: 12px; right: -6px; }
@@ -255,13 +268,15 @@ nav { display: flex; gap: var(--space-2); }
 .extract-option strong { font-size: var(--text-sm); font-weight: 550; }
 .step.closed .outputs { border-top: 0; border-radius: 0; }
 .step.closed .outputs .port:first-child { border-top: var(--card-border) solid var(--border); }
-.step.closed .field { min-height: 0; height: var(--card-row); flex-wrap: nowrap; }
+.step.closed .field { min-height: 0; height: var(--card-row); flex-wrap: nowrap; justify-content: flex-end; gap: var(--space-1); }
+.step.closed .field.is-box { padding: 0 6px; height: 20px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-soft); }
 .step.closed .port .field-slot { position: static; }
 .step.closed .summary { position: static; }
 .step.closed .summary > .react-flow__handle { left: calc(var(--card-socket) / -2); }
 .step.closed .output > .react-flow__handle { right: calc(var(--card-socket) / -2); }
 .step.closed .react-flow__handle::before { inset: -3px -8px; }
-.step.closed .field-slot, .step.closed .port > .value-preview { flex: 1; min-width: 0; }
+.step.closed .field-slot, .step.closed .port > .value-preview { flex: 1 1 0; min-width: 0; }
+.step.closed .output .field-slot:has(.value-preview) { min-width: 40px; }
 .step.closed .summary.linked { color: var(--muted); }
 .value-preview { display: block; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: var(--text-sm); font-weight: normal; }
 .problem-mark { margin-left: var(--space-1); color: var(--danger); }
@@ -349,7 +364,7 @@ button.connect-pending { color: var(--accent-solid); background: var(--accent-so
 .react-flow__handle { background: var(--type-color, var(--type-any)); border: 2px solid var(--surface); width: var(--card-socket); height: var(--card-socket); transition: box-shadow var(--fast), opacity var(--fast); }
 .react-flow__handle::before { content: ''; position: absolute; inset: -8px; }
 .react-flow__handle:hover { box-shadow: 0 0 0 3px var(--accent-soft); }
-.canvas[data-pending-source] .react-flow__handle.target:not(.after-target .react-flow__handle) { box-shadow: 0 0 0 3px var(--accent-soft), 0 0 0 5px var(--accent); cursor: crosshair; }
+.canvas[data-pending-source] .react-flow__handle.target:not(.after-target .react-flow__handle, .sub-input-port > .react-flow__handle) { box-shadow: 0 0 0 3px var(--accent-soft), 0 0 0 5px var(--accent); cursor: crosshair; }
 .field > .react-flow__handle, .box > .react-flow__handle, .field-fields > .react-flow__handle { left: calc(-1 * var(--card-socket)); }
 .box > .react-flow__handle, .field-fields > .react-flow__handle { top: 0; }
 .output > .react-flow__handle { right: -6px; }
@@ -359,15 +374,17 @@ button.connect-pending { color: var(--accent-solid); background: var(--accent-so
 .react-flow__node.selected :is(.after-target, .after-source) .react-flow__handle,
 .react-flow:has(.connectingfrom, .clickconnecting) :is(.after-target, .after-source) .react-flow__handle { opacity: 1; pointer-events: all; }
 .react-flow__edge-path { stroke: var(--type-color, var(--type-any)); stroke-width: 2; }
-.react-flow__edge.settled:not(.running, .in-run-scope, .splice-target) .react-flow__edge-path { stroke-width: 2.5; }
+.react-flow__edge:where(.settled):not(.running) .react-flow__edge-path { stroke-width: 2.5; }
+.react-flow__edge.skip-wire .react-flow__edge-path { opacity: .72; }
+.react-flow__edge.dimmed:not(.bad, .running, .splice-target, .in-run-scope, .highlighted, .selected) .react-flow__edge-path { opacity: .16; }
 .react-flow__edge.after .react-flow__edge-path { stroke: var(--muted); stroke-dasharray: 7 5; }
-.react-flow__edge.bad .react-flow__edge-path { stroke: var(--danger); stroke-width: 3; stroke-dasharray: 9 3 2 3; }
+.react-flow__edge.bad .react-flow__edge-path { opacity: 1; stroke: var(--danger); stroke-width: 3; stroke-dasharray: 9 3 2 3; }
 .react-flow__edge.unchecked .react-flow__edge-path { stroke-dasharray: 3 3; }
-.react-flow__edge.selected .react-flow__edge-path { stroke: var(--accent); stroke-width: 3; }
-.react-flow__edge.running .react-flow__edge-path { stroke: var(--accent); animation: flow var(--flow) linear infinite; }
+.react-flow__edge.running .react-flow__edge-path { opacity: 1; stroke: var(--accent); animation: flow var(--flow) linear infinite; }
 .react-flow__edge.running:not(.unchecked):not(.after) .react-flow__edge-path { stroke-dasharray: 6 6; }
-.react-flow__edge.in-run-scope .react-flow__edge-path { stroke: var(--accent); stroke-width: 3; }
-.react-flow__edge.splice-target .react-flow__edge-path { stroke: var(--accent); stroke-width: 4; stroke-dasharray: 6 4; }
+.react-flow__edge.highlighted .react-flow__edge-path { opacity: 1; stroke-width: 2.8; }
+.react-flow__edge.splice-target .react-flow__edge-path { opacity: 1; stroke: var(--accent); stroke-width: 4; stroke-dasharray: 6 4; }
+.react-flow__edge.in-run-scope .react-flow__edge-path, .react-flow__edge.selected .react-flow__edge-path { opacity: 1; stroke: var(--accent); stroke-width: 3; }
 [data-type=text] { --type-color: var(--type-text); }
 [data-type=number] { --type-color: var(--type-number); }
 [data-type=bool] { --type-color: var(--type-bool); }
@@ -493,7 +510,7 @@ dialog::backdrop { background: var(--backdrop); }
   .run-panel { width: 100%; border-left: 0; }
 }
 
-.react-flow { --xy-background-color: var(--canvas); --xy-background-pattern-dots-color-default: var(--grid); --xy-controls-button-background-color: var(--surface); --xy-controls-button-background-color-hover: var(--surface-hover); --xy-controls-button-border-color: var(--border); }
+.react-flow { --xy-background-color: var(--canvas); --xy-background-pattern-dots-color-default: var(--grid); --xy-edge-stroke-selected: var(--accent); --xy-controls-button-background-color: var(--surface); --xy-controls-button-background-color-hover: var(--surface-hover); --xy-controls-button-border-color: var(--border); }
 .react-flow__controls { box-shadow: var(--shadow-card); border-radius: var(--radius); overflow: hidden; }
 .react-flow__controls-button { color: var(--muted); }
 .react-flow__controls-button:disabled { opacity: .4; }

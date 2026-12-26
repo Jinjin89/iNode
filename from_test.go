@@ -47,6 +47,73 @@ func reload(t *testing.T, p *Project) *Project {
 	return next
 }
 
+func TestStepDoc(t *testing.T) {
+	p := project(t, nil)
+	saved, err := p.Save("notes", "", json.RawMessage(`{
+		"steps": {
+			"a": {"doc": "Normalize the title", "use": "text.upper", "in": {"text": "hi"}},
+			"b": {"doc": "", "use": "text.upper", "in": {"text": "=a.text"}}
+		},
+		"outputs": {"text": "=b.text"}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(p.dir, "notes.flow"))
+	if err != nil || strings.Count(string(data), "doc:") != 1 {
+		t.Fatalf("expected only the non-empty note in YAML: %s, %v", data, err)
+	}
+	p = reload(t, p)
+	use := Definition{Name: "notes"}
+	if problems := p.Check(use).Problems; len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	run, err := p.Start(t.Context(), use.Name, nil)
+	if err != nil || run.Outputs["text"] != "HI" {
+		t.Fatalf("run: %+v, %v", run, err)
+	}
+	extracted, err := p.Extract(use, []string{"a"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for stage, flow := range map[string]*Workflow{
+		"saved": saved.Workflow, "loaded": p.nodes[use.Name].Workflow, "run": run.Workflow, "extracted": &extracted.Inner,
+	} {
+		if note := flow.Steps["a"].Doc; note != "Normalize the title" {
+			t.Errorf("%s step note: %q", stage, note)
+		}
+	}
+}
+
+func TestRunFromStepDocs(t *testing.T) {
+	const flow = `{
+		"steps": {
+			"a": {"doc": "old", "use": "retry", "in": {"times": 1, "do": {"doc": "old", "use": {
+				"steps": {"up": {"doc": "old", "use": "text.upper", "in": {"text": "hi"}}},
+				"outputs": {"text": "=up.text"}
+			}}}},
+			"b": {"use": "text.upper", "in": {"text": "=a.result"}}
+		},
+		"outputs": {"text": "=b.text"}
+	}`
+	p := project(t, nil)
+	saved, err := p.Save("notes", "", json.RawMessage(flow))
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := p.Start(t.Context(), "notes", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Save("notes", saved.Version, json.RawMessage(strings.ReplaceAll(flow, "old", "new"))); err != nil {
+		t.Fatal(err)
+	}
+	preview, err := p.From(run, "b")
+	if err != nil || len(preview.Workflow.Steps) != 1 || preview.Inputs["copy1"] != "HI" {
+		t.Fatalf("step notes prevented upstream reuse: %+v, %v", preview, err)
+	}
+}
+
 func TestRunFromHere(t *testing.T) {
 	p := fromProject(t)
 	client := runningBackend(t, p.dir)

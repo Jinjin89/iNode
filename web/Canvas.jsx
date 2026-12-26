@@ -1,12 +1,12 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
-import { Background, ControlButton, Controls, Handle, Position, ReactFlow, ReactFlowProvider, applyNodeChanges, getNodesBounds, getViewportForBounds, useKeyPress, useStore, useReactFlow, useUpdateNodeInternals } from '@xyflow/react';
+import { Background, BaseEdge, ControlButton, Controls, getBezierPath, Handle, Position, ReactFlow, ReactFlowProvider, applyNodeChanges, getNodesBounds, getViewportForBounds, useKeyPress, useStore, useReactFlow, useUpdateNodeInternals } from '@xyflow/react';
 import { add, content, diagnosticAction, extractChoices, graph, handle, parseHandle, problems, rename, resolveBoxInputs, set, type, kind, box, inputs as nodeInputs, reference, connectAt, emptyReport, emptyValue, expose, move, groups, connectionProblem, unique, workflowDescription, nodeName, objectFields, reveal, cardGeometry, fileInput, fileLabel, fileValue, copy, paste, clipboard, shortcut, tip, created, extend, place, neighbour, stepLabel } from './model';
 import { call, op } from './client';
 import { Duration, Value } from './Value';
 import { Icon } from './Icon';
 import { NewSecretDialog } from './Secrets';
-import { cardDropOptions, diagnosticSecretName, layout, splice, upstreamScope, describe, exposedOutputName, firstMissingRequiredInput, problemTarget, referenceTarget } from './model';
+import { activeReferences, cardDropOptions, diagnosticSecretName, splice, upstreamScope, shortSource, describe, exposedOutputName, firstMissingRequiredInput, problemTarget, referenceTarget, validInlineWorkflow, valueAt } from './model';
 import { addBoundaryCard, boundaryCards, deleteBoundaryPort, filterPlugins, INPUT_TYPE_PRESETS, isBoxPort, lastFinishedStep, movePortToCard, parseBoundaryCard, removeOrPromoteBoundaryCard, renameBoundaryCard, workflowOutputSources } from './model';
 
 export function useReply(operation, args, receive, fail, interval = 0) {
@@ -108,18 +108,23 @@ export function DiagnosticAction({ message, onSecrets, onPlugins }) {
   return null;
 }
 
+const docText = node => typeof node?.doc === 'string' ? node.doc : '';
+
 function InlineEditor({ workflow, onEdit, catalog, onOpen, onSave, onUse, onManageSecrets, onOpenPlugins, onCatalogChanged, revision = '', drafts, onDraftChange, draftPrefix = '', trail = ['Workflow'], label, children, availablePlugins, onAddPlugin, workflowName }) {
   const [opened, open] = useState(false), latest = useRef(workflow);
   const visit = useRef({});
   latest.current = workflow;
-  return <><button type="button" className="open-box nodrag" onClick={() => open(true)}>Open · Steps: {Object.keys(workflow.steps || {}).length}</button>
+  const valid = validInlineWorkflow(workflow);
+  return <><button type="button" className="open-box nodrag" onClick={() => open(true)}>Open · Steps: {Object.keys(workflow?.steps || {}).length}</button>
     {opened && <Dialog className="box-editor" label="Inline workflow" onClose={() => open(false)}>
       <div className="toolbar"><nav aria-label="Workflow path">{trail.join(' › ')} › <strong aria-current="page">{label}</strong></nav>
-        <input className="toolbar-description" aria-label="Inline workflow description" placeholder="What does this box workflow do?" value={workflow.doc || ''}
+        <input className="toolbar-description" aria-label="Inline workflow description" placeholder="What does this box workflow do?" value={docText(workflow)}
           onFocus={() => { visit.current = {}; }} onChange={event => { const doc = event.target.value; onEdit(current => set(current, ['doc'], doc || undefined), visit.current); }} />
         {onSave && <button type="button" onClick={() => onSave(() => latest.current, async name => { const accepted = await onUse(name); open(false); return accepted; })}>Save as</button>}
         <button type="button" title={tip('close', 'Back')} onClick={() => open(false)}>Back</button></div>
-      {children}<Canvas workflow={workflow} workflowName={workflowName} catalog={catalog} onEdit={onEdit} onOpen={onOpen} onSave={onSave} revision={revision} drafts={drafts} onDraftChange={onDraftChange} draftPrefix={draftPrefix} onManageSecrets={onManageSecrets && ((...args) => { open(false); onManageSecrets(...args); })} onOpenPlugins={onOpenPlugins && (() => { open(false); onOpenPlugins(); })} onCatalogChanged={onCatalogChanged} availablePlugins={availablePlugins} onAddPlugin={onAddPlugin} trail={[...trail, label]} />
+      {children}
+      {valid ? <Canvas workflow={workflow} workflowName={workflowName} catalog={catalog} onEdit={onEdit} onOpen={onOpen} onSave={onSave} revision={revision} drafts={drafts} onDraftChange={onDraftChange} draftPrefix={draftPrefix} onManageSecrets={onManageSecrets && ((...args) => { open(false); onManageSecrets(...args); })} onOpenPlugins={onOpenPlugins && (() => { open(false); onOpenPlugins(); })} onCatalogChanged={onCatalogChanged} availablePlugins={availablePlugins} onAddPlugin={onAddPlugin} trail={[...trail, label]} />
+        : <p className="problem">Invalid inline workflow — fix or replace this box.</p>}
     </Dialog>}
   </>;
 }
@@ -309,7 +314,7 @@ function linkedValue(value, workflow, onJumpReference) {
     : code;
 }
 
-export function Field({ label, port = {}, value, onChange, catalog = [], path = [], socket, descriptions = {}, issues = [], references = true, onOpen, onSave, onManageSecrets, onOpenPlugins, onCatalogChanged, revision = '', drafts, onDraftChange, draftPrefix = '', propose, trail, children, item = false, placeholder, required = false, closed = false,
+export function Field({ label, port = {}, value, onChange, catalog = [], path = [], socket, descriptions = {}, issues = [], references = true, onOpen, onSave, onManageSecrets, onOpenPlugins, onCatalogChanged, revision = '', drafts, onDraftChange, draftPrefix = '', propose, trail, children, item = false, placeholder, required = false, closed = false, linkedSummary,
   workflow, onJumpReference, workflowDefinition, workflowName = '', fitsPath = path, ownerName = '', availablePlugins = [], onAddPlugin, onExpose, lockItem = false, canRemove }) {
   const shape = kind(port);
   const json = !['text', 'secret', 'number', 'bool', 'node', 'file'].includes(shape);
@@ -346,7 +351,7 @@ export function Field({ label, port = {}, value, onChange, catalog = [], path = 
   const slot = fits.result?.box;
   const control = useRef(null), listRef = useRef(null);
   const shown = references && typeof shownValue === 'string' && shownValue.startsWith('==') ? shownValue.slice(1) : shownValue;
-  const text = shown === undefined || shape === 'file' && fileValue(shown) ? '' : json ? JSON.stringify(shown, null, 2) : String(shown);
+  const text = closed || shown === undefined || shape === 'file' && fileValue(shown) ? '' : json ? JSON.stringify(shown, null, 2) : String(shown);
   const receiveSecrets = useCallback(list => setSecrets(list), [revision]);
   useReply(shape === 'secret' && onChange && !closed && op['secret list'], [], receiveSecrets, setError);
   useEffect(() => {
@@ -423,8 +428,8 @@ export function Field({ label, port = {}, value, onChange, catalog = [], path = 
   const tools = label === undefined && actions;
   const frame = field => label === undefined ? field : <div className="field-entry"><FieldLabel label={label} port={port} actions={actions} />{field}</div>;
   const socketHandle = socket?.(path, port, closed || !onChange || !structured && !box(port), { value, onChange });
-  if (closed) return <div className={'field summary' + (references && reference(shownValue) ? ' linked' : '')} {...drop}>
-    {socketHandle}<Value value={onChange ? shown : value} port={port} compact />
+  if (closed) return <div className={'field summary' + (linkedSummary || references && reference(shownValue) ? ' linked' : box(port) && value !== undefined ? ' is-box' : '')} {...drop}>
+    {socketHandle}{linkedSummary || <Value value={onChange ? shown : value} port={port} compact references={references} />}
     {error && <span className="socket-message" role="alert">{error}</span>}
   </div>;
   if (references && reference(shownValue)) return frame(<div className={'field linked ' + (box(port) ? 'box' : '')} {...drop}>{socketHandle}{linkedValue(shownValue, workflow, onJumpReference)}{tools}{error && <small className="problem">{error}</small>}</div>);
@@ -435,9 +440,11 @@ export function Field({ label, port = {}, value, onChange, catalog = [], path = 
     const asStep = value => typeof value === 'string' ? { use: value } : value;
     const step = asStep(shownValue);
     const inline = step?.use && typeof step.use === 'object';
+    const inlineValid = inline && validInlineWorkflow(step.use);
     const edit = (next, group) => onChange(current => set(asStep(current ?? shownValue), ['use'], next), group);
-    const fields = childSocket => Object.entries({ ...nodeInputs(step.use, step.in, catalog), ...descriptions[JSON.stringify(path)]?.inputs }).map(([name, port]) => {
-      const input = [...path, 'in', name], current = step.in?.[name];
+    const fields = childSocket => Object.entries({ ...nodeInputs(step.use, step.in, catalog), ...descriptions[JSON.stringify(path)]?.inputs }).map(([name, rawPort]) => {
+      const input = [...path, 'in', name], port = rawPort || {};
+      const current = step.in && typeof step.in === 'object' ? step.in[name] : undefined;
       const supplied = current === undefined && slot?.caller_inputs?.includes(name);
       return <div className="port" key={name} data-port={handle(input)}>
         {supplied && <small className="caller-supplied">{ownerName ? 'Supplied by ' + ownerName : 'Supplied when called'}</small>}
@@ -454,10 +461,10 @@ export function Field({ label, port = {}, value, onChange, catalog = [], path = 
         onChange={onChange} availablePlugins={availablePlugins} onAddPlugin={onAddPlugin} />
       {slot?.fill_inputs?.length > 0 && <small className="box-picker-hint">Fill: {slot.fill_inputs.join(', ')}</small>}
       {!step?.use && slot?.accepts_zero && <small>Can call a node with no open inputs.</small>}
-      {step?.use && <div className="box-inputs">{fields(socket)}</div>}
+      {step?.use && (!inline || inlineValid) && <div className="box-inputs">{fields(socket)}</div>}
       {inline && <InlineEditor workflow={step.use} workflowName={workflowName} availablePlugins={availablePlugins} onAddPlugin={onAddPlugin} catalog={catalog} onEdit={edit} onOpen={onOpen} onSave={onSave} revision={revision} drafts={drafts} onDraftChange={onDraftChange} draftPrefix={(draftPrefix ? draftPrefix + '/' : '') + handle(path)} onManageSecrets={onManageSecrets} onOpenPlugins={onOpenPlugins} onCatalogChanged={onCatalogChanged} onUse={name => propose(current => ({ workflow: set(current, [...path, 'use'], name) }))} trail={trail} label={[path[1], path.at(-1)].filter(Boolean).join(' · ') || 'Box'}>
           {issues.length > 0 && <div className="report"><Messages items={issues} onSecrets={onManageSecrets} onPlugins={onOpenPlugins} /></div>}
-          {Object.keys(step.use.inputs || {}).length > 0 && <details className="box-captures"><summary>Box inputs</summary>{fields()}</details>}
+          {inlineValid && Object.keys(step.use.inputs || {}).length > 0 && <details className="box-captures"><summary>Box inputs</summary>{fields()}</details>}
       </InlineEditor>}
       {tools}
       {error && <p className="problem">{error}</p>}
@@ -601,10 +608,18 @@ function OutputPicker({ value, unwired, onChange, sources, path, socket, fieldPr
   return <Field {...fieldProps} label="Value" port="any" path={path} socket={socket} value={value} onChange={onChange} />;
 }
 
+function sourceTag(from, allSources) {
+  return <span className="source-tag" title={'=' + from.join('.')}>← {shortSource(from, allSources)}</span>;
+}
+
 function BoundaryPorts({ id, data, open, inspector, fieldProps, click, target, source, at, connectHere, addPort, cards }) {
   const { kind, cardId, primary, ports, workflow, workflowDefinition, workflowName, catalog, report, record, edit, fresh, choose, onManageSecrets, onOpenPlugins } = data;
   const input = kind === 'inputs', title = input ? 'Inputs' : 'Outputs';
   const sources = open && !input ? workflowOutputSources(workflow, catalog, report) : [];
+  const outRefs = !open && !input ? report.references.filter(ref => ref.path[0] === 'outputs' && ref.path.length === 2) : [];
+  const allOutSources = outRefs.map(ref => ref.from);
+  const outDirectByKey = new Map(outRefs.map(ref => [String(ref.path[1]), ref]));
+  const resolved = record ? record[kind] : !open && (input ? data.liveInputs : data.liveOutputs);
   const create = (names = []) => {
     const { card } = addBoundaryCard(workflow, kind, undefined, names);
     if (choose({ ids: [card.nodeId], field: 'title' })) edit(current => addBoundaryCard(current, kind, undefined, names).workflow);
@@ -619,11 +634,14 @@ function BoundaryPorts({ id, data, open, inspector, fieldProps, click, target, s
     {Object.entries(ports).flatMap(([key, port]) => {
       const path = input ? ['inputs', key, 'default'] : ['outputs', key];
       const change = (next, group) => edit(current => set(current, [kind, key], next), group);
-      const value = record ? record[kind]?.[key] : input ? workflow.inputs?.[key]?.default : port;
+      const hasResolved = resolved && Object.hasOwn(resolved, key);
+      const value = record || hasResolved ? resolved?.[key] : input ? workflow.inputs?.[key]?.default : port;
+      const direct = outDirectByKey.get(key);
+      const outPort = !input && workflowDescription(report)?.outputs?.[key];
       return [
         <div className={'port ' + (inspector ? 'inspector-port ' : '') + (input ? 'output' : '')} key={key}
           title={input && record?.source?.inputs[key] ? 'Copied from =' + record.source.inputs[key].join('.') : undefined}
-          data-type={!input ? workflowDescription(report)?.outputs?.[key]?.kind : undefined} onClickCapture={click(path)}>
+          data-type={outPort?.kind} onClickCapture={click(path)}>
           {open ? <>
             <div className="row" data-port-name={key}><Named name={key} names={Object.keys(workflow[kind])} onChange={fresh && (next => {
               if (next === key || !choose({ ids: [id] })) return;
@@ -652,8 +670,10 @@ function BoundaryPorts({ id, data, open, inspector, fieldProps, click, target, s
             : open ? <OutputPicker path={path} value={value} sources={sources} unwired={data.unwiredOutputs.has(key)}
               onChange={next => { data.markUnwired(key, next === undefined); change(next === undefined ? '' : next); }}
               socket={target} fieldProps={fieldProps} />
-            : <>{target?.(path)}{edit && !data.active && value === '' && data.unwiredOutputs.has(key) && requiredOutput}
-              <Value value={value} port={workflowDescription(report)?.outputs?.[key]} compact /></>}
+            : <>{target?.(path)}{direct ? <div className="field summary linked">
+                {sourceTag(direct.from, allOutSources)}{hasResolved && <Value value={value} port={outPort} compact />}
+              </div> : edit && port === '' && data.unwiredOutputs.has(key) ? !data.active && requiredOutput
+                : <Value value={value} port={outPort} compact references={!hasResolved && !record} />}</>}
           </div>
           {open && !input && connectHere(path)}
           {open && <Messages items={at(input ? key : 'outputs.' + key)} onSecrets={onManageSecrets} onPlugins={onOpenPlugins} />}
@@ -670,6 +690,11 @@ function BoundaryPorts({ id, data, open, inspector, fieldProps, click, target, s
 function Step({ id, data, width, height, inspector = false, children }) {
   const { kind, name, step, info, ports, inputs, outputs, record, stepResult, workflow, catalog, edit, report, scope, onOpen, onSave, onManageSecrets, onOpenPlugins, onCatalogChanged, revision, drafts, onDraftChange, draftPrefix, onRunPart, runningPart, trail, notice, propose, pendingSource, wire, active, focus, focusKey, choose, remove, ensureVisible, fresh, availablePlugins, onAddPlugin, workflowDefinition, toggle, exposePort, dragSocket } = data;
   const open = inspector || data.open;
+  const noteVisit = useRef({});
+  const stepDoc = docText(step).trim(), nodeDoc = docText(info) || docText(step?.use);
+  const stepRefs = step && !open ? report.references.filter(ref => ref.path[0] === 'steps' && String(ref.path[1]) === name && ref.path[2] === 'in') : [];
+  const directByKey = new Map(stepRefs.filter(ref => ref.path.length === 4).map(ref => [String(ref.path[3]), ref]));
+  const allSources = stepRefs.map(ref => ref.from);
   const card = useRef(null), update = useUpdateNodeInternals();
   useEffect(() => { if (!inspector) update(id); }, [id, workflow, record, report, open, update, inspector]);
   // Reveal the selected card, including a new step, without changing zoom.
@@ -689,7 +714,10 @@ function Step({ id, data, width, height, inspector = false, children }) {
       return;
     }
     const naming = focus === 'name' || focus === 'title' || Array.isArray(focus) && focus[0] === 'port-name';
-    const slot = !naming && card.current.querySelector('[data-port=' + JSON.stringify(handle(focus)) + ']');
+    let slot;
+    if (!naming && Array.isArray(focus)) {
+      for (let len = focus.length; len >= 2 && !slot; len--) slot = card.current.querySelector('[data-port=' + JSON.stringify(handle(focus.slice(0, len))) + ']');
+    }
     const control = focus === 'name' ? card.current.querySelector('[aria-label="Step name"]')
       : focus === 'title' ? card.current.querySelector('[aria-label="Card title"]')
       : naming ? card.current.querySelector('[data-port-name=' + JSON.stringify(focus[1]) + '] input')
@@ -703,13 +731,14 @@ function Step({ id, data, width, height, inspector = false, children }) {
   const where = step ? scope + '/' + name : scope;
   const at = input => edit ? problems(report, where, input) : [];
   const message = path => notice?.path === handle(path) && <span className="socket-message" role="alert">{notice.message}</span>;
-  const target = inspector ? undefined : (path, port, flat = true, field) => <>
+  const hiddenTarget = path => <Handle key={handle(path)} type="target" position={Position.Left} id={handle(path)} isConnectable={false} style={{ visibility: 'hidden' }} />;
+  const nestedPaths = path => report.references.filter(ref => ref.path.length > path.length && path.every((part, i) => ref.path[i] === part)).map(ref => ref.path);
+  const target = inspector ? undefined : (path, port, flat = true, field, hiddenPaths) => <>
     <Handle type="target" position={Position.Left} data-type={port?.kind} id={handle(path)} title={edit ? 'Connect an output here, or drop a line on empty canvas to add a step' : undefined} isConnectable={!!edit && !notice?.checking && !(pendingSource && path[2] === 'after')}
       onPointerDownCapture={() => { dragSocket.current = { id: handle(path), port, ...field }; }}
       onClickCapture={event => { if (pendingSource && path[2] !== 'after') { event.stopPropagation(); wire(pendingSource, path); } }} />
     {/* At equal distance the nearest-handle search takes the first socket in document order. */}
-    {flat && report.references.filter(ref => ref.path.length > path.length && path.every((part, i) => ref.path[i] === part)).map(ref =>
-      <Handle key={handle(ref.path)} type="target" position={Position.Left} id={handle(ref.path)} isConnectable={false} style={{ visibility: 'hidden' }} />)}
+    {flat && (hiddenPaths ?? nestedPaths(path)).map(hiddenTarget)}
     {message(path)}
   </>;
   const source = inspector ? undefined : (path, port) => <><Handle type="source" position={Position.Right} data-type={port?.kind} id={handle(path)} title={edit ? 'Connect this output to an input, or drop a line on empty canvas to add a step' : undefined} isConnectable={!!edit && !notice?.checking && !pendingSource} />{message(path)}</>;
@@ -718,7 +747,7 @@ function Step({ id, data, width, height, inspector = false, children }) {
     title={'Connect =' + pendingSource.join('.')} onClick={() => wire(pendingSource, path)}>Connect here</button>;
   const fieldProps = { workflow, onJumpReference: data.onJumpReference, catalog, descriptions: report.nodes, onOpen, onSave, onManageSecrets, onOpenPlugins, onCatalogChanged, revision, drafts, onDraftChange, draftPrefix, propose, trail, availablePlugins, onAddPlugin, workflowName: data.workflowName };
   const issues = step ? at() : Object.keys(ports).flatMap(key => at(kind === 'inputs' ? key : 'outputs.' + key));
-  const ordered = step?.after?.length || Object.values(workflow.steps || {}).some(other => other.after?.includes(name));
+  const ordered = step?.after?.length || Object.values(workflow.steps || {}).some(other => Array.isArray(other?.after) && other.after.includes(name));
   const title = step ? name : data.title;
   const cards = open && !step ? boundaryCards(workflow, kind) : [];
   const count = step ? 0 : Object.keys(ports).length;
@@ -769,27 +798,61 @@ function Step({ id, data, width, height, inspector = false, children }) {
     </header>
     <div className={inspector ? undefined : 'step-body'}>
     {step ? <>
-      <div className={inspector ? 'inspector-node' : 'node-name'}><span title={nodeName(step.use)}>{nodeName(step.use)}</span>
+      <div className={inspector ? 'inspector-node' : 'node-name'} title={nodeDoc || nodeName(step.use)}><span>{nodeName(step.use)}</span>
+        {!inspector && !stepDoc && nodeDoc && <span className="node-name-doc">· {nodeDoc}</span>}
         {!inspector && <><span className="after-source" title={edit ? 'Connect to after' : undefined}>{source([name])}</span>
         <span className="after-target" title={edit ? 'Run after another step' : undefined}>{target(['steps', name, 'after'])}</span></>}</div>
+      {open && edit && <input className="step-note-input nodrag" aria-label="Step note" placeholder="Add a note…" value={docText(step)}
+        onFocus={() => { noteVisit.current = {}; }} onChange={event => {
+          const doc = event.target.value;
+          edit(current => set(current, ['steps', name, 'doc'], doc.trim() ? doc : undefined), noteVisit.current);
+        }} onBlur={() => {
+          if (docText(step) !== stepDoc) edit(current => set(current, ['steps', name, 'doc'], stepDoc || undefined), noteVisit.current);
+        }} />}
+      {!open && stepDoc && <div className="step-note" title={stepDoc}>{stepDoc}</div>}
       {inspector && children}
-      {open && <><p className="node-doc">{info.doc || step.use.doc}</p><Messages items={at('use')} onSecrets={onManageSecrets} onPlugins={onOpenPlugins} /></>}
+      {open && <><p className="node-doc">{nodeDoc}</p><Messages items={at('use')} onSecrets={onManageSecrets} onPlugins={onOpenPlugins} /></>}
       {open && typeof step.use === 'object' && <InlineEditor {...fieldProps} workflow={step.use} onEdit={(next, group) => edit(current => set(current, ['steps', name, 'use'], next), group)} draftPrefix={(draftPrefix ? draftPrefix + '/' : '') + handle(['steps', name])} onUse={next => propose(current => ({ workflow: set(current, ['steps', name, 'use'], next) }))} label={name} />}
       <Section className={inspector ? 'inspector-section' : undefined}>
         {inspector && <h4>Inputs</h4>}
         {Object.entries(inputs).map(([key, port]) => {
           const path = ['steps', name, 'in', key], value = record ? record.inputs?.[key] : step.in?.[key];
-          return <div className={'port ' + (inspector ? 'inspector-port ' : '') + (at(key).length ? 'has-problem' : '')} key={key} title={at(key).map(problem => problem.message).join('\n') || type(port)} onClickCapture={click(path)}>
-            {!open && <label>{key}{at(key).length > 0 && <span className="problem-mark">!</span>}</label>}
-            <div className="field-slot" data-port={handle(path)}>
-              <Field {...fieldProps} label={key} closed={!open} references={!record} port={port} value={value} path={path} socket={target} issues={at(key)}
-                workflowDefinition={workflowDefinition} ownerName={nodeName(step.use)} onExpose={ask}
-                onChange={edit && ((next, group) => edit(current => set(current, path, next), group))}>
-                {open && connectHere(path)}{open && ask(path, port, value)}
-              </Field>
+          const direct = directByKey.get(key);
+          const resolved = direct && shownRecord?.inputs && Object.hasOwn(shownRecord.inputs, key);
+          const sub = open ? undefined : data.subInputs?.[key];
+          const grouped = sub?.items?.length > 0;
+          const socket = grouped ? (...args) => target(...args, sub.overflowPaths) : target;
+          const wiredKeys = grouped && new Set([...sub.items.map(item => item.key), ...sub.overflowPaths.map(path => String(path[4]))]);
+          const allWired = grouped && Object.entries(step.in[key]).every(([k, v]) => reference(v) && wiredKeys.has(k));
+          return <Fragment key={key}>
+            <div className={'port ' + (inspector ? 'inspector-port ' : '') + (at(key).length ? 'has-problem' : '')} title={at(key).map(problem => problem.message).join('\n') || type(port)} onClickCapture={click(path)}>
+              {!open && <label>{key}{at(key).length > 0 && <span className="problem-mark">!</span>}</label>}
+              <div className="field-slot" data-port={handle(path)}>
+                <Field {...fieldProps} label={key} closed={!open} references={!record} port={port} value={value} path={path} socket={socket} issues={at(key)}
+                  linkedSummary={direct ? <>{sourceTag(direct.from, allSources)}{resolved && <Value value={shownRecord.inputs[key]} port={port} compact />}</>
+                    : allWired && <span className="source-tag" aria-hidden="true" />}
+                  workflowDefinition={workflowDefinition} ownerName={nodeName(step.use)} onExpose={ask}
+                  onChange={edit && ((next, group) => edit(current => set(current, path, next), group))}>
+                  {open && connectHere(path)}{open && ask(path, port, value)}
+                </Field>
+              </div>
+              {open && <Messages items={at(key)} onSecrets={onManageSecrets} onPlugins={onOpenPlugins} />}
             </div>
-            {open && <Messages items={at(key)} onSecrets={onManageSecrets} onPlugins={onOpenPlugins} />}
-          </div>;
+            {sub?.items?.map(item => <div className="port sub-input-port" key={item.key} onClickCapture={click(item.path)}>
+              <Handle type="target" position={Position.Left} id={handle(item.path)} data-type={item.kind || undefined} isConnectable={false} />
+              {item.allPaths.slice(1).map(hiddenTarget)}
+              <span className="sub-input-key">· {item.key}</span>
+              <div className="field-slot"><div className="field summary linked">
+                {sourceTag(item.from, allSources)}
+                {item.sources.length > 1 && <span className="source-count" title={item.sources.map(from => '=' + from.join('.')).join(', ')}>+{item.sources.length - 1}</span>}
+                {item.allPaths.length === 1 && item.path.length === 5 && Object.hasOwn(shownRecord?.inputs?.[key] ?? {}, item.key)
+                  && <Value value={shownRecord.inputs[key][item.key]} compact />}
+              </div></div>
+            </div>)}
+            {sub?.overflowPaths.length > 0 && <div className="port sub-input-port sub-input-overflow" onClickCapture={click(path)}>
+              <span>+{sub.overflowPaths.length} more {sub.overflowPaths.length === 1 ? 'link' : 'links'}</span>
+            </div>}
+          </Fragment>;
         })}
         {open && <Messages items={at('after')} onSecrets={onManageSecrets} onPlugins={onOpenPlugins} />}
       </Section>
@@ -797,14 +860,16 @@ function Step({ id, data, width, height, inspector = false, children }) {
         {inspector && <h4>Outputs</h4>}
         {Object.entries(outputs).flatMap(([key, port]) => [[key, port], ...objectFields(port)].map(([label, description], index) => {
           const path = index ? [name, key, label] : [name, key];
-          const outName = open && exposedOutputName(workflow, path);
+          const outName = exposedOutputName(workflow, path);
           return <div className={'port output field-entry' + (inspector ? ' inspector-port' : '') + (index ? ' sub-port' : '')}
             key={handle(path)} title={type(description)} data-port={handle(path)} onClickCapture={click(path)}>
             {open ? <FieldLabel label={index ? key + '.' + label : label} port={description} actions={<div className="field-actions">
               {outName !== undefined
                 ? <button type="button" className="quiet exposed-link" title={'Jump to output ' + outName} onClick={() => data.jumpToOutput(outName)}>Output: {outName}</button>
                 : <button type="button" className="quiet expose" disabled={notice?.checking} onClick={() => exposePort({ type: 'source', path })}>Give this back</button>}
-            </div>} /> : <span>{label}</span>}{source?.(path, description)}
+            </div>} /> : <span>{label}</span>}
+            {!open && !index && outName && outName !== label && <span className="exposed-tag" title={'Workflow output: ' + outName}>→ {outName}</span>}
+            {source?.(path, description)}
             {!open && !index && <div className="field-slot">{shownRecord?.outputs && Object.hasOwn(shownRecord.outputs, key) && <Value value={shownRecord.outputs[key]} port={port} compact />}</div>}
           </div>;
         }))}
@@ -813,20 +878,50 @@ function Step({ id, data, width, height, inspector = false, children }) {
     </div>
   </Container>;
 }
+
+function FlowEdge({ id, sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, style, markerEnd, data }) {
+  const x1 = sourceX + 24, x2 = targetX - 24;
+  let path;
+  if (!data?.skipLane || x2 <= x1 + 8 || data.obstacleTop < data.obstacleBottom
+    && (Math.min(sourceY, targetY) > data.obstacleBottom + 10 || Math.max(sourceY, targetY) < data.obstacleTop - 10)) {
+    [path] = getBezierPath({ sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition });
+  } else {
+    const offset = 18 + (Math.abs(data.skipLane) - 1) * 14;
+    const laneY = data.laneY ?? (data.skipLane > 0 ? data.obstacleTop - offset : data.obstacleBottom + offset);
+    const r = Math.min(14, Math.abs(laneY - sourceY) / 2, Math.abs(laneY - targetY) / 2, (x2 - x1) / 2);
+    const dir1 = Math.sign(laneY - sourceY), dir2 = Math.sign(targetY - laneY);
+    path = `M ${sourceX} ${sourceY} L ${x1 - r} ${sourceY} Q ${x1} ${sourceY} ${x1} ${sourceY + dir1 * r}`
+      + ` L ${x1} ${laneY - dir1 * r} Q ${x1} ${laneY} ${x1 + r} ${laneY}`
+      + ` L ${x2 - r} ${laneY} Q ${x2} ${laneY} ${x2} ${laneY + dir2 * r}`
+      + ` L ${x2} ${targetY - dir2 * r} Q ${x2} ${targetY} ${x2 + r} ${targetY} L ${targetX} ${targetY}`;
+  }
+  return <BaseEdge id={id} path={path} style={style} markerEnd={markerEnd} />;
+}
+
 const nodeTypes = { step: Step };
+const edgeTypes = { flow: FlowEdge };
 const cardStyle = Object.fromEntries(Object.entries(cardGeometry).map(([name, value]) => ['--card-' + name, value + 'px']));
 const minZoom = 0.15, maxZoom = 1.5;
-const fitted = (nodes, width, height) => getViewportForBounds(getNodesBounds(nodes), width, height, minZoom, 1, 0.02);
+function fitted(nodes, edges, width, height) {
+  const box = getNodesBounds(nodes), ids = new Set(nodes.map(node => node.id));
+  for (const { source, target, data } of edges) {
+    if (!data?.skipLane || !Number.isFinite(data.laneY) || !ids.has(source) || !ids.has(target)) continue;
+    const top = Math.min(box.y, data.laneY - 14), bottom = Math.max(box.y + box.height, data.laneY + 14);
+    box.y = top;
+    box.height = bottom - top;
+  }
+  return getViewportForBounds(box, width, height, minZoom, 1, 0.06);
+}
 
-function Fit({ ready, nodes, width, height }) {
+function Fit({ ready, nodes, edges, width, height }) {
   const done = useRef(false);
   const { setViewport } = useReactFlow();
   useEffect(() => {
     if (!done.current && ready && width && height) {
       done.current = true;
-      setViewport(fitted(nodes, width, height));
+      setViewport(fitted(nodes, edges, width, height));
     }
-  }, [ready, nodes, width, height, setViewport]);
+  }, [ready, nodes, edges, width, height, setViewport]);
   return null;
 }
 
@@ -939,6 +1034,7 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
   }, [workflow.outputs, unwiredOutputs]);
   const [catalogOpen, setCatalogOpen] = useState(true), [pinnedCardIds, setPinnedCardIds] = useState(new Set());
   const [runHoverStep, setRunHoverStep] = useState('');
+  const [hovered, setHovered] = useState(null);
   const dragSocket = useRef(null);
   const selecting = useStore(state => state.userSelectionActive);
   const toggle = id => setPinnedCardIds(previous => {
@@ -963,7 +1059,7 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
   const receive = useCallback(report => { const result = { document: key, revision, report }; setChecked(result); onCheck?.(result); }, [key, revision, onCheck]);
   const fail = useCallback(error => { setError(error); if (error) onCheck?.({ document: key, revision, report: emptyReport, error }); }, [key, revision, onCheck]);
   useReply(op.check, [definition], receive, fail);
-  const report = checked.report;
+  const report = useMemo(() => ({ ...checked.report, references: activeReferences(workflow, checked.report) }), [workflow, checked.report]);
   const fresh = checked.document === key && checked.revision === revision;
   latest.current = { workflow, onEdit, revision, report, fresh, key };
   const id = useId();
@@ -973,17 +1069,13 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
     (a, b) => Object.keys(a).length === Object.keys(b).length && Object.keys(a).every(id => a[id]?.width === b[id]?.width && a[id]?.height === b[id]?.height));
   const height = useStore(state => state.height);
   const radius = useStore(state => Math.round(24 / state.transform[2]));
-  const derived = graph(workflow, catalog, record, report, scope, width);
+  const pinnedBounds = onEdit && pinnedCardIds.size ? Object.fromEntries([...pinnedCardIds].map(id =>
+    [id, { width: cardGeometry.open, height: sizes[id]?.height }])) : undefined;
+  const derived = graph(workflow, catalog, record, report, scope, width, pinnedBounds);
   const validIds = ids => ids.filter(id => derived.nodes.some(node => node.id === id) || derived.edges.some(edge => edge.id === id));
   const [selected, setSelected] = useState(() => ({ ids: !record && !readOnlyMode ? validIds(lastEditorSelectionRef.current) : [] }));
   const select = choice => setSelected(previous => ({ ...choice, focusKey: (previous.focusKey ?? 0) + 1 }));
   const selectedId = !selecting && selected.ids.length === 1 ? selected.ids[0] : undefined;
-  if (onEdit && pinnedCardIds.size) {
-    const bounds = Object.fromEntries(derived.nodes.map(node => [node.id,
-      pinnedCardIds.has(node.id) ? { ...sizes[node.id], width: cardGeometry.open } : node.measured]));
-    const { positions } = layout(derived.nodes.map(node => node.id), derived.edges, workflow.view?.positions, bounds, width);
-    for (const node of derived.nodes) node.position = positions[node.id];
-  }
   const ensureVisible = useCallback(element => {
     const shift = reveal(element.getBoundingClientRect(), canvas.current.querySelector('.drawing').getBoundingClientRect());
     if (shift.x || shift.y) { const view = flow.getViewport(); flow.setViewport({ ...view, x: view.x + shift.x, y: view.y + shift.y }); }
@@ -1047,6 +1139,7 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
   const names = selected.ids.map(parseHandle).filter(path => path[0] === 'steps' && path.length === 2 && workflow.steps?.[path[1]]).map(path => path[1]);
   const name = selection[0] === 'steps' && selection.length === 2 ? selection[1] : '';
   const step = workflow.steps?.[name];
+  const stepDoc = docText(step).trim();
   const child = records[name];
   const boundary = selectedId && parseBoundaryCard(selectedId);
   const edge = derived.edges.find(edge => edge.id === selectedId);
@@ -1060,8 +1153,13 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
     if (!onEdit) return false;
     if (edge && ids.includes(edge.id)) {
       const output = selection[0] === 'outputs' && selection.length === 2;
-      if (output) markUnwired(selection[1], true);
-      onEdit(current => set(current, selection, output ? '' : undefined));
+      onEdit(current => {
+        if (edge.data?.from && valueAt(current, selection) !== '=' + edge.data.from.join('.')) return current;
+        const next = set(current, selection, output ? '' : undefined);
+        // Attach the draft only to the snapshot that actually lost its connection.
+        if (output) outputDrafts.set(next.outputs, new Set(outputDrafts.get(current.outputs) ?? unwiredOutputs).add(selection[1]));
+        return next;
+      });
       select({ ids: [] });
       return;
     }
@@ -1290,7 +1388,7 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
     },
     zoomIn: () => flow.zoomIn(), zoomOut: () => flow.zoomOut(),
     fit: () => requestFit(value => value + 1),
-    fitSelected: () => { const picked = nodes.filter(node => selected.ids.includes(node.id)); if (picked.length) flow.setViewport(fitted(picked, width, height)); else return false; },
+    fitSelected: () => { const picked = nodes.filter(node => selected.ids.includes(node.id)); if (picked.length) flow.setViewport(fitted(picked, edges, width, height)); else return false; },
   }, event => active && !canvasCovered && !outsideCanvas(event.target));
   useEffect(() => {
     const view = canvas.current.querySelector('.drawing');
@@ -1414,18 +1512,24 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
   const scopePreview = runHoverStep && fresh && workflow.steps?.[runHoverStep] ? upstreamScope(workflow, runHoverStep, report) : null;
   const nodes = derived.nodes.map(node => {
     const active = node.id === selectedId, open = !!onEdit && pinnedCardIds.has(node.id);
-    return { ...node, measured: (open && sizes[node.id]) || node.measured,
-      style: open ? { ...node.style, width: cardGeometry.open, height: 'auto' } : node.style, selected: selected.ids.includes(node.id),
-      data: { ...node.data, stepResult: node.data.kind === 'step' ? stepRecords[node.data.name] : undefined,
+    return { ...node, style: open ? { ...node.style, height: 'auto' } : node.style, selected: selected.ids.includes(node.id),
+      data: { ...node.data, stepResult: !stepRunStale && node.data.kind === 'step' ? stepRecords[node.data.name] : undefined,
+        liveInputs: !stepRunStale && node.data.kind === 'inputs' ? live?.inputs : undefined,
+        liveOutputs: !stepRunStale && !stepRun?.step && node.data.kind === 'outputs' ? live?.outputs : undefined,
         workflow, catalog, edit: onEdit, report, scope, onOpen, onSave, onManageSecrets, onOpenPlugins, onCatalogChanged, revision, drafts, onDraftChange, draftPrefix,
         onRunPart, runningPart, runPartTitle, trail, notice, propose, pendingSource, wire, fresh, availablePlugins, onAddPlugin, workflowDefinition: definition, workflowName, dragSocket, exposePort,
         inRunScope: scopePreview?.nodeIds.has(node.id), onRunHover: setRunHoverStep, scopePreview: node.data.name === runHoverStep ? scopePreview : null,
         active, open, toggle: () => toggle(node.id), unwiredOutputs, markUnwired, runInputsOpen, onJumpReference, jumpToOutput, focusKey: active ? selected.focusKey : undefined, focus: active ? selected.field : undefined, choose, renameStep, remove: () => remove([node.id]), ensureVisible },
     };
   });
-  const edges = derived.edges.map(edge => ({ ...edge, selected: edge.id === selectedId,
-    className: (edge.className || '') + (scopePreview?.edgeIds.has(edge.id) ? ' in-run-scope' : '') + (edge.id === spliceHoverEdge ? ' splice-target' : ''),
-  }));
+  const spot = hovered ?? (selectedId ? { kind: edge ? 'edge' : 'node', id: selectedId } : null);
+  const edges = derived.edges.map(edge => {
+    const highlighted = spot?.kind === 'edge' ? edge.id === spot.id : edge.source === spot?.id || edge.target === spot?.id;
+    return { ...edge, type: 'flow', selected: edge.id === selectedId,
+      className: (edge.className || '') + (scopePreview?.edgeIds.has(edge.id) ? ' in-run-scope' : '') + (edge.id === spliceHoverEdge ? ' splice-target' : '')
+        + (edge.data?.skipLane ? ' skip-wire' : '') + (spot ? highlighted ? ' highlighted' : ' dimmed' : ''),
+    };
+  });
   const selectedNode = nodes.find(node => node.id === selectedId);
   const selectedCard = boundary && selectedNode?.data;
   const closeInspector = <button type="button" className="quiet close" title={tip('close', 'Close')} onClick={() => choose({})}><Icon name="close" />Close</button>;
@@ -1487,12 +1591,13 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
           const name = event.dataTransfer.getData(nodeMime);
           if (!onEdit || !name) return;
           event.preventDefault();
+          if (!fresh && event.target.closest?.('.react-flow__edge')) return tell('Wait for checking to finish before splicing.');
           const position = flow.screenToFlowPosition({ x: event.clientX, y: event.clientY });
           const target = edgeAt(event.target);
           if (target) return spliceEdge(target, name, position);
           addStep(name, position);
         }}>
-        <ReactFlow id={id} tabIndex={-1} nodes={nodes} edges={edges} nodeTypes={nodeTypes} minZoom={minZoom} maxZoom={maxZoom} className={panning ? 'panning' : undefined} zoomOnDoubleClick={false} selectNodesOnDrag={false} ariaLabelConfig={{ 'controls.zoomIn.ariaLabel': tip('zoomIn', 'Zoom In'), 'controls.zoomOut.ariaLabel': tip('zoomOut', 'Zoom Out') }}
+        <ReactFlow id={id} tabIndex={-1} nodes={nodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes} minZoom={minZoom} maxZoom={maxZoom} className={panning ? 'panning' : undefined} zoomOnDoubleClick={false} selectNodesOnDrag={false} ariaLabelConfig={{ 'controls.zoomIn.ariaLabel': tip('zoomIn', 'Zoom In'), 'controls.zoomOut.ariaLabel': tip('zoomOut', 'Zoom Out') }}
           nodesDraggable={!!onEdit && !notice?.checking && !panning} nodesConnectable={!!onEdit} deleteKeyCode={null} connectOnClick multiSelectionKeyCode={active ? 'Shift' : null} selectionKeyCode={active ? 'Shift' : null} panActivationKeyCode={active ? 'Space' : null} disableKeyboardA11y
           onNodeDragStart={() => { drag.current = {}; }} onSelectionDragStart={() => { drag.current = {}; }}
           onNodeClick={(event, node) => { if (!event.shiftKey && node.id !== selectedId && !event.target.closest('.react-flow__handle')) choose({ ids: [node.id] }); }} onPaneClick={() => choose({})}
@@ -1514,8 +1619,10 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
             if (hit.matches('.react-flow__pane')) open({ x, y }, from);
             else if (from.type === 'source' && !hit.closest('.react-flow__handle')) return dropOnCard(from, hit.closest('.react-flow__node')?.getAttribute('data-id'), { x, y });
           }}
-          onEdgeClick={(_, edge) => { if (onEdit) choose({ ids: [edge.id] }); }}>
-          <Fit key={fitRequest} ready={fitRequest > 0 || fresh || !!error} nodes={nodes} width={width} height={height} /><Background gap={22} size={1} />
+          onNodeMouseEnter={(_, node) => setHovered({ kind: 'node', id: node.id })} onNodeMouseLeave={() => setHovered(null)}
+          onEdgeMouseEnter={(_, edge) => setHovered({ kind: 'edge', id: edge.id })} onEdgeMouseLeave={() => setHovered(null)}
+          onEdgeClick={(_, edge) => choose({ ids: [edge.id] })}>
+          <Fit key={fitRequest} ready={fitRequest > 0 || fresh || !!error} nodes={nodes} edges={edges} width={width} height={height} /><Background gap={22} size={1} />
           <Controls orientation="horizontal" showInteractive={false} showFitView={false}>
             <ControlButton className="react-flow__controls-fitview layout" title={tip('fit', 'Fit View')} aria-label="Fit View" onClick={() => requestFit(value => value + 1)}>Fit</ControlButton>
             {onEdit && <ControlButton className="layout" title="Tidy layout" disabled={!Object.keys(workflow.view?.positions || {}).length} onClick={() => { if (!choose({})) return; onEdit(current => set(current, ['view', 'positions'], undefined)); requestFit(value => value + 1); }}>Tidy</ControlButton>}
@@ -1542,17 +1649,17 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
         availablePlugins={availablePlugins} onAddPlugin={onAddPlugin} onChoose={pick} onClose={dismissPopup}
         onExpose={at => { if (exists(popup.from)) exposePort(popup.from, at); closePopup(); }} />}
       {onEdit && !record && selectedNode && <Step key={selectedId} id={selectedId} data={selectedNode.data} inspector>{result}</Step>}
-      {onEdit && !record && edge && <aside inert={runInputsOpen || undefined} className="inspector editor-inspector" data-id={selectedId}>
+      {edge && <aside inert={runInputsOpen || undefined} className={onEdit ? 'inspector editor-inspector' : 'inspector'} data-id={selectedId}>
         <header className="inspector-head"><h3>Connection</h3>{closeInspector}</header>
         <section className="inspector-section">
-          <p><code>{(report.references.find(ref => handle(ref.path) === edge.id)?.from || parseHandle(edge.sourceHandle)).join('.')}</code> → <code>{selection.slice(selection[0] === 'steps' ? 1 : 0).join('.')}</code></p>
-          <button type="button" title={tip('delete', 'Delete connection')} onClick={() => remove()}>Delete connection</button>
+          <p><code>{(edge.data.from || parseHandle(edge.sourceHandle)).join('.')}</code> → <code>{selection.slice(selection[0] === 'steps' ? 1 : 0).join('.')}</code></p>
+          {onEdit && <button type="button" title={tip('delete', 'Delete connection')} onClick={() => remove()}>Delete connection</button>}
         </section>{result}
       </aside>}
       {!selectedNode && !edge && result}
       {readOnlyMode === 'plugin' && !onEdit && !record && selectedNode && <aside inert={runInputsOpen || undefined} className="inspector editor-inspector" data-id={selectedId}>
         <header className="inspector-head"><h3>{step ? name : selectedCard.title}</h3>{closeInspector}</header>
-        {step && <><strong>{nodeName(step.use)}</strong><p>{selectedNode.data.info.doc || step.use.doc}</p></>}
+        {step && <><strong>{nodeName(step.use)}</strong>{stepDoc && <p className="node-doc">{stepDoc}</p>}<p>{docText(selectedNode.data.info) || docText(step.use)}</p></>}
         {(step ? ['inputs', 'outputs'] : [boundary.kind]).map(kind => <section key={kind} className="inspector-section">
           <h4>{kind === 'inputs' ? 'Inputs' : 'Outputs'}</h4>
           {Object.entries(step ? selectedNode.data[kind] : selectedCard.ports).map(([key, port]) => {
@@ -1569,6 +1676,7 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
         {closeInspector}
         {step ? <>
           <h3>{name}</h3><p className="inspector-node">{nodeName(step.use)}</p>
+          {stepDoc && <p className="node-doc">{stepDoc}</p>}
           {onFrom && <button onClick={() => onFrom(name)}>Run from here</button>}
           {child && <>
             <p><span className={'state ' + child.state}>{child.state}</span> <Duration record={child} /></p>{child.error && <p className="problem">{child.error}</p>}

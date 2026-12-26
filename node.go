@@ -117,6 +117,7 @@ func (ports Ports) substitute(types map[string]Type) Ports {
 }
 
 type Step struct {
+	Doc      string     `json:"doc,omitempty" yaml:"doc,omitempty"`
 	Use      Definition `json:"use" yaml:"use"`
 	In       Values     `json:"in,omitempty" yaml:"in,omitempty"`
 	After    []string   `json:"after,omitempty" yaml:"after,omitempty"`

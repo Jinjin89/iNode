@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { activeReferences, brief, describe as describeNode, inputs as stepInputs, orderStepInputs, shortSource, validInlineWorkflow, valueAt, wiredSubInputs } from './model';
 import { cardDropOptions, diagnosticSecretName, draftTarget, escapeStepLiterals, removeOrPromoteBoundaryCard, splice, upstreamScope } from './model';
 import { exposedOutputName, firstMissingRequiredInput, problemTarget, referenceTarget } from './model';
 import { addBoundaryCard, boundaryCardNodeId, boundaryCards, deleteBoundaryPort, filterPlugins, lastFinishedStep, movePortToCard, parseBoundaryCard, removeBoundaryCard, renameBoundaryCard, resolveBoxInputs, workflowOutputSources } from './model';
@@ -55,6 +56,113 @@ const refs: Reference[] = [
   { step: '(inline)', input: 'outputs.text', from: ['b', 'text'], path: ['outputs', 'text'] },
 ];
 const report = { ...emptyReport, references: refs };
+
+describe('closed card labels', () => {
+  const node = { type: 'node() gives text', kind: 'node' };
+
+  it('keeps data before boxes with then before else and other inputs in their original order', () => {
+    const inputs = { else: node, times: 'number', tools: { type: 'list of nodes', kind: 'list', item: node },
+      if: 'bool', then: node, do: node };
+    expect(orderStepInputs(inputs).map(([key]) => key)).toEqual(['times', 'if', 'then', 'tools', 'else', 'do']);
+    expect(orderStepInputs({ else: 'text', then: 'text' })).toEqual([['else', 'text'], ['then', 'text']]);
+  });
+
+  it('keeps falsy scalars, collapses whitespace and keeps filenames visible', () => {
+    expect([undefined, null, false, 0, '', ' \t ', '  one \n\ttwo  '].map(v => brief(v))).toEqual(['', 'null', 'false', '0', '""', '""', 'one two']);
+    const file = { $file: 'sha256:abcd', name: 'expenses.csv', size: 1234 };
+    expect(brief(file)).toBe(fileLabel(file));
+    expect(brief('samples/2025/december/expenses.csv')).toBe('samples/…/expenses.csv');
+    expect(brief('quarterly-financial-reports/expenses.csv')).toBe('quarterl…/expenses.csv');
+    expect(brief('one/two/x.csv', { type: 'file', kind: 'file' })).toBe('one/…/x.csv');
+    expect(brief('one/two/x.csv')).toBe('one/two/x.csv');
+  });
+
+  it('preserves prose with slashes and keeps URL hosts visible', () => {
+    const prose = '{{status}} · 支出 {{total}} / 预算 {{budget}}';
+    expect(brief(prose)).toBe(prose);
+    expect(brief('预算内 · 支出 629 / 800', { type: 'file', kind: 'file' })).toBe('预算内 · 支出 629 / 800');
+    expect(brief('https://example.com/a/file.csv')).toBe('https://example.com/a/file.csv');
+    expect(brief('https://example.com/a/b/c/quarterly/expenses.csv')).toContain('https://example.com/');
+  });
+
+  it('only interprets object references in authored expressions, including nested values', () => {
+    const value = { text: '=literal', other: '=hello.world' };
+    expect(brief(value)).toBe('text: "=literal", other: "=hello.world"');
+    expect(brief({ nested: value })).toBe('nested: text: "=literal", other: "=hello.world"');
+    expect(brief({ nested: value }, undefined, true)).toBe('nested: literal, world');
+    expect(brief({ use: 'data.value', in: { value } }, node)).toBe('literal, world · data.value');
+    expect(brief({ use: null, value: '=a.text' })).toBe('use: null, value: "=a.text"');
+  });
+
+  it('prefers boxed notes and handles malformed boxes without throwing', () => {
+    expect(brief({ doc: '  Pick\none ', use: { doc: 'inner' } }, node)).toBe('Pick one');
+    expect(brief({ doc: '  ', use: { doc: ' inner\nnote ' } }, node)).toBe('inner note');
+    expect(brief({ doc: 5, use: { doc: true, steps: 'bad', outputs: [1] } }, node)).toBe('0 steps → output');
+    for (const use of [undefined, null, false, 0, '', []]) expect(brief({ use }, node)).toBe('Invalid box');
+    for (const input of [null, true, 'text', []]) {
+      expect(brief({ use: 'text.upper', in: input }, node)).toBe('Invalid box');
+      expect(brief({ use: { steps: { a: { use: 'text.upper', in: input } } } }, node)).toBe('text.upper()');
+    }
+    for (const step of [null, 5, [], {}, { use: null }]) {
+      expect(brief({ use: { steps: { a: step } } }, node)).toBe('Invalid box');
+    }
+  });
+
+  it('summarizes named boxes using their bound values', () => {
+    expect(brief('text.upper', node)).toBe('text.upper');
+    expect(brief('=inputs.fn', node)).toBe('=inputs.fn');
+    expect(brief({ use: 'text.upper' }, node)).toBe('text.upper');
+    expect(brief({ use: 'data.value', in: { value: '预算内', extra: undefined } }, node)).toBe('"预算内" · data.value');
+    expect(brief({ use: 'text.upper', in: { text: 'yes' } }, node)).toBe('"yes" · text.upper');
+    expect(brief({ use: 'text.upper', in: { text: '=a.b' } }, node)).toBe('=a.b · text.upper');
+    expect(brief({ use: 'join', in: { a: 'x', b: 0, c: false } }, node)).toBe('join(a: "x", b: 0, …)');
+  });
+
+  it('uses the inline workflow description, single expression, single step or output names', () => {
+    expect(brief({ use: { ...tiny, doc: 'Uppercase\ntwice' } }, node)).toBe('Uppercase twice');
+    expect(brief({ use: { outputs: { constant: 'ok' } } }, node)).toBe('→ "ok"');
+    const check = { use: 'data.equal', in: { a: '=inputs.item.active', b: true } };
+    expect(brief({ use: { steps: { check } } }, node)).toBe('data.equal(item.active, true)');
+    expect(brief({ use: tiny }, node)).toBe('2 steps → text');
+    expect(brief({ use: {} }, node)).toBe('0 steps → output');
+  });
+
+  it('samples lists and limits object previews while disambiguating references', () => {
+    expect(brief([])).toBe('0 items');
+    expect(brief(['red'])).toBe('1 item · red');
+    expect(brief(['red', 0, false, 'blue'])).toBe('4 items · red, 0, false…');
+    expect(brief([{ a: '', label: '餐饮' }, { label: '交通' }, { label: '其他' }])).toBe('3 items · 餐饮, 交通…');
+    expect(brief([{ a: {}, b: [], c: null }])).toBe('1 item · {a, b}');
+    expect(brief({})).toBe('{}');
+    expect(brief({ budget: 0, active: false, more: 'unused' })).toBe('budget: 0, active: false +1');
+    expect(brief({ a: '=inputs.budget', b: '=x.total', c: '=status.result', d: '=y.total' }, undefined, true)).toBe('budget, x.total, status +1');
+  });
+
+  it('samples lists using file labels, box arguments, readable names and keyed scalars', () => {
+    const files = ['a', 'b', 'c'].map(name => ({ $file: 'sha256:' + name, name, size: 20 }));
+    expect(brief(files)).toBe('3 items · a · 20 B, b · 20 B, c · 20 B');
+    const boxes = ['yes', 'no', 'other'].map(text => ({ use: 'text.upper', in: { text } }));
+    expect(brief(boxes, { type: 'list', kind: 'list', item: node })).toBe('3 items · "yes" · text.upper, "no" · text.upper…');
+    expect(brief([{ count: 2, group: '餐饮', total: 450 }])).toBe('1 item · 餐饮');
+    expect(brief([{ pass: true }, { pass: false }])).toBe('2 items · pass: true, pass: false');
+    expect(brief([{ name: '=a.name', count: 0 }], undefined, true)).toBe('1 item · count: 0');
+    expect(brief([{ name: '=a.name', count: 0 }])).toBe('1 item · =a.name');
+  });
+
+  it('qualifies only collisions between distinct paths, including inputs and generic step outputs', () => {
+    expect(shortSource(['inputs', 'budget'])).toBe('budget');
+    expect(shortSource(['inputs', 'item', 'id'])).toBe('item.id');
+    for (const port of ['value', 'result', 'text', 'output', 'out']) expect(shortSource(['status', port])).toBe('status');
+    expect(shortSource(['spending', 'total'])).toBe('total');
+    expect(shortSource(['spending', 'value', 'key'])).toBe('value.key');
+    const sources = [['inputs', 'total'], ['spending', 'total'], ['total', 'result'], ['a', 'body'], ['a', 'body']];
+    expect(sources.map(path => shortSource(path, sources))).toEqual(['inputs.total', 'spending.total', 'total.result', 'body', 'body']);
+    const chained = [['inputs', 'total'], ['spending', 'total'], ['req', 'spending', 'total'], ['more', 'req', 'spending', 'total']];
+    expect(chained.map(path => shortSource(path, chained))).toEqual([
+      'inputs.total', 'spending.total', 'req.spending.total', 'more.req.spending.total',
+    ]);
+  });
+});
 
 describe('workflow navigation', () => {
   const workflow: Workflow = {
@@ -255,7 +363,7 @@ describe('boundary cards', () => {
   });
 
   it('routes checked sub-fields and output wires through their owners with canonical sockets', () => {
-    const source = addBoundaryCard(tiny, 'inputs', 'Request', ['text']);
+    const source = addBoundaryCard(set(tiny, refs[0].path, '=inputs.text.body'), 'inputs', 'Request', ['text']);
     const target = addBoundaryCard(source.workflow, 'outputs', 'Response', ['text']);
     const port = { type: 'object', kind: 'object', fields: { body: { type: 'text', kind: 'text' } } };
     const from = ['inputs', 'text', 'body'];
@@ -397,7 +505,249 @@ describe('document edits', () => {
   });
 });
 
+describe('wired object inputs', () => {
+  const base = ['steps', 'show', 'in', 'values'];
+  const keys = [['status', 'ok'], ['total'], ['status', 'label'], ['one'], ['two'], ['three'], ['four', 'x'], ['four', 'y']];
+  const links = keys.map(parts => ({ ...refs[0], path: [...base, ...parts] }));
+  const checked = { ...report, references: [...links, { ...refs[0], path: base }, ...refs] };
+  const values = { status: { ok: '=inputs.text', label: '=inputs.text' }, total: '=inputs.text',
+    one: '=inputs.text', two: '=inputs.text', three: '=inputs.text', four: { x: '=inputs.text', y: '=inputs.text' } };
+
+  it('groups by the first nested key and keeps all visible and overflow handles', () => {
+    const { items, overflow, overflowPaths } = wiredSubInputs('show', 'values', values, checked);
+    expect(items.map(item => item.key)).toEqual(['status', 'total', 'one', 'two']);
+    expect(items[0]).toEqual({ key: 'status', from: links[0].from, path: links[0].path,
+      allPaths: [links[0].path, links[2].path], sources: [links[0].from] });
+    expect(overflow).toBe(2);
+    expect(overflowPaths).toEqual(links.slice(5).map(link => link.path));
+    expect(wiredSubInputs('show', 'values', values, checked, 1).overflow).toBe(5);
+  });
+
+  it('skips box captures and verifies current bindings before grouping distinct sources', () => {
+    const box = { type: 'node', kind: 'node' }, raw = { use: 'text.upper', in: { text: '=inputs.text' } };
+    const captures = { ...report, references: [{ ...refs[0], path: [...base, 'in', 'text'] }] };
+    expect(wiredSubInputs('show', 'values', raw, captures, 4, box).items).toEqual([]);
+    const edited = { status: { ok: '=inputs.text', label: '=other.label', copy: '=inputs.text' }, total: 'literal', one: '=new.text' };
+    const label = { ...links[2], from: ['other', 'label'] };
+    const copy = { ...links[0], path: [...base, 'status', 'copy'] };
+    const port = { type: 'object', kind: 'object', fields: { status: { type: 'text', kind: 'text' } } };
+    const current = { ...report, references: [...links, label, copy] };
+    expect(wiredSubInputs('show', 'values', edited, current, 4, port).items).toEqual([{
+      key: 'status', kind: 'text', from: links[0].from, path: links[0].path,
+      sources: [links[0].from, label.from], allPaths: [links[0].path, label.path, copy.path],
+    }]);
+  });
+
+  it('colors sub-rows by their source field and ignores blank notes and boxed bindings', () => {
+    const inputs = { data: { type: 'object', kind: 'object', fields: { total: { type: 'number', kind: 'number' } } } };
+    const flow = { inputs, steps: { show: { doc: ' \t ', use: 'show', in: {
+      values: { amount: '=inputs.data.total' }, do: { use: 'fn', in: { amount: '=inputs.data.total' } },
+    } } } };
+    const references = [[...base, 'amount'], ['steps', 'show', 'in', 'do', 'in', 'amount']]
+      .map(path => ({ ...refs[0], path, from: ['inputs', 'data', 'total'] }));
+    const catalog = [{ name: 'show', inputs: { do: { type: 'node', kind: 'node' }, values: 'object' } }];
+    const card = graph(flow, catalog, undefined, { ...report, references }).nodes[1];
+    expect(card.data).toMatchObject({ subInputs: { values: { items: [{ kind: 'number' }] }, do: { items: [] } } });
+    expect(card.measured.height).toBe(26 + 2 + 20 + 3 * 24);
+  });
+
+  it('ignores unrelated references, whole ports, files, arrays and scalar inputs', () => {
+    const empty = { items: [], overflow: 0, overflowPaths: [] };
+    for (const raw of [null, undefined, false, '=inputs.text', ['=inputs.text'], { $file: 'sha256:abc' }]) {
+      expect(wiredSubInputs('show', 'values', raw, checked)).toEqual(empty);
+    }
+    expect(wiredSubInputs('show', 'values', values, report)).toEqual(empty);
+    expect(wiredSubInputs('show', 'other', values, checked)).toEqual(empty);
+    expect(wiredSubInputs('other', 'values', values, checked)).toEqual(empty);
+    expect(wiredSubInputs('show', 'values', values, { ...report, references: [{ ...refs[0], path: base }] })).toEqual(empty);
+  });
+
+  it('measures the step note, ordered inputs, four nested rows and one overflow row', () => {
+    const flow = { inputs: tiny.inputs, steps: { show: { doc: 'Show totals', use: 'show', in: { do: 'format', values } } } };
+    const nodes = [{ name: 'show', inputs: { do: { type: 'node', kind: 'node' }, values: 'object' }, outputs: { text: 'text' } }];
+    const card = graph(flow, nodes, undefined, { ...report, references: links }).nodes[1];
+    expect('inputs' in card.data && Object.keys(card.data.inputs)).toEqual(['values', 'do']);
+    expect(card.data).toMatchObject({ subInputs: { values: wiredSubInputs('show', 'values', values, checked) } });
+    expect(card.measured).toEqual({ width: 236, height: 26 + 2 + 20 + 20 + (2 + 4 + 1 + 1) * 24 });
+    expect(card.style.height).toBe(card.measured.height);
+  });
+});
+
+describe('wire routing', () => {
+  const skipIn = { ...refs[0], path: ['steps', 'b', 'in', 'extra'] };
+  const skipOut = { ...refs[2], from: ['a', 'text'], path: ['outputs', 'early'] };
+  const checked = { ...report, references: [...refs, skipIn, { ...skipIn, path: ['steps', 'b', 'in', 'second'] }, skipOut] };
+  const wired = { ...tiny, steps: { ...tiny.steps, b: { ...tiny.steps!.b,
+    in: { extra: '=inputs.text', second: '=inputs.text', text: '=a.text' } } }, outputs: { ...tiny.outputs, early: '=a.text' } };
+
+  it('separates obstructed input and output wires above and below the intervening cards', () => {
+    const { edges } = graph(wired, catalog, undefined, checked);
+    expect(edges[3].data).toEqual({ from: skipIn.from, colSpan: 2, skipLane: 1, laneY: -18, obstacleTop: 0, obstacleBottom: 96 });
+    expect(edges[4].data).toMatchObject({ skipLane: 2, laneY: -32 });
+    expect(edges[5].data).toEqual({ from: skipOut.from, colSpan: 2, skipLane: -1, laneY: 162, obstacleTop: 0, obstacleBottom: 144 });
+    for (const edge of [...edges.slice(0, 3), edges[6]]) expect(edge.data).toMatchObject({ colSpan: 1, skipLane: 0 });
+  });
+
+  it('ignores cards outside the horizontal gap or vertical band and tolerates missing endpoints', () => {
+    for (const position of [{ x: 324, y: 500 }, { x: 1200, y: 0 }]) {
+      const flow = set(wired, ['view', 'positions', handle(['steps', 'a'])], position);
+      expect(graph(flow, catalog, undefined, checked).edges[3].data).toMatchObject({ colSpan: 2, skipLane: 0 });
+    }
+    const missing = { ...skipIn, from: ['gone', 'text'] };
+    const flow = set(tiny, missing.path, '=gone.text');
+    expect(graph(flow, catalog, undefined, { ...report, references: [missing] }).edges[0].data.skipLane).toBe(0);
+  });
+
+  it('chooses the shorter vertical detour for step and output wires', () => {
+    const flow = { ...tiny, steps: { ...tiny.steps, c: { use: 'text.upper', after: ['b'], in: { text: '=a.text' } } },
+      outputs: { early: '=a.text', ...tiny.outputs } };
+    const across = { ...refs[1], path: ['steps', 'c', 'in', 'text'] };
+    const checked = { ...report, references: [...refs, across] };
+    const upper = set(flow, ['view', 'positions', handle(['steps', 'b'])], { x: 648, y: 40 });
+    expect(graph(upper, catalog, undefined, checked).edges[3].data.skipLane).toBe(1);
+    expect(graph(upper, catalog, undefined, { ...report, references: [...refs, skipOut] }).edges[3].data.skipLane).toBe(1);
+    const lower = set(flow, ['view', 'positions', handle(['steps', 'a'])], { x: 324, y: 60 });
+    const { edges } = graph(lower, catalog, undefined, checked);
+    expect(edges[2].data.skipLane).toBe(-1);
+    expect(edges[3].data.skipLane).toBe(-2);
+  });
+
+  it('prefers an upper input lane near the midpoint but takes a clearly shorter lower route', () => {
+    const step = { ...tiny.steps!.b, in: { text: '=a.text', extra: '=inputs.text' } };
+    const flow = set(tiny, ['steps', 'b'], step);
+    const checked = { ...report, references: [...refs, skipIn] };
+    expect(graph(flow, catalog, undefined, checked).edges[3].data.skipLane).toBe(1);
+    const lower = set(flow, ['view', 'positions', handle(['inputs'])], { x: 0, y: 40 });
+    expect(graph(lower, catalog, undefined, checked).edges[3].data.skipLane).toBe(-1);
+  });
+
+  it('routes between the actual socket rows and measures open cards before layout', () => {
+    const flow = { steps: {
+      spending: { use: 'sum', in: { amounts: [1, 2] } },
+      over: { use: 'check', after: ['spending'], doc: 'Compare' },
+      report: { use: 'format', after: ['over'], in: { values: { total: '=spending.total' } } },
+    } };
+    const link = { ...refs[0], from: ['spending', 'total'], path: ['steps', 'report', 'in', 'values', 'total'] };
+    const checked = { ...report, references: [link] };
+    const direct = graph(flow, [], undefined, checked);
+    expect(direct.nodes[2].measured.height).toBe(68);
+    expect(direct.edges[0].data).toEqual({ from: link.from, colSpan: 2, skipLane: 0, laneY: 0, obstacleTop: 0, obstacleBottom: 0 });
+    for (const endpoint of ['spending', 'report']) {
+      const bounds = { [handle(['steps', endpoint])]: { width: 320, height: 500 } };
+      const expanded = graph(flow, [], undefined, checked, '(inline)', 0, bounds);
+      expect(expanded.edges[0].data).toMatchObject({ colSpan: 2, skipLane: -1, obstacleTop: 0, obstacleBottom: 68 });
+    }
+    const id = handle(['steps', 'over']);
+    const open = graph(flow, [], undefined, checked, '(inline)', 0, { [id]: { width: 320, height: 200 } });
+    expect(open.nodes[2].measured).toEqual({ width: 320, height: 200 });
+    expect(open.nodes[3].position.x).toBe(direct.nodes[3].position.x + 84);
+    expect(open.edges[0].data).toMatchObject({ skipLane: 1, laneY: -18, obstacleBottom: 200 });
+    const partial = graph(flow, [], undefined, checked, '(inline)', 0, { [id]: { width: 320 } });
+    expect(partial.nodes[2].measured).toEqual({ width: 320, height: 68 });
+  });
+
+  it('checks partial horizontal overlaps across the full height of expanded endpoints', () => {
+    const positions = { [handle(['inputs'])]: { x: 0, y: 0 }, [handle(['steps', 'a'])]: { x: 200, y: 0 },
+      [handle(['steps', 'b'])]: { x: 648, y: 0 } };
+    const flow = { ...wired, view: { positions } };
+    expect(graph(flow, catalog, undefined, checked).edges[3].data.skipLane).toBe(1);
+    const bounds = { [handle(['inputs'])]: { height: 300 }, [handle(['steps', 'b'])]: { height: 320 } };
+    expect(graph(flow, catalog, undefined, checked, '(inline)', 0, bounds).edges[3].data.skipLane).toBe(-1);
+  });
+
+  it('reuses the innermost lane for disjoint spans that meet at one column', () => {
+    const step = (after: string[]) => ({ use: 'text.upper', after });
+    const flow = { steps: { a: step([]), b: step(['a']), c: step(['b', 'a']), d: step(['c']), e: step(['d', 'c']) } };
+    const skips = graph(flow, catalog).edges.filter(edge => edge.data.colSpan === 2);
+    expect(skips.map(edge => edge.data.skipLane)).toEqual([1, 1]);
+    expect(skips.map(edge => edge.data.laneY)).toEqual([-18, -18]);
+  });
+
+  it('extends both detours past stacked cards outside the original socket band', () => {
+    const flow = { ...wired, steps: { ...wired.steps, upper: { use: 'text.upper' }, lower: { use: 'text.upper', after: ['a'] } },
+      view: { positions: {
+        [handle(['steps', 'a'])]: { x: 324, y: 0 }, [handle(['steps', 'upper'])]: { x: 324, y: -112 },
+        [handle(['steps', 'b'])]: { x: 648, y: 0 }, [handle(['steps', 'lower'])]: { x: 648, y: 160 },
+      } } };
+    const { edges } = graph(flow, catalog, undefined, checked);
+    expect(edges[3].data).toMatchObject({ skipLane: 1, laneY: -130, obstacleTop: -112 });
+    expect(edges[5].data).toMatchObject({ skipLane: -1, laneY: 274, obstacleBottom: 256 });
+  });
+});
+
 describe('document to graph', () => {
+  it('walks only existing values in objects and arrays without indexing scalar strings', () => {
+    const root = { data: [{ count: 0, active: false, value: null }, 'text'] };
+    expect(valueAt(root, [])).toBe(root);
+    expect(valueAt(root, ['data', 0, 'count'])).toBe(0);
+    expect(valueAt(root, ['data', '0', 'active'])).toBe(false);
+    expect(valueAt(root, ['data', 0, 'value'])).toBeNull();
+    for (const path of [['data', 0, 'value', 'x'], ['data', 1, 0], ['data', 2], ['missing', 0], ['constructor']]) {
+      expect(valueAt(root, path)).toBeUndefined();
+    }
+  });
+
+  it('keeps only current bindings on edges and nested rows while the check report is stale', () => {
+    const nested = { ...refs[1], path: ['steps', 'b', 'in', 'options', 'pair', 0], from: ['a', 'text', 'title'] };
+    const changed = { ...nested, path: [...nested.path.slice(0, -1), 1] };
+    const checked = { ...report, references: [...refs, nested, changed] };
+    const flow = { ...tiny, steps: {
+      a: { use: 'text.upper', in: { text: 900 } },
+      b: { use: 'text.upper', after: ['a'], in: { text: '=inputs.text', options: { pair: ['=a.text.title', 'literal'] } } },
+    }, outputs: {} };
+    expect(activeReferences(flow, checked)).toEqual([nested]);
+    const { edges, nodes } = graph(flow, catalog, undefined, checked);
+    expect(edges.map(edge => edge.data.from)).toEqual([nested.from, undefined]);
+    expect(edges[0].targetHandle).toBe(handle(nested.path));
+    expect(nodes[2].data).toMatchObject({ subInputs: { options: { items: [{ key: 'pair', allPaths: [nested.path] }] } } });
+    expect(checked.references).toHaveLength(5);
+  });
+
+  it('validates inline workflow structure before editing and tolerates malformed graph steps', () => {
+    expect(validInlineWorkflow({})).toBe(true);
+    expect(validInlineWorkflow({ ...tiny, doc: 'Run twice' })).toBe(true);
+    expect(validInlineWorkflow({ steps: { a: { use: 'text.upper', doc: 'Title', in: {}, after: [] } } })).toBe(true);
+    for (const value of [null, 0, [], { doc: 123 }, { steps: null }, { steps: [] }, { steps: 'invalid' }]) {
+      expect(validInlineWorkflow(value)).toBe(false);
+    }
+    for (const step of [null, false, [], {}, { use: null }, { use: 'x', doc: 123 }, { use: 'x', after: 'bad' },
+      { use: 'x', in: null }, { use: 'x', in: 5 }, { use: 'x', in: [] }]) {
+      expect(validInlineWorkflow({ steps: { bad: step } })).toBe(false);
+    }
+    const broken = JSON.parse('{"steps":{"missing":null,"list":[],"empty":{},"a":{"use":"text.upper","doc":123,"after":"b"}}}');
+    const { nodes, edges } = graph(broken, catalog);
+    expect(nodes.map(node => parseHandle(node.id))).toEqual([['inputs'], ['steps', 'empty'], ['steps', 'a'], ['outputs']]);
+    expect(nodes[2].measured.height).toBe(96);
+    expect(edges).toEqual([]);
+  });
+
+  it('validates port declarations and nested inline definitions at every depth', () => {
+    const wrap = (use: unknown) => ({ steps: { bad: { use } } });
+    expect(validInlineWorkflow(wrap({ inputs: { x: null } }))).toBe(false);
+    for (const invalid of [null, [], 42, 'bad']) {
+      expect(validInlineWorkflow({ inputs: invalid })).toBe(false);
+      expect(validInlineWorkflow(wrap({ outputs: invalid }))).toBe(false);
+    }
+    for (const port of [null, false, [], 42, { type: null }, { type: 5 }]) {
+      expect(validInlineWorkflow(wrap(wrap({ inputs: { x: port } })))).toBe(false);
+    }
+    const inner = { inputs: { x: 'text', y: { type: 'number' }, z: {} }, outputs: { text: '=inputs.x' } };
+    expect(validInlineWorkflow(wrap(wrap(inner)))).toBe(true);
+  });
+
+  it('safely describes malformed ports and ignores non-object input and output maps', () => {
+    expect(kind(null)).toBeUndefined();
+    expect(emptyValue(null)).toBeNull();
+    expect(isBoxPort(null)).toBe(false);
+    const use = JSON.parse('{"inputs":{"x":null,"text":"text"},"outputs":{"out":"=inputs.text"}}');
+    expect(describeNode(use, [])).toEqual({ inputs: { x: 'any', text: 'text' }, outputs: { out: 'any' } });
+    expect(use.inputs.x).toBeNull();
+    expect(graph({ steps: { bad: { use } } }, []).nodes[1].data).toMatchObject({ inputs: { x: 'any', text: 'text' } });
+    const malformed = JSON.parse('{"inputs":["text"],"outputs":"bad"}');
+    expect(describeNode(malformed, [])).toEqual({ inputs: undefined, outputs: {} });
+    expect(stepInputs(malformed, ['bad'], [])).toEqual({});
+  });
+
   it('uses only reported references and draws after as a different line', () => {
     const flow = set(tiny, ['steps', 'b', 'in', 'data'], { word: '=a.text' });
     const result = graph(flow, catalog, undefined, report);
@@ -466,7 +816,7 @@ describe('document to graph', () => {
       expect(result.edges.filter(edge => edge.className.includes('settled'))).toHaveLength(state === 'done' ? 4 : 0);
       expect(result.nodes.map(node => node.style['--depth'])).toEqual([0, 1, 2, 3]);
     }
-    expect(before.nodes[1].style).toMatchObject({ width: 190, height: 96 });
+    expect(before.nodes[1].style).toMatchObject({ width: 236, height: 96 });
   });
   it('does not restore a renamed input from the previous check report', () => {
     const renamed = rename(tiny, 'inputs', { text: 'word' }, report);
@@ -1083,14 +1433,14 @@ describe('layout', () => {
   it('shifts subsequent columns horizontally by the widest card and clears stored expanded steps', () => {
     const ids = [input, 'a', 'b', 'c', output], edges = [{ source: 'a', target: 'c' }];
     const closed = layout(ids, edges).positions;
-    expect(ids.map(id => closed[id].x)).toEqual([0, 262, 262, 524, 786]);
-    const sizes = { a: { width: 310, height: 500 } };
+    expect(ids.map(id => closed[id].x)).toEqual([0, 324, 324, 648, 972]);
+    const sizes = { a: { width: 320, height: 500 } };
     const expanded = layout(ids, edges, { a: closed.a }, sizes).positions;
     expect(expanded.a).toEqual(closed.a);
-    expect(expanded.c).toEqual({ x: 644, y: 0 });
-    expect(expanded[output]).toEqual({ x: 906, y: 0 });
+    expect(expanded.c).toEqual({ x: 732, y: 0 });
+    expect(expanded[output]).toEqual({ x: 1056, y: 0 });
     const moved = layout(ids, edges, { a: { x: 900, y: 0 } }, sizes).positions;
-    expect(moved[output]).toEqual({ x: 1282, y: 0 });
+    expect(moved[output]).toEqual({ x: 1308, y: 0 });
   });
 
   it('puts extra cards by the first consumer or last producer and stacks unused cards at the ends', () => {
@@ -1124,7 +1474,7 @@ describe('layout', () => {
     expect(positions.a).toEqual(pinned);
     expect(positions.b.y).toBeGreaterThanOrEqual(900);
     expect(positions[input].x).toBeLessThan(pinned.x);
-    expect(positions[output].x).toBeGreaterThan(pinned.x + 190);
+    expect(positions[output].x).toBeGreaterThan(pinned.x + 236);
     const { positions: moved } = layout([input, 'a', 'b', output], [], { a: { x: -400, y: 20 } });
     expect(moved[input].x).toBeLessThan(-400);
   });
@@ -1147,7 +1497,7 @@ describe('layout', () => {
   it('keeps an empty workflow on one line across the available width and tolerates cycles', () => {
     const { positions } = layout([input, output], [], {}, {}, 1200);
     expect(positions[input]).toEqual({ x: 0, y: 0 });
-    expect(positions[output]).toEqual({ x: 1010, y: 0 });
+    expect(positions[output]).toEqual({ x: 964, y: 0 });
     expect(Object.values(layout(['a', 'b'], [{ source: 'a', target: 'b' }, { source: 'b', target: 'a' }]).positions).every(p => Number.isFinite(p.x))).toBe(true);
   });
 });
