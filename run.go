@@ -33,6 +33,10 @@ type Record struct {
 	Workflow *Workflow          `json:"workflow,omitempty"`
 }
 
+func (r *Record) inProgress() bool {
+	return r.State == "running" || r.State == "waiting"
+}
+
 func (r Record) pending() bool {
 	return r.Trigger != "" && r.State == "waiting" && r.Started.IsZero()
 }
@@ -400,17 +404,32 @@ func (p *Project) runFile(id string) string {
 	return filepath.Join(p.dir, ".inode", "runs", id+".json")
 }
 
+func checkRunID(id string) error {
+	if id == "" || !filepath.IsLocal(id) || filepath.Base(id) != id {
+		return fmt.Errorf("invalid run id %q; choose an id from inode runs", id)
+	}
+	return nil
+}
+
 func (p *Project) ShowRun(id string) (*Record, error) {
-	if !filepath.IsLocal(id) || filepath.Base(id) != id {
-		return nil, fmt.Errorf("invalid run id %q; choose an id from inode runs", id)
+	if err := checkRunID(id); err != nil {
+		return nil, err
 	}
 	data, err := os.ReadFile(p.runFile(id))
+	if os.IsNotExist(err) {
+		return nil, fmt.Errorf("run %q not found: %w", id, os.ErrNotExist)
+	}
 	if err != nil {
 		return nil, err
 	}
 	var record Record
-	err = json.Unmarshal(data, &record)
-	return &record, err
+	if err := json.Unmarshal(data, &record); err != nil {
+		return nil, err
+	}
+	if record.ID != id {
+		return nil, fmt.Errorf("run file %q contains mismatched id %q", id, record.ID)
+	}
+	return &record, nil
 }
 
 func (p *Project) Runs() ([]Record, error) {
@@ -427,6 +446,9 @@ func (p *Project) Runs() ([]Record, error) {
 			continue
 		}
 		run, err := p.ShowRun(strings.TrimSuffix(entry.Name(), ".json"))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}

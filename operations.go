@@ -29,6 +29,7 @@ var Operations = map[string]operation{
 	"run":             {call: (*backend).runNode},
 	"runs":            {call: (*Project).Runs, noCatalog: true},
 	"runs show":       {call: (*Project).ShowRun, noCatalog: true},
+	"runs remove":     {call: (*backend).removeRuns, noCatalog: true},
 	"runs again":      {call: (*backend).again},
 	"runs from":       {call: (*backend).from},
 	"run part":        {call: (*backend).runPart},

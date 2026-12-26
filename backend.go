@@ -75,7 +75,7 @@ func Serve(ctx context.Context, dir string) error {
 		return err
 	}
 	for i := range runs {
-		if (runs[i].State == "running" || runs[i].State == "waiting") && !runs[i].pending() {
+		if runs[i].inProgress() && !runs[i].pending() {
 			run := &runs[i]
 			e := execution{project: p, root: run}
 			if err := e.update(run, nil, false, func() { interrupt(run) }); err != nil {
@@ -347,6 +347,50 @@ func (b *backend) runPart(p *Project, use Definition, step string, inputs Values
 	return b.startRun(p, queued)
 }
 
+func (b *backend) removeRuns(p *Project, ids []string) error {
+	if len(ids) == 0 {
+		return fmt.Errorf("choose at least one run id from inode runs")
+	}
+	seen := make(map[string]bool, len(ids))
+	unique := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if err := checkRunID(id); err != nil {
+			return err
+		}
+		if !seen[id] {
+			seen[id] = true
+			unique = append(unique, id)
+		}
+	}
+	// Serialize with admission, queue changes and other removals. Running steps
+	// can still publish progress while we read and remove finished records.
+	if b.triggers != nil {
+		b.triggers.mu.Lock()
+		defer b.triggers.mu.Unlock()
+	}
+	for _, id := range unique {
+		b.mu.Lock()
+		active := b.active[id] != nil
+		b.mu.Unlock()
+		if active {
+			return fmt.Errorf("cannot remove active run %q; stop it first", id)
+		}
+		record, err := p.ShowRun(id)
+		if err != nil {
+			return err
+		}
+		if record.inProgress() {
+			return fmt.Errorf("cannot remove %s run %q; stop or clear waiting events first", record.State, id)
+		}
+	}
+	for i, id := range unique {
+		if err := removeFile(p.runFile(id)); err != nil {
+			return fmt.Errorf("removed %d of %d runs before error on %q (that file may already be gone): %w", i, len(unique), id, err)
+		}
+	}
+	return nil
+}
+
 func (b *backend) stopRun(p *Project, id string) error {
 	b.triggers.mu.Lock()
 	defer b.triggers.mu.Unlock()
@@ -373,30 +417,36 @@ func (b *backend) stopRun(p *Project, id string) error {
 }
 
 func (b *backend) publish(r *Record) {
-	if b.active[r.ID] == nil && (r.State == "waiting" || r.State == "running") {
+	if b.active[r.ID] == nil && r.inProgress() {
 		b.active[r.ID] = &activeRun{changed: make(chan struct{})}
 	}
 	if run := b.active[r.ID]; run != nil {
 		run.record = r
 		close(run.changed)
 		run.changed = make(chan struct{})
-		if r.State != "running" && r.State != "waiting" {
+		if !r.inProgress() {
 			delete(b.active, r.ID)
 		}
 	}
 }
 
 func (b *backend) followRun(ctx context.Context, p *Project, id string, send func(any) error) error {
+	var seen *activeRun
 	for {
 		b.mu.Lock()
 		var value any
 		var changed <-chan struct{}
 		var err error
 		if run := b.active[id]; run != nil {
-			var data json.RawMessage
-			data, err = json.Marshal(run.record)
-			value = data
+			seen = run
 			changed = run.changed
+		}
+		if seen != nil && (changed != nil || !seen.record.inProgress()) {
+			// Keep a published final frame even after removal. Clearing a queue
+			// leaves the record waiting, so check the file in that case.
+			var data json.RawMessage
+			data, err = json.Marshal(seen.record)
+			value = data
 		} else {
 			value, err = p.ShowRun(id)
 		}

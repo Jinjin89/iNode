@@ -197,6 +197,146 @@ func TestBackendOperations(t *testing.T) {
 	request(t, client, "stop")
 }
 
+func TestShowRunMismatchedID(t *testing.T) {
+	p := project(t, nil)
+	writeFiles(t, p.dir, map[string]string{
+		".inode/runs/old.json": `{"id":"recent","state":"done"}`,
+	})
+	const want = `run file "old" contains mismatched id "recent"`
+	if run, err := p.ShowRun("old"); run != nil || err == nil || err.Error() != want {
+		t.Fatalf("show mismatched run: %+v, %v", run, err)
+	}
+	if runs, err := p.Runs(); len(runs) != 0 || err == nil || err.Error() != want {
+		t.Fatalf("list mismatched run: %+v, %v", runs, err)
+	}
+}
+
+func TestShowRunMissing(t *testing.T) {
+	p := project(t, nil)
+	if _, err := p.ShowRun("gone"); !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("missing run: %v", err)
+	}
+	if err := p.save(&Record{ID: "kept", State: "done"}, false); err != nil {
+		t.Fatal(err)
+	}
+	// A dangling entry deterministically simulates a file gone by the time it is read.
+	if err := os.Symlink("missing", p.runFile("vanished")); err != nil {
+		t.Fatal(err)
+	}
+	if runs, err := p.Runs(); err != nil || len(runs) != 1 || runs[0].ID != "kept" {
+		t.Fatalf("runs with a vanished entry: %+v, %v", runs, err)
+	}
+	if err := os.WriteFile(p.runFile("broken"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Runs(); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("broken record was treated as missing: %v", err)
+	}
+}
+
+func TestRemoveRuns(t *testing.T) {
+	p := project(t, nil)
+	b := &backend{active: map[string]*activeRun{"active": {}}, triggers: &triggerService{}}
+	file, err := p.storeFile(strings.NewReader("keep"), "keep.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []string{"done", "failed", "interrupted", "running", "waiting"} {
+		if err := p.save(&Record{ID: state, State: state, Inputs: Values{"file": file}}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFiles(t, p.dir, map[string]string{
+		".inode/runs/wrong.json":  `{"id":"different","state":"done"}`,
+		".inode/runs/broken.json": "{",
+	})
+	if err := b.removeRuns(p, nil); err == nil {
+		t.Fatal("accepted an empty batch")
+	}
+	for _, id := range []string{"", "../done", "sub/file", "gone", "active", "running", "waiting", "wrong", "broken"} {
+		if err := b.removeRuns(p, []string{"done", id}); err == nil {
+			t.Fatalf("accepted %q", id)
+		}
+		if _, err := p.ShowRun("done"); err != nil {
+			t.Fatalf("removed first run before checking %q: %v", id, err)
+		}
+	}
+	if err := b.removeRuns(p, []string{"done", "failed", "done", "interrupted"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"done", "failed", "interrupted"} {
+		if _, err := p.ShowRun(id); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s survived removal: %v", id, err)
+		}
+	}
+	if data, err := os.ReadFile(p.blob(file)); err != nil || string(data) != "keep" {
+		t.Fatalf("stored file changed: %q, %v", data, err)
+	}
+}
+
+func TestRemoveRunSource(t *testing.T) {
+	p := project(t, map[string]string{"tiny": `steps:
+  a: {use: text.upper, in: {text: hi}}
+  b: {use: text.upper, in: {text: =a.text}}
+outputs: {text: =b.text}`})
+	client := runningBackend(t, p.dir)
+	finish := func(op string, args ...any) Record {
+		t.Helper()
+		var id string
+		if err := json.Unmarshal(request(t, client, op, args...)[0], &id); err != nil {
+			t.Fatal(err)
+		}
+		frames := request(t, client, "runs follow", id)
+		var record Record
+		if err := json.Unmarshal(frames[len(frames)-1], &record); err != nil || record.State != "done" || record.Outputs["text"] != "HI" {
+			t.Fatalf("%s: %+v, %v", op, record, err)
+		}
+		return record
+	}
+	source := finish("run", "tiny", Values{}, "", "")
+	child := finish("runs from", source.ID, "b", true)
+	request(t, client, "runs remove", []string{source.ID})
+	if _, err := p.ShowRun(source.ID); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("source still present: %v", err)
+	}
+	again := finish("runs again", child.ID)
+	if again.Source == nil || again.Source.Run != source.ID || again.Inputs["copy1"] != "HI" {
+		t.Fatalf("lost provenance or copied value: %+v", again)
+	}
+}
+
+func TestFollowRunRemovedBeforeFinalFrame(t *testing.T) {
+	p := project(t, nil)
+	b := &backend{active: map[string]*activeRun{}}
+	p.mu, p.publish = &b.mu, b.publish
+	run := &Record{ID: "attached", State: "running"}
+	e := execution{project: p, root: run}
+	if err := e.update(run, nil, false, func() {}); err != nil {
+		t.Fatal(err)
+	}
+	var states []string
+	err := b.followRun(t.Context(), p, run.ID, func(frame any) error {
+		var record Record
+		if err := json.Unmarshal(frame.(json.RawMessage), &record); err != nil {
+			return err
+		}
+		states = append(states, record.State)
+		if len(states) == 1 {
+			if err := e.update(run, nil, false, func() { run.State = "done" }); err != nil {
+				return err
+			}
+			return b.removeRuns(p, []string{run.ID})
+		}
+		return nil
+	})
+	if err != nil || !slices.Equal(states, []string{"running", "done"}) {
+		t.Fatalf("attached follower: %v, %v", states, err)
+	}
+	if err := b.followRun(t.Context(), p, run.ID, func(any) error { return nil }); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("late follower: %v", err)
+	}
+}
+
 func TestFollowRunOrder(t *testing.T) {
 	entered := make(chan string, 2)
 	release := map[string]chan struct{}{"/a": make(chan struct{}), "/b": make(chan struct{})}

@@ -266,38 +266,39 @@ func (s *triggerService) accept(ctx context.Context, p *Project, name string, pl
 	return nil
 }
 
-func (s *triggerService) oldestRecord(name string) (*Record, string, bool) {
+// Return the oldest queued event, or the current run's notification channel.
+// A completed run can disappear from disk before the loop wakes up.
+func (s *triggerService) nextEvent(name string) (*Record, <-chan struct{}) {
 	b := s.backend
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	var record *Record
-	var id string
-	var pending bool
 	for _, run := range b.active {
 		r := run.record
 		if r.Trigger != name {
 			continue
 		}
 		if !r.pending() {
-			return r, r.ID, false
+			return nil, run.changed
 		}
 		if record == nil || r.Created.Before(record.Created) {
-			record, id, pending = r, r.ID, true
+			record = r
 		}
 	}
-	return record, id, pending
+	return record, nil
 }
 
 // startPending must be called while holding b.catalog.RLock() and s.mu.Lock() in that order.
-func (s *triggerService) startPending(record *Record) (string, error) {
+func (s *triggerService) startPending(record *Record) error {
 	b := s.backend
 	p, err := b.openProject()
 	if err != nil {
-		return "", err
+		return err
 	}
 	e, err := p.begin(record)
 	if err == nil {
-		return b.launch(e)
+		_, err = b.launch(e)
+		return err
 	}
 	failed := execution{project: p, root: record}
 	problem := err
@@ -308,12 +309,11 @@ func (s *triggerService) startPending(record *Record) (string, error) {
 			record.Workflow = node.Workflow
 		}
 	})
-	return record.ID, err
+	return err
 }
 
 func (s *triggerService) loop(ctx context.Context, entry *triggerActivation, name string, wake <-chan struct{}) error {
 	b := s.backend
-	light := &Project{dir: b.dir, mu: &b.mu, publish: b.publish}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -323,19 +323,16 @@ func (s *triggerService) loop(ctx context.Context, entry *triggerActivation, nam
 			s.mu.Unlock()
 			return nil
 		}
-		_, id, pending := s.oldestRecord(name)
+		record, changed := s.nextEvent(name)
 		s.mu.Unlock()
-		if id == "" {
+		if record == nil {
+			if changed == nil {
+				changed = wake
+			}
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-wake:
-			}
-			continue
-		}
-		if !pending {
-			if err := b.followRun(ctx, light, id, func(any) error { return nil }); err != nil {
-				return err
+			case <-changed:
 			}
 			continue
 		}
@@ -348,22 +345,13 @@ func (s *triggerService) loop(ctx context.Context, entry *triggerActivation, nam
 			b.catalog.RUnlock()
 			return err
 		}
-		record, id, pending := s.oldestRecord(name)
-		if id == "" {
-			s.mu.Unlock()
-			b.catalog.RUnlock()
-			continue
-		}
 		var err error
-		if pending {
-			id, err = s.startPending(record)
+		if record, _ := s.nextEvent(name); record != nil {
+			err = s.startPending(record)
 		}
 		s.mu.Unlock()
 		b.catalog.RUnlock()
 		if err != nil {
-			return err
-		}
-		if err := b.followRun(ctx, light, id, func(any) error { return nil }); err != nil {
 			return err
 		}
 	}
@@ -381,30 +369,35 @@ func (b *backend) triggerList(p *Project) ([]Trigger, error) {
 	if err != nil {
 		return nil, err
 	}
+	byName := make(map[string]*Trigger, len(rows))
 	for i := range rows {
 		row := &rows[i]
+		byName[row.Name] = row
 		if s.on[row.Name] {
 			row.State = "on"
 		}
 		if entry := s.active[row.Name]; entry != nil && entry.error != "" {
 			row.Error = entry.error
 		}
-		for j := range runs {
-			run := &runs[j]
-			if run.Trigger != row.Name {
-				continue
-			}
-			if run.pending() {
-				row.Waiting++
-			} else if run.State == "running" || run.State == "waiting" {
+	}
+	for i := range runs {
+		run := &runs[i]
+		row := byName[run.Trigger]
+		if row == nil {
+			continue
+		}
+		if run.pending() {
+			row.Waiting++
+		} else if run.inProgress() {
+			if row.Current == nil {
 				row.Current = run
-			} else {
-				if row.Last == nil {
-					row.Last = run
-				}
-				if row.LastFailure == nil && (run.State == "failed" || run.State == "interrupted") {
-					row.LastFailure = run
-				}
+			}
+		} else {
+			if row.Last == nil {
+				row.Last = run
+			}
+			if row.LastFailure == nil && (run.State == "failed" || run.State == "interrupted") {
+				row.LastFailure = run
 			}
 		}
 	}
@@ -412,6 +405,7 @@ func (b *backend) triggerList(p *Project) ([]Trigger, error) {
 }
 
 func (b *backend) addTrigger(p *Project, flow Workflow) (string, error) {
+	flow.Doc = strings.TrimSpace(flow.Doc)
 	s := b.triggers
 	s.mu.Lock()
 	defer s.mu.Unlock()

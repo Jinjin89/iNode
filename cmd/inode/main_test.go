@@ -258,6 +258,79 @@ func TestPluginCommands(t *testing.T) {
 	}
 }
 
+func TestCLIRunFiltersAndRemove(t *testing.T) {
+	cliProject(t)
+	const trigger = "--x\tline\n\x1b[31m"
+	if err := os.MkdirAll(".inode/runs", 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range []inode.Record{
+		{ID: "a", Node: "daily", Trigger: "morning", State: "done"},
+		{ID: "b", Node: "daily", Trigger: "morning", State: "failed"},
+		{ID: "c", Node: "daily", Trigger: "morning-2", State: "done"},
+		{ID: "d", Node: "daily-2", Trigger: "morning", State: "done"},
+		{ID: "e", Node: "--daily", Step: "a\tb", Trigger: trigger, State: "done"},
+	} {
+		data, err := json.Marshal(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(".inode", "runs", record.ID+".json"), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runs := func(args ...string) string {
+		t.Helper()
+		var out, diagnostic bytes.Buffer
+		if err := invokeCLI(t.Context(), append([]string{"runs"}, args...), &out, &diagnostic); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+	if got := runs("--node", "daily", "--trigger", "morning", "--state", "done"); got != "a\tdaily\tdone\tmorning\n" {
+		t.Fatalf("filtered runs: %q", got)
+	}
+	if got := runs("--node=--daily", "--trigger="+trigger, "--state=done"); got != "e\t--daily · "+inode.SanitizeTerminal("a\tb")+"\tdone\t"+inode.SanitizeTerminal(trigger)+"\n" {
+		t.Fatalf("filtered and sanitized runs: %q", got)
+	}
+	for _, args := range [][]string{{"runs", "remove"}, {"runs", "--bad", "x"}, {"runs", "--node"}, {"runs", "--node", "--daily"}, {"runs", "remove", "a", "gone"}} {
+		if err := invokeCLI(t.Context(), args, &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+			t.Fatalf("accepted %v", args)
+		}
+	}
+	runs("remove", "a", "b", "e")
+	if got := runs(); strings.Count(got, "\n") != 2 || !strings.HasPrefix(got, "c\t") || !strings.Contains(got, "\nd\t") {
+		t.Fatalf("remaining runs: %q", got)
+	}
+}
+
+func TestCLITriggerDoc(t *testing.T) {
+	cliProject(t)
+	if err := os.WriteFile("digest.flow", []byte("inputs: {doc: text}\noutputs: {text: =inputs.doc}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, flags := range [][]string{{"--doc", "  Morning digest  "}, {"--doc=Evening\tnews\x1b[31m"}, {"--doc", "run=note"}} {
+		args := append([]string{"trigger", "add"}, flags...)
+		args = append(args, "schedule.every", "interval=60", "run=digest", "doc=body")
+		if err := invokeCLI(t.Context(), args, &bytes.Buffer{}, &bytes.Buffer{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out, diagnostic bytes.Buffer
+	if err := invokeCLI(t.Context(), []string{"trigger", "list"}, &out, &diagnostic); err != nil {
+		t.Fatal(err)
+	}
+	for _, doc := range []string{"Morning digest", inode.SanitizeTerminal("Evening\tnews\x1b[31m"), "run=note"} {
+		if !strings.Contains(out.String(), "-> digest · "+doc+"\toff") {
+			t.Fatalf("missing sanitized trigger note %q: %q", doc, out.String())
+		}
+	}
+	data, err := os.ReadFile("triggers/schedule.every-1.flow")
+	if err != nil || !bytes.Contains(data, []byte("doc: body")) {
+		t.Fatalf("target doc input lost: %s, %v", data, err)
+	}
+}
+
 func TestTriggerCommands(t *testing.T) {
 	cliProject(t)
 	if err := os.WriteFile("upper.flow", []byte("inputs: {text: text}\nsteps: {u: {use: text.upper, in: {text: =inputs.text}}}\noutputs: {text: =u.text}"), 0600); err != nil {
@@ -403,6 +476,47 @@ finally:
 	value, err := os.ReadFile(".inode/secrets/token.secret")
 	if err != nil || string(value) != "abc" {
 		t.Fatalf("terminal input: %q, %v", value, err)
+	}
+}
+
+func TestRunFromPreviewSourceRemoved(t *testing.T) {
+	t.Chdir(t.TempDir())
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var args []any
+		if err := json.NewDecoder(r.Body).Decode(&args); err != nil {
+			t.Error(err)
+			return
+		}
+		switch args[0] {
+		case "runs from":
+			fmt.Fprintf(w, `{"value":{"source":{"run":%q,"step":"b"},"inputs":{"copy1":"HI"}}}`, args[1])
+		case "runs show":
+			message := `run "gone" not found: file does not exist`
+			if args[1] == "denied" {
+				message = "open /not found/denied.json: permission denied"
+			}
+			json.NewEncoder(w).Encode(map[string]string{"error": message})
+		default:
+			t.Errorf("unexpected operation: %v", args)
+		}
+	}))
+	defer server.Close()
+	if err := os.Mkdir(".inode", 0700); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(inode.Client{Address: server.Listener.Addr().String()})
+	if err := os.WriteFile(".inode/backend", data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out, diagnostic bytes.Buffer
+	err := command(t.Context(), []string{"runs", "from", "gone", "b"}, &out, &diagnostic)
+	if err != nil || !strings.Contains(out.String(), `"HI"`) || diagnostic.Len() != 0 {
+		t.Fatalf("preview after removal: %s, %s, %v", &out, &diagnostic, err)
+	}
+	for _, id := range []string{"denied", "other"} {
+		if err := command(t.Context(), []string{"runs", "from", id, "b"}, &out, &diagnostic); err == nil || !strings.Contains(err.Error(), "not found") {
+			t.Fatalf("lost source lookup error for %q: %v", id, err)
+		}
 	}
 }
 

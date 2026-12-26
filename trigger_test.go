@@ -3,6 +3,7 @@ package inode
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -57,6 +58,33 @@ func waitTrigger(t *testing.T, client *Client, name string, ready func(Trigger) 
 		case <-deadline:
 			t.Fatalf("trigger did not reach the expected state: %+v", last)
 		}
+	}
+}
+
+func TestTriggerClearWhileFollowing(t *testing.T) {
+	p := project(t, nil)
+	b := &backend{active: map[string]*activeRun{}}
+	b.triggers = &triggerService{backend: b}
+	p.mu, p.publish = &b.mu, b.publish
+	run := &Record{ID: "queued", Trigger: "clock", State: "waiting"}
+	e := execution{project: p, root: run}
+	if err := e.update(run, nil, true, func() {}); err != nil {
+		t.Fatal(err)
+	}
+	frames := 0
+	err := b.followRun(t.Context(), p, run.ID, func(frame any) error {
+		frames++
+		var record Record
+		if err := json.Unmarshal(frame.(json.RawMessage), &record); err != nil {
+			return err
+		}
+		if record.State != "waiting" {
+			t.Fatalf("unexpected frame: %+v", record)
+		}
+		return b.clearTrigger(p, run.Trigger)
+	})
+	if frames != 1 || !errors.Is(err, os.ErrNotExist) || !strings.HasPrefix(err.Error(), `run "queued" not found`) {
+		t.Fatalf("cleared follower: %d frames, %v", frames, err)
 	}
 }
 
@@ -116,6 +144,12 @@ func TestTriggerQueue(t *testing.T) {
 	if len(queued) < 2 {
 		t.Fatal("off discarded accepted events")
 	}
+	for _, id := range []string{first, queued[0].ID} {
+		err := client.Call(t.Context(), "runs remove", []any{[]string{id}}, func(json.RawMessage) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "cannot remove active run") {
+			t.Fatalf("expected off trigger's running and queued events to be protected: %v", err)
+		}
+	}
 	// The started run keeps its definition; queued runs check the new definition.
 	writeFiles(t, p.dir, map[string]string{"job.flow": job(1)})
 	release <- struct{}{}
@@ -155,6 +189,65 @@ func TestTriggerQueue(t *testing.T) {
 	request(t, client, "trigger remove", name)
 	if data := string(request(t, client, "trigger list")[0]); data != "[]" {
 		t.Fatalf("remove left a trigger: %s", data)
+	}
+}
+
+func TestTriggerContinuesAfterRunRemoval(t *testing.T) {
+	p := project(t, nil)
+	client := runningBackend(t, p.dir)
+	flow := triggerFlow("schedule.every", Values{"interval": 0.3}, "text.upper", Values{"text": "=event.time"})
+	flow.Doc = "  Morning digest  "
+	name := addTestTrigger(t, client, flow)
+	request(t, client, "trigger on", name)
+	var removed time.Time
+	for i := range 3 {
+		row := waitTrigger(t, client, name, func(row Trigger) bool {
+			return row.Error != "" || row.Last != nil && row.Last.Created.After(removed)
+		})
+		if row.Error != "" || row.State != "on" || row.Last == nil || row.Last.State != "done" || row.Workflow.Doc != "Morning digest" {
+			t.Fatalf("watcher after %d removals: %+v", i, row)
+		}
+		request(t, client, "runs remove", []string{row.Last.ID})
+		removed = time.Now()
+	}
+	request(t, client, "trigger off", name)
+	flow.Doc = " \t "
+	blank := addTestTrigger(t, client, flow)
+	data, err := os.ReadFile(filepath.Join(p.dir, "triggers", blank+".flow"))
+	if err != nil || strings.Contains(string(data), "doc:") {
+		t.Fatalf("blank trigger note: %s, %v", data, err)
+	}
+}
+
+func TestTriggerListNewestPerTrigger(t *testing.T) {
+	p := project(t, nil)
+	b := &backend{triggers: &triggerService{}}
+	flow := triggerFlow("schedule.every", Values{"interval": 1.0}, "text.upper", Values{"text": "hi"})
+	a, err := b.addTrigger(p, flow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bName, err := b.addTrigger(p, flow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, r := range []Record{
+		{ID: "old", Trigger: a, State: "failed"}, {ID: "other", Trigger: bName, State: "failed"},
+		{ID: "failure", Trigger: a, State: "interrupted"}, {ID: "recent", Trigger: a, State: "done"},
+		{ID: "current", Trigger: a, State: "running"}, {ID: "queued", Trigger: a, State: "waiting"},
+	} {
+		r.Created = time.Unix(int64(i), 0)
+		if err := p.save(&r, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := b.triggerList(p)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("trigger list: %+v, %v", rows, err)
+	}
+	if rows[0].Waiting != 1 || rows[0].Current.ID != "current" || rows[0].Last.ID != "recent" || rows[0].LastFailure.ID != "failure" ||
+		rows[1].Waiting != 0 || rows[1].Current != nil || rows[1].Last.ID != "other" || rows[1].LastFailure.ID != "other" {
+		t.Fatalf("trigger summaries: %+v", rows)
 	}
 }
 
