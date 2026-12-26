@@ -2,8 +2,8 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'r
 import { flushSync } from 'react-dom';
 import { Canvas, DiagnosticAction, Dialog, Field, hasUnwiredOutputs, owner, ownsPage, press, useReply, useShortcuts } from './Canvas';
 import { call, op } from './client';
-import { boundaryCards, parseBoundaryCard, content, draftTarget, emptyReport, firstMissingRequiredInput, formatPartError, handle, history, inputValues, isPartInputError, findShortcuts, keysText, problemTarget, runMessages, runTrail, runWorkflow, set, shortcut, tip, type, upstreamInputs, upstreamSteps, workflowDescription } from './model';
-import { When } from './When';
+import { boundaryCards, parseBoundaryCard, content, draftTarget, emptyReport, firstMissingRequiredInput, formatPartError, handle, history, inputValues, isMissingRunError, isPartInputError, findShortcuts, keysText, problemTarget, runMessages, runTrail, runWorkflow, set, shortcut, tip, type, upstreamInputs, upstreamSteps, workflowDescription } from './model';
+import { hasTriggerDraft, triggerDraft, When } from './When';
 import { Secrets } from './Secrets';
 import { Runs } from './Runs';
 import { Duration, Value } from './Value';
@@ -11,11 +11,20 @@ import { Guide } from './Guide';
 import { PluginInspection, Plugins, inspectSourceWith, invalidatePluginInspection, pluginChangeHandler } from './Plugins';
 import { Icon } from './Icon';
 
-function Source({ source, showRun, fail, disabled }) {
+function Source({ source, showRun, fail, disabled, onMissing, removed }) {
   const [record, setRecord] = useState(null);
-  useReply(source && op['runs show'], [source?.run], setRecord, fail);
-  return source && <div className="toolbar">Source run <button className="quiet" disabled={disabled} onClick={() => showRun(source.run)}>{source.run}</button>
-    <span>Step {source.step}{record?.id === source.run && <> · finished {new Date(record.finished).toLocaleString()} ({Math.floor((Date.now() - new Date(record.finished)) / 1000)} seconds ago)</>}</span>
+  const [missing, setMissing] = useState('');
+  const failed = useCallback(message => {
+    if (source && isMissingRunError(message, source.run)) {
+      setMissing(source.run);
+      onMissing?.(source.run);
+    } else { setMissing(''); fail(message); }
+  }, [source?.run, fail, onMissing]);
+  useReply(source && op['runs show'], [source?.run], setRecord, failed);
+  const unavailable = removed || missing === source?.run;
+  return source && <div className="toolbar">Source run {unavailable ? <span className="removed-tag">{source.run} (removed)</span>
+    : <button className="quiet" disabled={disabled} onClick={() => showRun(source.run)}>{source.run}</button>}
+    <span>Step {source.step}{!unavailable && record?.id === source.run && <> · finished {new Date(record.finished).toLocaleString()} ({Math.floor((Date.now() - new Date(record.finished)) / 1000)} seconds ago)</>}</span>
   </div>;
 }
 
@@ -24,11 +33,21 @@ const editor = ':is(.canvas-layout[data-editable], .box-editor)';
 const screens = ['Canvas', 'Runs', 'When', 'Plugins', 'Secrets'];
 const savedManualRun = (rows, name) => rows.find(row => row.node === name && !row.step && !row.trigger && !row.unsaved);
 
+function changeDraft(previous, id, entry) {
+  const value = typeof entry === 'function' ? entry(previous[id]) : entry;
+  if (value) return { ...previous, [id]: value };
+  if (!Object.hasOwn(previous, id)) return previous;
+  const next = { ...previous };
+  delete next[id];
+  return next;
+}
+
 function reportInvalid(el) {
   if (!el) return true;
   el.closest?.('#run-inputs')?.setAttribute?.('data-validated', 'true');
   if (el.matches?.('.sr-required')) {
-    const trigger = el.closest?.('.box-picker')?.querySelector?.('.box-picker-trigger');
+    const trigger = el.closest?.('.box-picker')?.querySelector?.('.box-picker-trigger')
+      || el.closest?.('.kv-editor')?.querySelector?.('.kv-add');
     if (trigger) {
       trigger.scrollIntoView?.({ block: 'nearest' });
       trigger.focus?.({ preventScroll: true });
@@ -47,6 +66,8 @@ export function App() {
   const [opened, setOpened] = useState({ name: '', version: '', workflow: empty, key: 0 });
   const [record, setRecord] = useState(null);
   const [runId, setRunId] = useState('');
+  const [missingRunId, setMissingRunId] = useState('');
+  const runMissing = !!runId && runId === missingRunId && !record;
   const [inspectedNode, setInspectedNode] = useState(null);
   const [standaloneNode, setStandaloneNode] = useState(null);
   const [standaloneInputs, setStandaloneInputs] = useState({});
@@ -93,6 +114,13 @@ export function App() {
   const inputLookup = useRef(null);
   const prefilledKeyRef = useRef(-1), clearedInputsRef = useRef(new Set());
   const [whenPreset, setWhenPreset] = useState(null), [secretPreset, setSecretPreset] = useState(null);
+  const [whenDraft, setWhenDraft] = useState(triggerDraft);
+  const [whenFieldDrafts, setWhenFieldDrafts] = useState({});
+  const [whenComposerOpen, setWhenComposerOpen] = useState(null);
+  const whenDraftRef = useRef(null);
+  if (whenDraftRef.current?.draft !== whenDraft || whenDraftRef.current.fields !== whenFieldDrafts || whenDraftRef.current.open !== whenComposerOpen) {
+    whenDraftRef.current = { draft: whenDraft, fields: whenFieldDrafts, open: whenComposerOpen };
+  }
   const presetSeq = useRef(0);
   const previewSeq = useRef(0);
   const livePickRef = useRef({ runId: '', picked: false, revealed: false });
@@ -107,7 +135,7 @@ export function App() {
   const diskBanner = hasDiskConflict && dismissedDiskVersion !== diskKey(diskChange) ? diskChange : null;
   const blockingDrafts = Object.entries(drafts).filter(([, entry]) => entry.detached || !!entry.error);
   const startingRun = pending.includes('run') || pending.includes('run part');
-  const liveActive = !!stepRun?.id && (!stepRun.record || stepRun.record.state === 'running' || stepRun.record.state === 'waiting');
+  const liveActive = !!stepRun?.id && !stepRun.removed && (!stepRun.record || stepRun.record.state === 'running' || stepRun.record.state === 'waiting');
   const launchLocked = startingRun || liveActive;
   const previewToken = previewSeq.current;
   const previewPending = pending.includes('from:' + previewToken);
@@ -115,11 +143,11 @@ export function App() {
   const unsaved = JSON.stringify(workflow) !== JSON.stringify(opened.workflow) || Object.keys(drafts).length > 0;
   const previewUnsaved = !record?.unsaved && !!opened.name && record?.node === opened.name && unsaved;
   const inputCount = Object.keys(workflow.inputs || {}).length;
-  const liveState = stepRun?.record?.state || (stepRun?.error ? 'failed' : 'running');
+  const liveState = stepRun?.removed ? 'removed' : stepRun?.record?.state || (stepRun?.error ? 'failed' : 'running');
   const stoppingLiveRun = pending.includes('stop live');
   const againPending = pending.includes('again');
   const backDisabled = pending.includes('open') || againPending;
-  const backLabel = returnTo?.kind === 'runs' ? 'Back to Runs' : returnTo?.kind === 'when' ? 'Back to When' : 'Back to editing';
+  const backLabel = runMissing || returnTo?.kind === 'runs' ? 'Back to Runs' : returnTo?.kind === 'when' ? 'Back to When' : 'Back to editing';
   const trail = record ? runTrail(record, runPath) : [];
   const shown = trail.at(-1)?.run;
   const emptyOutputs = shown?.state === 'done' && !!shown.workflow && !Object.keys(shown.workflow.outputs || {}).length && !Object.keys(shown.outputs || {}).length;
@@ -143,7 +171,7 @@ export function App() {
   latest.current = {
     workflow, opened, report, revision, checkedDocument: checked.document, checkedRevision: checked.revision ?? '',
     enterInputs, partTarget, standaloneNode, standaloneInputs, startingRun, editing: screen === 'Canvas' && !runId && !inspectedNode,
-    runId, screen, naming, loadingInputs, runRequest, preview, againPending, liveActive,
+    runId, record, screen, naming, loadingInputs, runRequest, preview, againPending, liveActive, stepRun,
     editsPast: edits.past.length, editsFuture: edits.future.length, diskChange, drafts, runInputs, runDisabled,
   };
   useEffect(() => {
@@ -233,16 +261,7 @@ export function App() {
     const request = runRequest || (loadingInputs && inputLookup.current);
     if (!startingRun && request?.seq === runSeq.current && !standaloneNode && !request.standalone
       && entry && typeof entry === 'object' && !entry.detached && draftAffectsPending(entry, request.step)) invalidateLaunch();
-    setDrafts(prev => {
-      const value = typeof entry === 'function' ? entry(prev[id]) : entry;
-      if (!value) {
-        if (!Object.hasOwn(prev, id)) return prev;
-        const next = { ...prev };
-        delete next[id];
-        return next;
-      }
-      return { ...prev, [id]: value };
-    });
+    setDrafts(prev => changeDraft(prev, id, entry));
   }, []);
   const blurEditor = () => {
     const active = typeof document !== 'undefined' ? document.activeElement : null;
@@ -549,16 +568,28 @@ export function App() {
     source, perform, ask, canConfirm, setDraft: setPluginDraft, setSourceError: setError,
     install: (value, plugin) => installPlugin(op.add, value, plugin),
   });
-  useReply(runId && screen === 'Canvas' && op['runs follow'], [runId], setRecord, setError);
+  const retireRun = useCallback(id => {
+    setStepRun(previous => previous?.id === id ? { ...previous, record: null, removed: true, followError: '', error: '' } : previous);
+  }, []);
+  const failRun = useCallback(message => {
+    if (latest.current.runId !== runId) return;
+    if (isMissingRunError(message, runId)) {
+      retireRun(runId);
+      setRecord(null);
+      setMissingRunId(runId);
+    } else setError(message);
+  }, [runId, retireRun]);
+  useReply(runId && screen === 'Canvas' && op['runs follow'], [runId], setRecord, failRun);
   const receiveStepRun = useCallback(next => setStepRun(previous => {
-    if (!previous || previous.id !== next.id) return previous;
+    if (!previous || previous.removed || previous.id !== next.id) return previous;
     const updated = { ...previous, record: next, followError: '' };
     if (!previous.provisional) return updated;
     return { ...updated, provisional: false, step: next.step || '', snapshot: next.workflow ? content(next.workflow) : previous.snapshot };
   }), []);
   const failStepRun = useCallback(message => {
-    if (message) setStepRun(previous => previous && previous.id === stepRun?.id ? { ...previous, followError: message } : previous);
-  }, [stepRun?.id, followRetry]);
+    if (stepRun?.id && isMissingRunError(message, stepRun.id)) retireRun(stepRun.id);
+    else if (message) setStepRun(previous => previous && !previous.removed && previous.id === stepRun?.id ? { ...previous, followError: message } : previous);
+  }, [stepRun?.id, followRetry, retireRun]);
   useReply(liveActive && screen === 'Canvas' && !runId ? op['runs follow'] : null, [stepRun?.id], receiveStepRun, failStepRun);
   const retryFollow = () => {
     setStepRun(previous => previous && { ...previous, followError: '' });
@@ -825,10 +856,12 @@ export function App() {
     closePreview(); setReturnRun(''); setPendingSource(null); setRunPath(initialPath);
     setFromEditor(editor === latest.current.opened.key); setReturnTo(origin);
     closeInputs(); setInspectedNode(null); setFocusRequest(null);
+    setMissingRunId('');
     setRecord(previous => seedRecord || (previous?.id === id ? previous : null)); setRunId(id); setScreen('Canvas');
   };
   const openFullRun = (id, path = []) => {
-    if (latest.current.startingRun) return;
+    const { startingRun, stepRun } = latest.current;
+    if (startingRun || stepRun?.removed && stepRun.id === id) return;
     showRun(id, opened.key, { kind: 'editor' }, path, stepRun?.id === id ? stepRun.record : null);
   };
   const openSource = id => {
@@ -846,9 +879,10 @@ export function App() {
     if (backDisabled) return;
     closePreview();
     if (!returnTo && !fromEditor && record?.workflow) return openInEditor();
-    if (returnTo?.kind === 'runs' || returnTo?.kind === 'when') setScreen(returnTo.kind === 'runs' ? 'Runs' : 'When');
-    if (returnTo?.kind === 'inspect') setInspectedNode(returnTo.node);
-    if (fromEditor && runId && (!record || record.workflow)) {
+    if (runMissing || returnTo?.kind === 'runs') setScreen('Runs');
+    else if (returnTo?.kind === 'when') setScreen('When');
+    else if (returnTo?.kind === 'inspect') setInspectedNode(returnTo.node);
+    if (!runMissing && fromEditor && runId && (!record || record.workflow)) {
       if (stepRun?.id === runId) {
         if (record) receiveStepRun(record);
       } else if (!liveActive) {
@@ -865,14 +899,21 @@ export function App() {
   const runAgain = () => {
     if (latest.current.againPending || previewLocked() || latest.current.preview || latest.current.runId !== record.id) return;
     latest.current.againPending = true;
+    const nav = navSeq.current;
     return perform(async () => {
-      for await (const id of call(op['runs again'], record.id)) openSource(id);
+      for await (const id of call(op['runs again'], record.id)) {
+        if (nav !== navSeq.current || latest.current.screen !== 'Canvas' || latest.current.runId !== record.id) return;
+        openSource(id);
+      }
     }, 'again');
   };
+  const missingPreviewSource = useCallback(id => {
+    setPreview(current => current?.source?.run === id && !current.missingSource ? { ...current, missingSource: true } : current);
+  }, []);
   const from = (step, start = false) => {
     const sourceRunId = record?.id;
     if (latest.current.againPending || !sourceRunId || latest.current.runId !== sourceRunId) return;
-    if (start && (previewLocked() || preview?.source?.run !== sourceRunId || latest.current.preview !== preview)) return;
+    if (start && (previewLocked() || preview?.missingSource || preview?.source?.run !== sourceRunId || latest.current.preview !== preview)) return;
     const seq = ++previewSeq.current;
     const stale = () => previewSeq.current !== seq || latest.current.runId !== sourceRunId;
     return perform(async () => {
@@ -887,6 +928,7 @@ export function App() {
         if (!stale()) closePreview();
       } catch (error) {
         if (stale()) return;
+        if (start && isMissingRunError(error.message, sourceRunId)) return missingPreviewSource(sourceRunId);
         if (!start) closePreview();
         throw error;
       }
@@ -915,7 +957,13 @@ export function App() {
     if (navigate('Secrets') && typeof name === 'string' && name) setSecretPreset({ id: ++presetSeq.current, name });
   };
   const openTriggerFromRun = (node, inputs) => {
-    if (navigate('When')) setWhenPreset({ id: ++presetSeq.current, node, inputs });
+    const load = () => {
+      if (!navigate('When')) return;
+      setWhenComposerOpen(true);
+      setWhenPreset({ id: ++presetSeq.current, node, inputs });
+    };
+    if (!hasTriggerDraft(whenDraft, whenFieldDrafts)) return load();
+    ask('Replace trigger form?', 'Using the inputs from this run replaces your current trigger draft.', 'Replace', load);
   };
   const submitInputs = form => {
     blurEditor();
@@ -1000,6 +1048,15 @@ export function App() {
       {messages.filter(message => message.input === inputName).map((message, i) => <p className="problem" key={i}>{message.message}<DiagnosticAction message={message.message} onSecrets={openSecrets} onPlugins={() => navigate('Plugins')} /></p>)}
     </div>;
   })}</div>;
+  const visit = navSeq.current, composer = whenDraftRef.current;
+  const addedTrigger = submitted => {
+    // The request may finish after leaving When, reopening the form or editing a field.
+    if (whenDraftRef.current !== composer || composer.draft !== submitted || (latest.current.screen === 'When' && navSeq.current !== visit)) return false;
+    setWhenDraft(triggerDraft());
+    setWhenFieldDrafts({});
+    setWhenComposerOpen(false);
+    return true;
+  };
   return <main>
     <header className="app-header"><a className="brand" href="#" onClick={event => event.preventDefault()}>iNode<span>Local workflows</span></a>
       <nav>{screens.map((name, index) => <button key={name} title={tip('screen', name, undefined, index)} className={screen === name ? 'active' : 'quiet'} onClick={() => navigate(name)}>{name}</button>)}</nav>
@@ -1017,10 +1074,10 @@ export function App() {
                 {i > 0 && <span aria-hidden="true">›</span>}{i === trail.length - 1 ? <strong aria-current="page">{label}</strong>
                   : <button className="quiet" onClick={() => setRunPath(entry.path)}>{label}</button>}
               </span>;
-            })}</nav> : <strong>Opening run…</strong>}
+            })}</nav> : runMissing ? <strong className="removed-tag">Removed</strong> : <strong>Opening run…</strong>}
             {runPath.length > 0 && shown && <strong>{shown.step ? shown.node + ' · ' + shown.step : shown.node}</strong>}
             {shown && <small>{shown.started ? 'Started ' + new Date(shown.started).toLocaleString() : 'Not started'}</small>}</div>
-          <span className={'state ' + shown?.state}>{shown?.state}</span>
+          {shown && <span className={'state ' + shown.state}>{shown.state}</span>}
           {shown && <Duration record={shown} />}
           <button ref={backToEditingRef} className="primary" title={tip('close', backLabel)} disabled={backDisabled} onClick={backToEditing}>{backLabel}</button>
           {(returnTo?.kind === 'runs' || returnTo?.kind === 'when') && record?.workflow &&
@@ -1058,7 +1115,7 @@ export function App() {
             {stepRun.followError && <button type="button" title={stepRun.followError} onClick={retryFollow}>Retry follow</button>}
             {liveActive &&
               <button type="button" disabled={stoppingLiveRun} onClick={stopLiveRun}>{stoppingLiveRun ? 'Stopping…' : 'Stop'}</button>}
-            {stepRun.id && <button type="button" disabled={startingRun} onClick={() => openFullRun(stepRun.id)}>Open full run</button>}
+            {stepRun.id && !stepRun.removed && <button type="button" disabled={startingRun} onClick={() => openFullRun(stepRun.id)}>Open full run</button>}
           </div>}
           <button ref={saveButton} title={tip('save')} disabled={pending.includes('save')} onClick={save}>{pending.includes('save') ? 'Saving…' : 'Save'}</button>
           {fresh && report.problems.length > 0 && <button type="button" className="quiet toolbar-problems" onClick={jumpToFirstProblem}>{report.problems.length} {report.problems.length === 1 ? 'problem' : 'problems'}</button>}
@@ -1100,7 +1157,7 @@ export function App() {
         {shown?.error && <div className="notice problem"><span>{shown.error}<DiagnosticAction message={shown.error} onSecrets={openSecrets} onPlugins={() => navigate('Plugins')} /></span></div>}
         <Source source={shown?.source} showRun={openSource} fail={setError} />
         <div className="work-stage">
-          {runId && !record && !fromEditor ? <p className="loading">Opening run…</p> :
+          {runMissing ? <p className="empty-state">Run {runId} has been removed.</p> : runId && !record && !fromEditor ? <p className="loading">Opening run…</p> :
             inspectedNode && !runId ? <Canvas key={'inspect:' + inspectedNode.name} workflow={inspectedNode.workflow} workflowName={inspectedNode.name} catalog={catalog} readOnlyMode="plugin" revision={revision} {...catalogActions} /> :
             <Canvas key={runId && (!fromEditor || runPath.length) ? runId + JSON.stringify(runPath) : opened.key} workflowName={runId ? '' : opened.name || ''} workflow={fromEditor && !runPath.length && !record?.step ? { ...viewed, view: workflow.view } : viewed} catalog={catalog}
               livePickRef={livePickRef} editorSelectionRef={editorSelectionRef}
@@ -1149,8 +1206,15 @@ export function App() {
           </form>}
         </div>
       </section>
-    </div> : screen === 'Runs' ? <Runs showRun={(id, origin) => showRun(id, null, origin || { kind: 'runs' })} fail={setError} filters={runFilters} onFiltersChange={setRunFilters} /> : screen === 'When' ?
+    </div> : screen === 'Runs' ? <Runs showRun={(id, origin) => {
+      if (latest.current.screen === 'Runs' && visit === navSeq.current) showRun(id, null, origin || { kind: 'runs' });
+    }} fail={setError}
+      perform={perform} pending={pending} ask={ask} filters={runFilters} onFiltersChange={setRunFilters} /> : screen === 'When' ?
       <When catalog={catalog} showSecrets={openSecrets} onSave={saveAs} perform={perform} pending={pending} ask={ask} fail={setError}
+        draft={whenDraft} setDraft={setWhenDraft} composerOpen={whenComposerOpen} setComposerOpen={setWhenComposerOpen}
+        drafts={whenFieldDrafts} onDraftChange={(id, entry) => setWhenFieldDrafts(previous => changeDraft(previous, id, entry))}
+        clearDrafts={step => setWhenFieldDrafts(previous => step ? Object.fromEntries(Object.entries(previous).filter(([, entry]) => entry.rootStep !== step)) : {})}
+        onAdded={addedTrigger}
         preset={whenPreset} onPresetApplied={() => setWhenPreset(null)} showRun={id => showRun(id, null, { kind: 'when' })}
         showRuns={name => { setRunFilters({ node: '', state: '', trigger: name }); setScreen('Runs'); }} revision={revision} /> : screen === 'Secrets' ?
       <Secrets presetName={secretPreset?.name} presetId={secretPreset?.id} perform={perform} pending={pending} ask={ask} fail={setError} revision={revision} /> :
@@ -1158,12 +1222,12 @@ export function App() {
     {guide && <Guide text={help.tutorial} onClose={() => setGuide(false)} />}</div>
     {pluginDraft && screen !== 'Plugins' && screen !== 'Secrets' && <PluginInspection draft={pluginDraft} setDraft={setPluginDraft} change={installPlugin} pending={pending} showSecrets={openSecrets} revision={revision} />}
     {preview && <Dialog className="box-editor" label="Run from here preview" onClose={dismissPreview}>
-        <div className="toolbar"><strong>Run from here</strong><button disabled={previewPending || pending.includes('save') || !record || preview.source?.run !== record.id} onClick={() => from(preview.source.step, true)}>Start run</button><button title={tip('close', 'Back')} disabled={previewPending} onClick={dismissPreview}>Back</button></div>
+        <div className="toolbar"><strong>Run from here</strong><button disabled={previewPending || preview.missingSource || pending.includes('save') || !record || preview.source?.run !== record.id} onClick={() => from(preview.source.step, true)}>Start run</button><button title={tip('close', 'Back')} disabled={previewPending} onClick={dismissPreview}>Back</button></div>
         {previewUnsaved && <div className="notice disk-change" role="status">
           <span>Runs the saved workflow “{opened.name}”. Unsaved edits are not included.</span>
           <button type="button" disabled={pending.includes('save') || previewPending} onClick={saveAndRefreshPreview}>Save first</button>
         </div>}
-        <Source source={preview.source} disabled={previewPending} showRun={id => { if (!previewLocked()) openSource(id); }} fail={setError} />
+        <Source source={preview.source} removed={preview.missingSource} onMissing={missingPreviewSource} disabled={previewPending} showRun={id => { if (!previewLocked()) openSource(id); }} fail={setError} />
         {error && <p className="notice problem">{error}</p>}
         <Canvas workflow={preview.workflow} catalog={catalog} record={preview} />
     </Dialog>}

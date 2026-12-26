@@ -73,7 +73,7 @@ A step can also list other steps in `after`. It then waits for them to succeed w
 2. In a workflow run, every step runs once, as soon as everything it references or comes after is ready. Independent steps may run in parallel.
 3. There are no cycles, including through saved workflows and boxes. Repetition happens inside `map` and `repeat`.
 4. When a step fails, no new steps start in that run, steps already started are left to finish, and then the run fails naming the step. A failed child run is returned to its caller as an error. If the caller does not handle it, the caller fails too.
-5. Every run records what each step received and returned, and the workflow as it was. Records are for inspection.
+5. A run records the workflow and each step’s inputs and outputs. Removing a finished run keeps its stored files and any runs derived from it. Active runs and queued trigger events cannot be removed.
 
 **Run again** always starts a fresh run. Nothing is reused or recovered automatically. If the backend stops during a run, the run is marked interrupted with outcome unknown and is never replayed by itself.
 
@@ -93,7 +93,7 @@ Each event starts its own ordinary run. The behaviour is fixed and the same for 
 - An accepted event is a run from that moment: it is stored as a run that is waiting, and the waiting runs of a trigger are its queue. After a restart, a run that had not started still runs once; a run that had started is marked interrupted and is not started again. Events may arrive twice. What happens before acceptance depends on where the event comes from.
 - Switching a trigger off stops new events, lets the current run finish, and keeps waiting events for when it is switched on again. The user can clear them.
 
-Trigger definitions are plain files beside the workflows. Whether a trigger is on is remembered per machine and starts as off in a copied project. Enabled triggers start when the backend's catalog is ready.
+Triggers are plain files beside the workflows. An optional `doc` note (`inode trigger add --doc …`) gives the trigger its display title. Each machine remembers which triggers are on. Copied projects start with all triggers off. Enabled triggers start when the backend’s catalog is ready.
 
 ## Using it
 

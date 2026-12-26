@@ -1,33 +1,56 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { Field, Messages, useProposal, useReply } from './Canvas';
+import { Field, Messages, owner, useProposal, useReply, useShortcuts } from './Canvas';
 import { call, op } from './client';
-import { content, emptyReport, escapeStepLiterals, fileValue, inputs, nodeName, problems, set } from './model';
+import { brief, content, emptyReport, escapeStepLiterals, fileValue, groupTriggers, inputs, nodeName, problems, set, shortRunTime } from './model';
+import { Duration } from './Value';
 
-function triggerDraft(node = '', values = {}) {
+export function triggerDraft(node = '', values = {}) {
   return { inputs: {}, steps: { event: { use: '', in: {} }, run: { use: node, in: values, after: ['event'] } }, outputs: {} };
 }
 
-export function When({ catalog, onSave, perform, pending, ask, fail, showRun, showRuns, showSecrets, revision = '', preset, onPresetApplied }) {
+export const hasTriggerDraft = (draft, drafts = {}) => !!draft.doc?.trim() || Object.keys(drafts).length > 0
+  || Object.values(draft.steps).some(step => step.use || Object.keys(step.in || {}).length);
+
+export function When({ catalog, onSave, perform, pending = [], ask, fail, showRun, showRuns, showSecrets, revision = '', preset, onPresetApplied,
+  draft: savedDraft, setDraft, drafts, onDraftChange, clearDrafts, onAdded, composerOpen, setComposerOpen }) {
   const [rows, setRows] = useState([]);
-  const [draft, edit] = useState(triggerDraft);
+  const [localDraft, setLocalDraft] = useState(triggerDraft);
+  const [localOpen, setLocalOpen] = useState(null);
+  const draft = savedDraft ?? localDraft, edit = setDraft || setLocalDraft;
+  const open = composerOpen === undefined ? localOpen : composerOpen, setOpen = setComposerOpen || setLocalOpen;
   const [formKey, setFormKey] = useState(0);
   const latestDraft = useRef(draft);
   latestDraft.current = draft;
-  const lastPreset = useRef(null), triggerKindRef = useRef(null);
-  const [notice, propose, , cancel] = useProposal(draft, edit, '(inline)', revision);
+  const lastPreset = useRef(null), triggerKindRef = useRef(null), opener = useRef(null);
+  const [notice, propose, , cancel] = useProposal(draft, edit, '(inline)', revision, drafts);
   const [checked, setChecked] = useState({ document: '', revision: '', report: emptyReport });
   const [submitted, submit] = useState(null);
+  const hasInvalidDrafts = Object.values(drafts || {}).some(entry => entry?.error || entry?.detached);
+  const adding = pending.includes('trigger add');
+  const close = () => {
+    cancel();
+    submit(null);
+    setOpen(false);
+    opener.current?.focus();
+  };
   const load = next => {
     cancel();
     submit(null);
+    clearDrafts?.();
     latestDraft.current = next;
     edit(next);
+    setOpen(true);
     setFormKey(key => key + 1);
   };
+  useShortcuts({ close: (event, typed) => {
+    if (!open) return false;
+    if (typed) { event.target.blur(); return; }
+    close();
+  } }, event => !event.isComposing && !owner());
   useEffect(() => {
-    if (formKey) triggerKindRef.current?.focus?.();
-  }, [formKey]);
+    if (open) triggerKindRef.current?.focus();
+  }, [open, formKey]);
   useEffect(() => {
     if (!preset?.id || lastPreset.current === preset.id) return;
     lastPreset.current = preset.id;
@@ -37,83 +60,148 @@ export function When({ catalog, onSave, perform, pending, ask, fail, showRun, sh
     onPresetApplied?.();
   }, [preset, onPresetApplied, catalog]);
   const chooseRow = row => {
-    const loadRow = () => load(structuredClone(row.workflow));
-    if (!draft.steps.event.use && !draft.steps.run.use) return loadRow();
-    ask('Replace trigger form?', 'Loading "' + row.name + '" replaces the current form. Saving will add a new trigger.', 'Load into form', loadRow);
+    const duplicate = () => load(structuredClone(row.workflow));
+    if (!hasTriggerDraft(draft, drafts)) return duplicate();
+    ask('Replace trigger draft?', 'Duplicating “' + row.name + '” replaces your current draft. Saving adds a new trigger.', 'Duplicate', duplicate);
   };
   const key = content(draft), report = checked.report;
   const fresh = checked.document === key && checked.revision === revision;
   const receive = useCallback(report => setChecked({ document: key, revision, report }), [key, revision]);
-  useReply(op.check, [draft], receive, fail);
-  useReply(op['trigger list'], [], setRows, fail, 1000);
+  useReply(open && op.check, [draft], receive, fail);
+  const [version, refresh] = useState(0);
+  const receiveRows = useCallback(rows => {
+    setRows(rows);
+    setOpen(previous => previous ?? !rows.length);
+  }, [setOpen, revision, version]);
+  useReply(op['trigger list'], [], receiveRows, fail, 1000);
   const change = (operation, name) => perform(async () => {
     for await (const _ of call(operation, name)) {}
-    for await (const rows of call(op['trigger list'])) setRows(rows);
+    if (operation === op['trigger add']) {
+      if (onAdded) {
+        if (onAdded(name)) opener.current?.focus();
+      } else if (name === latestDraft.current) {
+        setLocalDraft(triggerDraft());
+        close();
+      }
+    }
+    refresh(previous => previous + 1);
   }, operation === op['trigger add'] ? 'trigger add' : 'trigger:' + name);
   useEffect(() => {
     if (!submitted) return;
-    if (submitted !== key) { submit(null); return; }
-    if (checked.document !== submitted || checked.revision !== revision) return;
+    if (!open || hasInvalidDrafts || submitted.key !== key) { submit(null); return; }
+    if (!fresh) return;
     submit(null);
-    if (!report.problems.length) change(op['trigger add'], draft);
-  }, [submitted, key, checked, revision]);
+    if (!report.problems.length && submitted.form.checkValidity()) change(op['trigger add'], draft);
+  }, [submitted, key, checked, revision, open, hasInvalidDrafts]);
   const event = catalog.find(node => node.name === draft.steps.event.use);
-  const runLink = run => run ? <button className="quiet run-link" title={run.id} onClick={() => showRun(run.id)}>
-    <span className={'state ' + run.state}>{run.state}</span><small>{new Date(run.finished || run.started || run.created).toLocaleString()}</small>
-  </button> : '—';
-  const instruction = step => <>{nodeName(step.use)}{Object.keys(step.in || {}).length > 0 && <> ({Object.entries(step.in).map(([name, value]) => name + ' ' + (typeof value === 'string' ? value : JSON.stringify(value))).join(', ')})</>}</>;
+  const outputs = Object.keys(event?.outputs || {});
   const choosing = !draft.steps.event.use || !draft.steps.run.use;
-  const reason = choosing ? 'Choose when and what to run' : fresh && report.problems.length ? 'Fix the marked inputs' : '';
+  const reason = hasInvalidDrafts ? 'Finish or discard invalid draft edits before adding this trigger.'
+    : choosing ? 'Choose when and what to run' : fresh && report.problems.length ? 'Fix the marked inputs' : '';
+  const runLink = run => {
+    if (!run) return '—';
+    const time = run.finished || run.started || run.created;
+    return <button type="button" className="quiet run-link" title={run.id} onClick={() => showRun(run.id)}>
+      <span className={'state ' + run.state}>{run.state}</span> <time title={time && new Date(time).toLocaleString()}>{shortRunTime(time)}</time>
+    </button>;
+  };
+  const instruction = step => {
+    const ports = inputs(step.use, step.in, catalog);
+    const args = Object.entries(step.in || {}).map(([name, value]) => name + ': ' + brief(value, ports[name], true));
+    return nodeName(step.use) + (args.length ? ' (' + args.join(', ') + ')' : '');
+  };
+  const triggerCard = row => {
+    const working = pending.includes('trigger:' + row.name);
+    const { event, run } = row.workflow?.steps || {};
+    const complete = event?.use && run?.use;
+    const title = row.workflow?.doc?.trim() || (complete ? 'When ' + nodeName(event.use) + ' → Run ' + nodeName(run.use) : 'Invalid trigger');
+    return <li key={row.name} className="trigger-card" aria-busy={working}>
+      <header className="row">
+        <label className="switch" aria-busy={working}>
+          <input aria-label={'On ' + row.name} type="checkbox" checked={row.state === 'on'} disabled={working}
+            onChange={event => change(event.target.checked ? op['trigger on'] : op['trigger off'], row.name)} />
+        </label>
+        <strong>{title}</strong><code className="trigger-id">{row.name}</code>
+        {row.current && <button type="button" className="quiet run-link" title={row.current.id} onClick={() => showRun(row.current.id)}>
+          <span className={'state ' + row.current.state}>{row.current.state} <Duration record={row.current} /></span>
+        </button>}
+        {row.waiting > 0 && <span className="waiting-pill">{row.waiting} waiting <button type="button" className="quiet" disabled={working}
+          onClick={() => ask('Clear waiting events?', 'Delete all waiting events for trigger “' + row.name + '”? Its current run will continue.', 'Clear waiting', () => change(op['trigger clear'], row.name))}>Clear</button></span>}
+      </header>
+      {complete && <p className="trigger-sentence">When {instruction(event)} → Run {instruction(run)}</p>}
+      {row.error && <p className="problem">{row.error}</p>}
+      <footer className="row">
+        <span>Last: {runLink(row.last)}</span>
+        {row.last_failure && <span>Last failure: {runLink(row.last_failure)}</span>}
+        <button type="button" className="quiet" onClick={() => showRuns(row.name)}>View runs</button>
+        <div className="row-actions">
+          {complete && <button type="button" className="quiet" disabled={working || adding} onClick={() => chooseRow(row)}>Duplicate</button>}
+          <button type="button" className="quiet danger-text" disabled={working} onClick={() => ask('Remove trigger?', 'Remove trigger “' + row.name + '” and its waiting events? Its current run will continue.', 'Remove trigger', () => change(op['trigger remove'], row.name))}>Remove</button>
+        </div>
+      </footer>
+    </li>;
+  };
   return <section className="when">
-    <h1>When</h1><p>Triggers start runs when something happens. Add one below, then switch it on.</p>
-    {notice && <p className="notice problem" role="alert">{notice.message}</p>}
-    {rows.length > 0 && <div className="table-scroll"><table>
-      <thead><tr><th>Trigger</th><th>On/off</th><th>Current run</th><th>Waiting</th><th>Last run</th><th>Last failure</th><th>Actions</th></tr></thead>
-      <tbody>{rows.map(row => {
-        const working = pending.includes('trigger:' + row.name);
-        return <tr key={row.name} aria-busy={working}>
-          <td><strong>{row.name}</strong><p className="trigger-sentence">{row.workflow?.steps?.event && row.workflow?.steps?.run && <>When {instruction(row.workflow.steps.event)} run {instruction(row.workflow.steps.run)}</>}</p>
-            <button className="quiet" onClick={() => showRuns(row.name)}>View runs</button>{row.error && <p className="problem">{row.error}</p>}</td>
-          <td><label className="row"><input aria-label={'On ' + row.name} type="checkbox" checked={row.state === 'on'} disabled={working}
-            onChange={event => change(event.target.checked ? op['trigger on'] : op['trigger off'], row.name)} />{row.state}</label>{working && <small role="status">Working…</small>}</td>
-          <td>{runLink(row.current)}</td><td>{row.waiting}</td><td>{runLink(row.last)}</td><td>{runLink(row.last_failure)}</td>
-          <td><div className="actions">
-            <button disabled={working || !row.workflow?.steps?.event?.use || !row.workflow?.steps?.run?.use} onClick={() => chooseRow(row)}>Load into form</button>
-            <button disabled={working} onClick={() => ask('Clear waiting events?', 'Delete all waiting events for trigger “' + row.name + '”? Its current run will continue.', 'Clear waiting', () => change(op['trigger clear'], row.name))}>Clear waiting</button>
-            <button disabled={working} onClick={() => ask('Remove trigger?', 'Remove trigger “' + row.name + '” and its waiting events? Its current run will continue.', 'Remove trigger', () => change(op['trigger remove'], row.name))}>Remove</button></div></td>
-        </tr>;
-      })}</tbody>
-    </table></div>}
-    <form className="screen-form" onSubmit={event => {
+    <header className="page-head">
+      <div><h1>When</h1><p className="page-subtitle">Start workflows automatically when an event arrives.</p></div>
+      <button type="button" className="primary" ref={opener} aria-expanded={!!open} onClick={open ? close : () => setOpen(true)}>{open ? 'Close' : '+ New trigger'}</button>
+    </header>
+    {!open && !rows.length && <div className="empty-state">No triggers yet. <button type="button" onClick={() => setOpen(true)}>+ New trigger</button></div>}
+    {open && <form className="trigger-composer" onInputCapture={() => { submit(null); cancel(); }} onSubmit={event => {
       event.preventDefault();
+      if (hasInvalidDrafts) return;
       flushSync(() => document.activeElement?.blur());
-      submit(content(latestDraft.current));
+      submit({ key: content(latestDraft.current), form: event.currentTarget });
     }}>
-      <header className="form-heading"><h2>Add trigger</h2><button className="primary" disabled={pending.includes('trigger add') || !!reason} title={reason || 'Add trigger'} type="submit">{pending.includes('trigger add') ? 'Adding…' : 'Add trigger'}</button></header>
+      <label>Note<input className="trigger-note-input" aria-label="Trigger note" placeholder="Optional note (e.g. Morning expense digest)…"
+        value={draft.doc || ''} onChange={event => edit(set(draft, ['doc'], event.target.value || undefined))} /></label>
+      {notice && <p className="notice problem" role="alert">{notice.message}</p>}
       <div className="trigger-steps" key={formKey}>
         {['event', 'run'].map(key => {
           const step = draft.steps[key];
           const node = catalog.find(node => node.name === step.use);
-          const ports = { ...inputs(step.use, step.in, catalog), ...report.nodes[JSON.stringify(['steps', key])]?.inputs };
-          return <section key={key}><h3>{key === 'event' ? 'When' : 'Run'}</h3>
+          const ports = { ...inputs(step.use, step.in, catalog), ...(fresh && report.nodes[JSON.stringify(['steps', key])]?.inputs) };
+          return <section key={key}><h3>{key === 'event' ? '1. When' : '2. Run'}</h3>
             <select ref={key === 'event' ? triggerKindRef : undefined} aria-label={key === 'event' ? 'Trigger kind' : 'Node to run'} value={nodeName(step.use)}
-              onChange={event => edit(set(draft, ['steps', key], { ...step, use: event.target.value, in: {} }))}>
+              onChange={event => {
+                clearDrafts?.(key);
+                edit(set(draft, ['steps', key], { ...step, use: event.target.value, in: {} }));
+              }}>
               <option value="">Choose a {key === 'event' ? 'trigger kind' : 'node'}</option>
               {step.use && !node && <option disabled>{nodeName(step.use)}</option>}
               {catalog.filter(node => key !== 'event' || node.trigger).map(node => <option key={node.name}>{node.name}</option>)}
             </select>{step.use && <><p>{node?.doc}</p>
             <Messages items={fresh ? problems(report, '(inline)/' + key, 'use') : []} />
-            {Object.entries(ports).map(([name, port]) => <div className="port" key={name}>
-              <Field label={name} port={port} value={step.in?.[name]} catalog={catalog} path={['steps', key, 'in', name]} onSave={onSave} onManageSecrets={showSecrets} revision={revision} propose={propose} onChange={next => edit(set(draft, ['steps', key, 'in', name], next))} />
-              {key === 'run' && <select aria-label={'Event output for ' + name} value="" onChange={event => edit(set(draft, ['steps', key, 'in', name], '=event.' + event.target.value))}>
-                <option value="" disabled>Use event output</option>{Object.keys(event?.outputs || {}).map(name => <option key={name}>{name}</option>)}
-              </select>}
-              <Messages items={fresh ? problems(report, '(inline)/' + key, name) : []} />
-            </div>)}</>}
+            {Object.entries(ports).map(([name, port]) => {
+              const path = ['steps', key, 'in', name];
+              return <div className="port" key={step.use + ':' + name}>
+                <Field label={name} port={port} value={step.in?.[name]} catalog={catalog} path={path} onSave={onSave} onManageSecrets={showSecrets}
+                  revision={revision} propose={propose} drafts={drafts} onDraftChange={onDraftChange} onChange={next => edit(current => set(current, path, next))}>
+                  {key === 'run' && outputs.length > 0 && <select className="event-data-select quiet" aria-label={'Use event data for ' + name} value=""
+                    onChange={event => {
+                      const value = '=event.' + event.target.value;
+                      propose(current => ({ workflow: set(current, path, value), path }));
+                    }}>
+                    <option value="" disabled>Use event data ▾</option>{outputs.map(name => <option key={name}>{name}</option>)}
+                  </select>}
+                </Field>
+                <Messages items={fresh ? problems(report, '(inline)/' + key, name) : []} />
+              </div>;
+            })}</>}
           </section>;
         })}
       </div>
-      {reason && <p>{reason}</p>}
-    </form>
+      <footer className="row">
+        {hasInvalidDrafts ? <p className="notice problem" role="alert">{reason} <button type="button" className="quiet" onClick={() => {
+          submit(null); cancel(); clearDrafts();
+        }}>Discard draft edits</button></p> : reason && <p>{reason}</p>}
+        <button type="button" className="quiet" onClick={close}>Cancel</button>
+        <button className="primary" disabled={adding || !!reason || notice?.checking} title={reason || 'Add trigger'} type="submit">{adding ? 'Adding…' : 'Add trigger'}</button>
+      </footer>
+    </form>}
+    {groupTriggers(rows).map(group => <details className="list-group" key={group.key} open>
+      <summary className="group-heading"><span>{group.label}</span><span className="group-count">{group.rows.length}</span></summary>
+      <ul className="list-card item-list">{group.rows.map(triggerCard)}</ul>
+    </details>)}
   </section>;
 }

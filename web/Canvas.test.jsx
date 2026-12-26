@@ -4,7 +4,7 @@ import { act } from 'react';
 import { createPortal } from 'react-dom';
 import { afterEach, expect, it, vi } from 'vitest';
 import { getNodesBounds, getViewportForBounds, ReactFlow } from '@xyflow/react';
-import { Canvas, DiagnosticAction, Dialog, Field, NodeList, hasUnwiredOutputs, useProposal } from './Canvas';
+import { Canvas, DiagnosticAction, Dialog, Field, NodeList, hasUnwiredOutputs, useProposal, useReply } from './Canvas';
 import { NewSecretDialog } from './Secrets';
 import { Value } from './Value';
 import { call } from './client';
@@ -13,7 +13,7 @@ import { boundaryCardNodeId, boundaryCards, cardGeometry, content, emptyReport, 
 const getInternalNode = vi.hoisted(() => vi.fn());
 const setViewport = vi.hoisted(() => vi.fn());
 const nodeLookup = vi.hoisted(() => new Map());
-vi.mock('./client', () => ({ op: { fits: 'fits', check: 'check' }, call: vi.fn() }));
+vi.mock('./client', () => ({ op: { fits: 'fits', check: 'check', show: 'show' }, call: vi.fn() }));
 vi.mock('@xyflow/react', async importOriginal => ({
   ...await importOriginal(), useUpdateNodeInternals: () => () => {}, useReactFlow: () => ({ getInternalNode, setViewport, screenToFlowPosition: point => point }), useKeyPress: () => false,
   Handle: ({ id, style }) => <i data-handle={id} style={style} />,
@@ -75,9 +75,7 @@ function mount({ type, props }) {
       return tree;
     } finally { active = undefined; }
   };
-  render.runEffects = match => {
-    for (const { effect, deps } of state.effects) if (match(deps)) effect();
-  };
+  render.runEffects = match => state.effects.filter(({ deps }) => match(deps)).map(({ effect }) => effect());
   return render;
 }
 
@@ -289,6 +287,95 @@ it('reserves Enter for submit only in the run inputs form', () => {
   expect(blur).toHaveBeenCalledTimes(2);
 });
 
+it('pauses polling in hidden tabs, refreshes immediately on return and cleans up on unmount', async () => {
+  vi.stubGlobal('document', Object.assign(new EventTarget(), { hidden: true }));
+  const receive = vi.fn(), fail = vi.fn();
+  const render = mount({ type: () => useReply('poll', [], receive, fail, 500) });
+  const visibility = hidden => { document.hidden = hidden; document.dispatchEvent(new Event('visibilitychange')); };
+  const poll = async function* () { yield 'fresh'; };
+  call.mockImplementationOnce(poll).mockImplementationOnce(poll);
+  vi.useFakeTimers();
+  try {
+    render();
+    const [cleanup] = render.runEffects(deps => deps?.[0] === 'poll');
+    expect(call).not.toHaveBeenCalled();
+    visibility(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(receive).toHaveBeenCalledExactlyOnceWith('fresh');
+    visibility(true);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(call).toHaveBeenCalledOnce();
+    visibility(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(receive).toHaveBeenCalledTimes(2);
+    cleanup();
+    visibility(false);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(call).toHaveBeenCalledTimes(2);
+  } finally { vi.useRealTimers(); }
+});
+
+it('counts and collapses catalog groups, then opens matches for Enter', () => {
+  const add = vi.fn();
+  const render = mount(<NodeList catalog={[{ name: 'http.get' }, { name: 'http.post' }]} onAdd={add} />);
+  const group = () => byClass(render(), 'node-group');
+  const search = () => find(render(), el => el.type === 'input').props;
+  expect(group().type).toBe('details');
+  expect(byClass(group(), 'group-count').props.children).toBe(2);
+  group().props.onToggle({ currentTarget: { open: false } });
+  expect(group().props.open).toBe(false);
+  const enter = { key: 'Enter', nativeEvent: {}, preventDefault: vi.fn() };
+  search().onKeyDown(enter);
+  expect(add).not.toHaveBeenCalled();
+  search().onChange({ target: { value: 'post' } });
+  expect(group().props.open).toBe(true);
+  search().onKeyDown(enter);
+  expect(add).toHaveBeenCalledExactlyOnceWith('http.post');
+});
+
+it('clamps catalog details to the sidebar and clears errors between rows and on scroll', async () => {
+  const render = mount(<NodeList catalog={[{ name: 'tools.a' }, { name: 'tools.b', workflow: {},
+    inputs: { options: { kind: 'object', fields: { retries: { kind: 'number', optional: true, default: 0 } } } } }]} />);
+  render().props.ref.current = { getBoundingClientRect: () => ({ top: 100, height: 300 }) };
+  const entry = key => find(render(), el => el.key === key && el.props.className === 'node-entry').props;
+  const anchor = top => ({ currentTarget: { getBoundingClientRect: () => ({ top }) } });
+  entry('tools.a').onMouseEnter(anchor(370));
+  const detail = () => byClass(render(), 'node-detail');
+  detail().props.ref.current = { offsetHeight: 120 };
+  call.mockImplementationOnce(async function* () { throw new Error('Missing A'); });
+  const [cleanup] = render.runEffects(deps => deps?.[0] === 'show');
+  await vi.waitFor(() => expect(byClass(detail(), 'problem')?.props.children).toBe('Missing A'));
+  expect(detail().props.style['--detail-top']).toBe('180px');
+  cleanup();
+  entry('tools.b').onFocus(anchor(130));
+  expect(renderToStaticMarkup(detail())).toMatch(/tools.b.*Workflow.*Inputs.*sub-port.*retries.*type-number.*optional.*default 0/);
+  expect(byClass(detail(), 'problem')).toBeUndefined();
+  expect(detail().props.style['--detail-top']).toBe('30px');
+  byClass(render(), 'node-list').props.onScroll();
+  expect(detail()).toBeUndefined();
+});
+
+it('dismisses a stale catalog description and fetches the replacement workflow with the same name', async () => {
+  const catalog = [{ name: 'fetch', workflow: {}, doc: 'Version two' }];
+  const render = mount(<NodeList catalog={[{ name: 'fetch', workflow: {} }]} />);
+  const hover = tree => byClass(tree, 'node-entry').props.onMouseEnter({ currentTarget: {} });
+  const describe = async (draw, doc) => {
+    hover(draw());
+    draw();
+    call.mockImplementationOnce(async function* () { yield { name: 'fetch', doc }; });
+    const [cleanup] = render.runEffects(deps => deps?.[0] === 'show');
+    await vi.waitFor(() => expect(renderToStaticMarkup(byClass(draw(), 'node-detail'))).toContain(doc));
+    cleanup();
+  };
+  await describe(render, 'Old description');
+  const updated = () => render({ catalog });
+  updated();
+  render.runEffects(deps => deps?.[0] === catalog);
+  expect(byClass(updated(), 'node-detail')).toBeUndefined();
+  await describe(updated, 'Fresh description');
+  expect(call).toHaveBeenCalledTimes(2);
+});
+
 it('runs catalog nodes, opens local workflows, inspects plugin workflows and adds matching plugins', () => {
   const catalog = [{ name: 'mine', workflow: {}, version: '1' }, { name: 'tool.chat', workflow: {} }];
   const open = vi.fn(), inspect = vi.fn(), run = vi.fn(), add = vi.fn();
@@ -384,6 +471,415 @@ it('ignores non-string notes and inline descriptions on cards and in inspectors'
   for (const props of [{ readOnlyMode: 'plugin' }, { record: { workflow: flow, steps: {} } }]) {
     const tree = select(id, { workflow: flow, ...props })();
     expect(renderToStaticMarkup(byClass(tree, 'inspector'))).not.toMatch(/123|456/);
+  }
+});
+
+it('tables flat records with exact row and cell actions, bounded rows and lazy raw JSON', async () => {
+  const file = { $file: 'original', name: 'note.txt', size: 200 };
+  const rows = [{ amount: 0, paid: false, file, note: null }, ...Array.from({ length: 8 }, (_, i) => ({ amount: i, note: '' }))];
+  const toJSON = vi.fn(() => [...rows]);
+  Object.defineProperty(rows, 'toJSON', { value: toJSON });
+  const onUse = vi.fn(), writeText = vi.fn();
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  const render = mount(<Value value={rows} path={['read', 'items']} onUse={onUse} />);
+  const tree = render(), html = renderToStaticMarkup(tree);
+  expect(html).toMatch(/value-table.*val-idx">#.*amount.*paid.*file.*note.*is-num.*val-num">0.*is-false.*val-file.*note.txt.*val-null/);
+  expect(html).toContain('<td class="val-missing">—</td>');
+  expect(html).not.toContain('Use =read.items.1.paid');
+  expect(html).toContain('Show all 9');
+  const body = () => find(render(), el => el.type === 'tbody').props.children;
+  expect(body()).toHaveLength(8);
+  const event = { preventDefault() {}, stopPropagation() {} };
+  for (const [suffix, value] of [[[], rows[0]], [['file'], file], [['note'], null], [['amount'], 0], [['paid'], false]]) {
+    const path = ['read', 'items', 0, ...suffix];
+    const use = el => el.props?.title === 'Use =' + path.join('.');
+    const cell = find(tree, el => el.type === 'td' && find(el, use));
+    expect(cell.props.tabIndex).toBe(0);
+    find(cell, use).props.onClick(event);
+    expect(onUse).toHaveBeenLastCalledWith(path);
+    await find(cell, el => el.props?.title === 'Copy value').props.onClick(event);
+    expect(writeText).toHaveBeenLastCalledWith(JSON.stringify(value, null, 2));
+  }
+  byClass(tree, 'show-all').props.onClick();
+  expect(body()).toHaveLength(9);
+  expect(toJSON).not.toHaveBeenCalled();
+  button(render(), 'JSON').props.onClick();
+  const raw = render();
+  expect(toJSON).toHaveBeenCalledOnce();
+  expect(byClass(raw, 'value-json').props.children).toBe(JSON.stringify([...rows], null, 2));
+  button(raw, 'Structured').props.onClick();
+  expect(byClass(render(), 'value-table')).toBeDefined();
+});
+
+it('shows aligned fields without an object header, with nested previews and indexed non-table lists', () => {
+  const value = { text: 'hello', nested: { x: 5, y: true }, blank: '' };
+  const html = renderToStaticMarkup(<Value value={value} />);
+  expect(html).toMatch(/value-kv.*value-kv-row.*text.*value-text.*hello.*<details class="value-kv-nested" open=""><summary>.*nested.*value-brief">x: 5, y: true.*val-num.*val-muted/);
+  expect(html).not.toMatch(/Object ·|value-summary/);
+  expect(renderToStaticMarkup(<Value value={{}} />)).toContain('val-muted">{}</span>');
+  const list = renderToStaticMarkup(<Value value={[false, { score: 2 }]} />);
+  expect(list).toMatch(/value-key">0.*is-false.*value-key">1.*score: 2/);
+  expect(list).not.toContain('value-table');
+  expect(renderToStaticMarkup(<Value value={Array.from({ length: 2 }, () => ({ a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7 }))} />)).not.toContain('value-table');
+});
+
+it('opens top-level output tables, folds deeper values and shows empty collections as leaves', () => {
+  const value = { groups: [{ sum: 1 }, { sum: 2 }], json: { deeper: { n: 3 }, empty: [] }, blank: {} };
+  const html = renderToStaticMarkup(<Value value={value} path={['read']} onUse={vi.fn()} />);
+  expect(html.match(/<details class="value-kv-nested" open=""/g)).toHaveLength(2);
+  expect(html).toMatch(/groups.*value-table.*json.*<details class="value-kv-nested"><summary>.*deeper/);
+  expect(html.match(/<details/g)).toHaveLength(3);
+  expect(html).toContain('val-muted">[]</span>');
+  expect(html).toContain('val-muted">{}</span>');
+  expect(html).toContain('Use =read.json.empty');
+  for (const empty of [[], {}]) {
+    const leaf = renderToStaticMarkup(<Value value={empty} />);
+    expect(leaf).toContain('val-muted">' + JSON.stringify(empty) + '</span>');
+    expect(leaf).not.toContain('<details');
+  }
+});
+
+it('shows only the most recent clipboard feedback for the current result', async () => {
+  const first = Promise.withResolvers(), second = Promise.withResolvers();
+  const writeText = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise).mockResolvedValueOnce();
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  const render = mount(<Value value="old" />);
+  const copy = tree => find(tree, el => el.props?.title === 'Copy value').props.onClick({ preventDefault() {}, stopPropagation() {} });
+  const replaced = copy(render());
+  const current = () => render({ value: 'new' });
+  current();
+  first.resolve();
+  await replaced;
+  expect(renderToStaticMarkup(current())).not.toContain('Copied');
+  const older = copy(current());
+  await copy(current());
+  second.reject(new Error('Stale error'));
+  await older;
+  expect(renderToStaticMarkup(current())).toContain('Copied');
+  expect(renderToStaticMarkup(current())).not.toContain('Stale error');
+  expect(renderToStaticMarkup(render())).not.toContain('Copied');
+});
+
+function objectEditor(value, props = {}) {
+  const change = vi.fn(next => { value = typeof next === 'function' ? next(value) : next; });
+  const render = mount(<Field port={{ kind: 'object' }} path={['steps', 'read', 'in', 'options']} onChange={change} {...props} />);
+  const draw = () => render({ value });
+  const control = label => find(draw(), el => el.props?.['aria-label'] === label)?.props;
+  const row = key => mount(find(draw(), el => el.type === Field && el.props.path.at(-1) === key));
+  const input = key => find(row(key)(), el => el.props?.['aria-label'] === 'Value for ' + key).props;
+  const edit = (key, value) => {
+    const target = { value, setCustomValidity: vi.fn() };
+    const field = input(key);
+    field.onChange({ target });
+    field.onBlur?.({ target });
+    return target;
+  };
+  const name = (from, value, key = 'Enter') => {
+    const label = from === null ? 'New field name' : 'Field name ' + from;
+    const target = { value, setCustomValidity: vi.fn() };
+    const event = { target, currentTarget: target, key, preventDefault: vi.fn(), stopPropagation: vi.fn() };
+    control(label).onChange(event);
+    if (key === 'blur') control(label).onBlur(event);
+    else control(label).onKeyDown(event);
+    return event;
+  };
+  return { draw, change, control, input, edit, name, row, get value() { return value; }, runEffects: render.runEffects };
+}
+
+it('adds and renames object keys safely, rejects blank or duplicate names and cancels with Escape', () => {
+  const editor = objectEditor(undefined);
+  const { draw, control, name } = editor;
+  button(draw(), '+ Add field').props.onClick();
+  expect(name(null, ' ').target.setCustomValidity).toHaveBeenCalledWith('Enter a field name.');
+  expect(button(draw(), 'JSON').props.disabled).toBe(true);
+  expect(editor.change).not.toHaveBeenCalled();
+  const enter = name(null, 'first');
+  expect(enter.preventDefault).toHaveBeenCalledOnce();
+  expect(enter.stopPropagation).toHaveBeenCalledOnce();
+  expect(editor.value).toEqual({ first: '' });
+  button(draw(), '+ Add field').props.onClick();
+  expect(name(null, 'first').target.setCustomValidity).toHaveBeenCalledWith('Field already exists.');
+  name(null, 'second', 'blur');
+  name('first', 'second');
+  expect(control('Field name second').disabled).toBe(true);
+  name('first', 'second', 'Escape');
+  expect(control('Field name first').value).toBe('first');
+  name('first', '__proto__', 'blur');
+  expect(Object.keys(editor.value)).toEqual(['__proto__', 'second']);
+  expect(editor.value.__proto__).toBe('');
+  expect(control('Type for __proto__').value).toBe('text');
+  button(draw(), '+ Add field').props.onClick();
+  name(null, 'cancelled', 'Escape');
+  expect(control('New field name')).toBeUndefined();
+  expect(Object.keys(editor.value)).toHaveLength(2);
+});
+
+it('keeps explicit row types, locks structure for invalid numbers and JSON, and never removes a blank draft', () => {
+  const editor = objectEditor({ a: '10', b: 1, c: false, d: null, e: [], f: {} });
+  const { draw, control, input, edit } = editor;
+  expect(Object.keys(editor.value).map(key => control('Type for ' + key).value)).toEqual(['text', 'num', 'bool', 'json', 'json', 'json']);
+  const changeType = value => control('Type for a').onChange({ target: { value } });
+  edit('a', 'false');
+  expect(editor.value.a).toBe('false');
+  changeType('num');
+  expect(editor.value.a).toBe(0);
+  expect(input('a').type).toBe('number');
+  expect(edit('a', '').setCustomValidity).toHaveBeenCalledWith('Enter a number.');
+  expect(editor.value.a).toBe(0);
+  expect(button(draw(), 'JSON').props.disabled).toBe(true);
+  for (const label of ['Remove field a', 'Type for b', 'Field name c']) expect(control(label).disabled).toBe(true);
+  edit('a', '1.5');
+  expect(editor.value.a).toBe(1.5);
+  expect(button(draw(), 'JSON').props.disabled).toBe(false);
+  changeType('bool');
+  expect(editor.value.a).toBe(false);
+  edit('a', 'true');
+  expect(editor.value.a).toBe(true);
+  changeType('json');
+  expect(editor.value.a).toBeNull();
+  for (const invalid of ['', '{']) {
+    edit('a', invalid);
+    expect(editor.value.a).toBeNull();
+    expect(button(draw(), 'JSON').props.disabled).toBe(true);
+  }
+  edit('a', '"text"');
+  expect(editor.value.a).toBe('text');
+  expect(control('Type for a').value).toBe('json');
+  editor.name('a', 'new');
+  expect(control('Type for new').value).toBe('json');
+  expect(input('new').value).toBe('"text"');
+  control('Type for new').onChange({ target: { value: 'text' } });
+  expect(editor.value.new).toBe('text');
+  expect(control('Type for new').value).toBe('text');
+});
+
+it('keeps structural actions available while typing valid keys and values and converts the just-blurred value', () => {
+  const editor = objectEditor({ limit: 'old', title: 'start', wired: '=read.body' });
+  const { draw, control } = editor;
+  const enabled = () => {
+    for (const label of ['JSON', '+ Add field', 'Clear']) expect(button(draw(), label).props.disabled).toBeFalsy();
+    for (const label of ['Field name title', 'Type for limit', 'Remove field limit']) expect(control(label).disabled).toBeFalsy();
+  };
+  const target = { value: '800', setCustomValidity: vi.fn() };
+  const input = editor.input('limit');
+  input.onChange({ target });
+  enabled();
+  const select = control('Type for limit');
+  input.onBlur({ target });
+  select.onChange({ target: { value: 'num' } });
+  expect(editor.value.limit).toBe(800);
+  control('Type for limit').onChange({ target: { value: 'text' } });
+  expect(editor.value.limit).toBe('800');
+  for (const value of [true, false]) {
+    editor.edit('limit', String(value));
+    control('Type for limit').onChange({ target: { value: 'bool' } });
+    expect(editor.value.limit).toBe(value);
+    control('Type for limit').onChange({ target: { value: 'text' } });
+    expect(editor.value.limit).toBe(String(value));
+  }
+  target.value = 'renamed';
+  control('Field name limit').onChange({ target });
+  enabled();
+  control('Field name limit').onBlur({ target });
+  expect(editor.value.renamed).toBe('false');
+  button(draw(), 'JSON').props.onClick();
+  target.value = '{"limit":1}';
+  control('JSON value').onChange({ target });
+  expect(button(draw(), 'Fields').props.disabled).toBe(false);
+  control('JSON value').onBlur({ target });
+  button(draw(), 'Fields').props.onClick();
+  expect(editor.value).toEqual({ limit: 1 });
+});
+
+it('locks object actions for invalid shared drafts only, including linked Clear', () => {
+  const path = ['steps', 'read', 'in', 'options', 'limit'];
+  for (const error of ['', 'Enter a number.']) {
+    const drafts = { [handle(path)]: { path, error, text: error ? '' : '22', controlKind: 'kv-num', shape: 'number' } };
+    const { draw, control } = objectEditor({ limit: 1, wired: '=source.text' }, { drafts, onDraftChange: vi.fn() });
+    for (const label of ['JSON', '+ Add field', 'Clear']) expect(!!button(draw(), label).props.disabled).toBe(!!error);
+    expect(!!find(draw(), el => el.props?.title === (error ? 'Finish or clear active edits first' : 'Clear input')).props.disabled).toBe(!!error);
+    expect(!!control('Type for limit').disabled).toBe(!!error);
+    expect(!!control('Field name wired').disabled).toBe(!!error);
+  }
+});
+
+it('keeps non-round-trippable keys in JSON and multiline strings in a two-row textarea', () => {
+  for (const key of ['', '  ', 'a\nb']) {
+    const value = { [key]: 'ok' }, { draw, control } = objectEditor(value);
+    expect(button(draw(), 'Fields')).toBeUndefined();
+    expect(JSON.parse(control('JSON value').value)).toEqual(value);
+  }
+  const editor = objectEditor({ note: '==line 1\nline 2' });
+  const textarea = find(editor.row('note')(), el => el.type === 'textarea');
+  expect(textarea.props).toMatchObject({ rows: 2, value: '=line 1\nline 2' });
+  const blur = vi.fn();
+  textarea.props.onKeyDown({ key: 'Enter', currentTarget: { tagName: 'TEXTAREA', blur } });
+  expect(blur).not.toHaveBeenCalled();
+  editor.edit('note', '=line 1\nline 2\nline 3');
+  expect(editor.value.note).toBe('==line 1\nline 2\nline 3');
+});
+
+it('follows undo and edits from another view while retaining JSON for its own scalar commits', () => {
+  const editor = objectEditor({ key: 'hello' });
+  const type = () => editor.control('Type for key');
+  type().onChange({ target: { value: 'num' } });
+  expect(type().value).toBe('num');
+  editor.change({ key: 'hello' });
+  expect(type().value).toBe('text');
+  expect(editor.input('key').value).toBe('hello');
+  type().onChange({ target: { value: 'json' } });
+  editor.edit('key', '42');
+  expect(type().value).toBe('json');
+  editor.change({ key: 3 });
+  expect(type().value).toBe('num');
+  editor.change({ key: true });
+  expect(type().value).toBe('bool');
+});
+
+it('escapes object defaults exactly once in expressions and never offers connections in literal defaults', () => {
+  const fallback = { body: '=a.text', nested: ['==b.text', { value: '=c.text' }], limit: 1 };
+  const port = { kind: 'object', default: fallback };
+  const editor = objectEditor(undefined, { port });
+  expect(editor.input('body').value).toBe('=a.text');
+  expect(byClass(editor.draw(), 'linked')).toBeUndefined();
+  editor.edit('limit', '2');
+  editor.edit('limit', '3');
+  expect(editor.value).toEqual({ body: '==a.text', nested: ['===b.text', { value: '==c.text' }], limit: 3 });
+  const raw = objectEditor(undefined, { port });
+  button(raw.draw(), 'JSON').props.onClick();
+  expect(JSON.parse(raw.control('JSON value').value)).toEqual({ ...editor.value, limit: 1 });
+  expect(byClass(objectEditor(fallback, { port }).draw(), 'linked')).toBeDefined();
+  const connectHere = vi.fn();
+  const literal = objectEditor(undefined, { port, connectHere, references: false });
+  literal.edit('limit', '4');
+  expect(literal.value).toEqual({ ...fallback, limit: 4 });
+  expect(connectHere).not.toHaveBeenCalled();
+});
+
+it('materializes outer list defaults once and preserves explicit bindings, box expressions and literal inputs', () => {
+  const fallback = [{ label: '=a.text', limit: 1 }];
+  const item = { kind: 'object' };
+  const port = { kind: 'list', item, default: fallback };
+  for (const [references, value, expected] of [[true, undefined, '==a.text'], [false, undefined, '=a.text'], [true, fallback, '=a.text']]) {
+    const change = vi.fn();
+    const list = mount(<Field port={port} path={['steps', 'read', 'in', 'rows']} value={value} references={references} onChange={change} />)();
+    const row = mount(find(list, el => el.type === Field))();
+    expect(!!byClass(row, 'linked')).toBe(value === fallback);
+    const limit = mount(find(row, el => el.type === Field && el.props.path.at(-1) === 'limit'))();
+    const input = find(limit, el => el.type === 'input').props;
+    const target = { value: '2', setCustomValidity() {} };
+    input.onChange({ target });
+    input.onBlur({ target });
+    expect(change.mock.lastCall[0](value)).toEqual([{ label: expected, limit: 2 }]);
+  }
+  const box = { use: { steps: { a: { use: 'fetch' } }, outputs: { data: '=a.body' } }, in: { page: '=inputs.page' } };
+  const typed = { kind: 'object', fields: { action: { kind: 'node' }, label: { kind: 'text' } }, default: { action: box, label: '=literal' } };
+  const tree = mount(<Field port={typed} onChange={vi.fn()} />)();
+  const action = find(tree, el => el.props?.label === 'action').props.value;
+  expect(action).toEqual({ ...box, in: { page: '==inputs.page' } });
+  expect(action.use.outputs.data).toBe('=a.body');
+  expect(find(tree, el => el.props?.label === 'label').props.value).toBe('==literal');
+  expect(fallback[0].label).toBe('=a.text');
+});
+
+it.each(['catalog', 'checked description'])('preserves an inline workflow inside a named default box when editing or wiring its sibling via the %s', async source => {
+  const path = ['steps', 'read', 'in', 'action'], target = [...path, 'in', 'over'];
+  const use = { inputs: { item: 'text', prefix: 'text' }, outputs: { result: '=inputs.item' } };
+  const action = { use, in: { prefix: '=inputs.prefix' } };
+  const port = { kind: 'node', default: { use: 'map', in: { over: ['x'], do: action } } };
+  const inputs = { over: 'list of T', do: { kind: 'node', type: 'node(T) gives U' } };
+  const catalog = [{ name: 'retry', inputs: { action: port } }, { name: 'map', inputs: source === 'catalog' ? inputs : {} }];
+  const descriptions = source === 'catalog' ? {} : { [JSON.stringify(path)]: { inputs } };
+  const change = vi.fn();
+  const field = mount(<Field port={port} path={path} catalog={catalog} descriptions={descriptions} onChange={change} />)();
+  find(field, el => el.type === Field && el.props.label === 'over').props.onChange(['updated']);
+  const expected = { use, in: { prefix: '==inputs.prefix' } };
+  expect(change.mock.lastCall[0](undefined)).toEqual({ use: 'map', in: { over: ['updated'], do: expected } });
+
+  const flow = { inputs: { pages: 'list of text' }, steps: { read: { use: 'retry' } } };
+  const edit = vi.fn(), from = ['inputs', 'pages'];
+  const render = select(handle(['steps', 'read']), { workflow: flow, catalog, onEdit: edit });
+  await check(render, { ...emptyReport, nodes: descriptions });
+  call.mockImplementationOnce(async function* () { yield { ...emptyReport, references: [{ path: target, from }] }; });
+  await drawing(render()).onConnect({ sourceHandle: handle(from), targetHandle: handle(target) });
+  const wired = edit.mock.lastCall[0](flow).steps.read.in.action;
+  expect(wired.in).toEqual({ over: '=inputs.pages', do: expected });
+  expect(wired.in.do.use.outputs.result).toBe('=inputs.item');
+  expect(action.in.prefix).toBe('=inputs.prefix');
+});
+
+it('switches object modes without writing, preserves stored literals and moves sockets to the active controls', () => {
+  const socket = vi.fn(), refreshSockets = vi.fn();
+  const editor = objectEditor({ title: '==literal', nested: { text: '==inside' } }, { socket, refreshSockets });
+  const { draw, input, edit, change } = editor;
+  const path = ['steps', 'read', 'in', 'options'];
+  expect(input('title').value).toBe('=literal');
+  expect(input('nested').value).toBe('{"text":"==inside"}');
+  expect(socket).toHaveBeenCalledWith(path, { kind: 'object' }, false, expect.anything());
+  expect(socket).toHaveBeenCalledWith([...path, 'title'], {}, true, expect.objectContaining({ value: '==literal' }));
+  button(draw(), 'JSON').props.onClick();
+  socket.mockClear();
+  const raw = find(draw(), el => el.type === 'textarea').props;
+  expect(JSON.parse(raw.value)).toEqual(editor.value);
+  expect(socket).toHaveBeenCalledExactlyOnceWith(path, { kind: 'object' }, true, expect.anything());
+  editor.runEffects(deps => deps?.[0] === false && deps.length === 2);
+  expect(refreshSockets).toHaveBeenCalledOnce();
+  const target = { value: '{', setCustomValidity: vi.fn() };
+  raw.onChange({ target });
+  raw.onBlur({ target });
+  expect(button(draw(), 'Fields').props.disabled).toBe(true);
+  target.value = raw.value;
+  raw.onChange({ target });
+  raw.onBlur({ target });
+  button(draw(), 'Fields').props.onClick();
+  expect(change).not.toHaveBeenCalled();
+  edit('title', '=updated');
+  expect(editor.value.title).toBe('==updated');
+  const plain = objectEditor({ title: '=read.body' }, { references: false });
+  expect(plain.input('title').value).toBe('=read.body');
+  plain.edit('title', '=text');
+  expect(plain.value.title).toBe('=text');
+});
+
+it('restores detached object drafts and keeps their paths locked until resolved', () => {
+  const path = ['steps', 'read', 'in', 'options'], at = [...path, 'timeout'];
+  const onDraftChange = vi.fn(), connectHere = vi.fn(() => <button type="button">Connect here</button>);
+  const props = { draftPrefix: handle(['steps', 'box']), onDraftChange, connectHere };
+  const id = parts => props.draftPrefix + ':' + handle(parts);
+  const key = { controlKind: 'kv-key', path, from: 'timeout', text: ' ', error: 'Enter a field name.', detached: true };
+  const editor = objectEditor({ timeout: 3 }, { ...props, drafts: { [id(path)]: key } });
+  expect(editor.control('Field name timeout').value).toBe(' ');
+  editor.runEffects(deps => deps?.[1] === id(path));
+  expect(onDraftChange).toHaveBeenCalledWith(id(path), { ...key, detached: false });
+  expect(button(editor.draw(), 'JSON').props.disabled).toBe(true);
+  expect(connectHere).not.toHaveBeenCalled();
+  editor.name('timeout', ' ', 'Escape');
+  expect(onDraftChange).toHaveBeenLastCalledWith(id(path), null);
+  const draft = { controlKind: 'kv-json', shape: 'json', path: at, text: '[', error: 'Incomplete', detached: true };
+  const row = objectEditor({ timeout: 3 }, { ...props, drafts: { [id(at)]: draft } });
+  expect(row.control('Type for timeout').value).toBe('json');
+  expect(row.input('timeout').value).toBe('[');
+  expect(row.control('Remove field timeout').disabled).toBe(true);
+  expect(button(row.draw(), 'JSON').props.disabled).toBe(true);
+  const clean = objectEditor({ timeout: 3 }, props);
+  expect(button(clean.draw(), 'Connect here')).toBeDefined();
+  expect(connectHere).toHaveBeenCalledWith(at);
+});
+
+it('clears a linked value without deleting its key and distinguishes removing the last key from clearing the object', () => {
+  const editor = objectEditor({ source: '=read.body' });
+  const { draw, control } = editor;
+  const linked = byClass(draw(), 'linked');
+  expect(renderToStaticMarkup(linked)).toContain('read.body');
+  button(linked, 'Clear').props.onClick();
+  expect(editor.value).toEqual({ source: '' });
+  control('Remove field source').onClick();
+  expect(editor.value).toEqual({});
+  button(draw(), 'Clear').props.onClick();
+  expect(editor.value).toBeUndefined();
+  for (const [value, props] of [['=read.body'], [null], [[]], [{ $file: 'id' }], [{}, { closed: true }],
+    [{}, { onChange: undefined }], [{}, { port: { kind: 'object', fields: { name: 'text' } } }]]) {
+    expect(button(objectEditor(value, props).draw(), 'Fields')).toBeUndefined();
   }
 });
 
@@ -494,6 +990,100 @@ it('shows current live and recorded boundary values while keeping defaults and p
   expect(html('inputs', edited)).toContain('>100</span>');
   expect(html('outputs', edited)).toContain('>0</span>');
   expect(html('outputs', edited)).not.toMatch(/← budget|800/);
+});
+
+it('disconnects direct open object keys to empty text and retains normal deletion for typed and deeper paths', async () => {
+  const from = ['inputs', 'page'], path = ['steps', 'read', 'in', 'options'];
+  const flow = { ...workflow, steps: { read: { use: 'read', in: { options: { title: '=inputs.page', nested: { body: '=inputs.page' } } } } } };
+  for (const [port, suffix, expected] of [
+    [{ kind: 'object' }, ['title'], { title: '', nested: { body: '=inputs.page' } }],
+    [{ kind: 'object', fields: { title: 'text' } }, ['title'], { nested: { body: '=inputs.page' } }],
+    [{ kind: 'object' }, ['nested', 'body'], { title: '=inputs.page', nested: {} }],
+  ]) {
+    const edit = vi.fn(), target = [...path, ...suffix];
+    const render = select(handle(['steps', 'read']), { workflow: flow, onEdit: edit });
+    await check(render, { ...emptyReport, nodes: { '["steps","read"]': { inputs: { options: port } } }, references: [{ path: target, from }] });
+    drawing(render()).onEdgeClick(null, { id: handle(target) });
+    button(render(), 'Delete connection').props.onClick();
+    const update = edit.mock.lastCall[0];
+    expect(update(flow).steps.read.in.options).toEqual(expected);
+    const changed = { ...flow, steps: { read: { use: 'read', in: { options: { title: 'edited' } } } } };
+    expect(update(changed)).toBe(changed);
+  }
+});
+
+it('preserves disconnected open object keys inside boxes, declared fields and lists, but deletes list items', async () => {
+  const object = { kind: 'object' }, values = { title: '=inputs.page' };
+  const catalog = [
+    { name: 'retry', inputs: { do: { kind: 'node' }, rows: { kind: 'list', item: object }, config: { kind: 'object', fields: { values: object } },
+      labels: { kind: 'list', item: { kind: 'text' } } } },
+    { name: 'text.template', inputs: { values: object } },
+  ];
+  const inputs = { do: { use: 'text.template', in: { values } }, rows: [values], config: { values }, labels: ['=inputs.page', 'keep'] };
+  const flow = { ...workflow, steps: { read: { use: 'retry', in: inputs } } };
+  const cleared = { title: '' };
+  for (const [suffix, expected] of [
+    [['do', 'in', 'values', 'title'], { use: 'text.template', in: { values: cleared } }],
+    [['rows', '0', 'title'], [cleared]],
+    [['config', 'values', 'title'], { values: cleared }],
+    [['labels', '0'], ['keep']],
+  ]) {
+    const edit = vi.fn(), path = ['steps', 'read', 'in', ...suffix];
+    const render = select(handle(['steps', 'read']), { workflow: flow, onEdit: edit, catalog });
+    await check(render, { ...emptyReport, references: [{ path, from: ['inputs', 'page'] }] });
+    drawing(render()).onEdgeClick(null, { id: handle(path) });
+    button(render(), 'Delete connection').props.onClick();
+    expect(edit.mock.lastCall[0](flow).steps.read.in).toEqual({ ...inputs, [suffix[0]]: expected });
+  }
+});
+
+it('blocks overlapping targets and pending wires when an invalid draft appears before or during checking', async () => {
+  const path = ['steps', 'read', 'in', 'options'], key = [...path, 'limit'], sibling = [...path, 'other'];
+  const pendingSource = ['inputs', 'page'], onEdit = vi.fn(), onConnected = vi.fn();
+  const draftPrefix = handle(['steps', 'box']);
+  const draft = (at, error, prefix = draftPrefix) => ({ [prefix + ':' + handle(at)]: { path: at, error } });
+  const flow = { ...workflow, steps: { read: { use: 'read', in: { options: { limit: 1, other: 2 } } } } };
+  const render = select(handle(['steps', 'read']), { workflow: flow, onEdit, onConnected, pendingSource, draftPrefix,
+    catalog: [{ name: 'read', inputs: { options: { kind: 'object' } } }] });
+  inspector(render()).props.data.toggle();
+  const connect = drawing(render()).onConnect;
+  const edge = at => ({ sourceHandle: handle(pendingSource), targetHandle: handle(at) });
+  const invalid = draft(key, 'Enter a number.');
+  const tree = render({ drafts: invalid });
+  const panel = mount(inspector(tree))();
+  expect(byClass(panel, 'connect-pending').props.disabled).toBe(true);
+  const options = mount(find(panel, el => el.type === Field && el.props.label === 'options'))();
+  const rowConnect = at => byClass(find(options, el => el.props?.['data-port'] === handle(at)), 'connect-pending').props;
+  expect(rowConnect(key).disabled).toBe(true);
+  expect(rowConnect(sibling).disabled).toBe(false);
+  inspector(tree).props.data.choose({});
+  const step = stepCard(render({ drafts: invalid }), 'read');
+  const field = mount(find(step, el => el.type === Field && el.props.label === 'options'))();
+  const socket = at => find(field, el => el.props?.type === 'target' && el.props?.id === handle(at)).props;
+  expect(socket(path).isConnectable).toBe(false);
+  expect(socket(key).isConnectable).toBe(false);
+  expect(socket(sibling).isConnectable).toBe(true);
+  await connect(edge(path));
+  await connect(edge(key));
+  render({ drafts: draft(path, 'Bad JSON') });
+  await connect(edge(key));
+  expect(call).not.toHaveBeenCalled();
+  const deferred = Promise.withResolvers();
+  call.mockImplementationOnce(async function* () { yield deferred.promise; });
+  render({ drafts: draft(key, '') });
+  const pending = connect(edge(key));
+  expect(call).toHaveBeenCalledOnce();
+  render({ drafts: invalid });
+  const reply = { ...emptyReport, references: [{ from: pendingSource, path: key }] };
+  deferred.resolve(reply);
+  await pending;
+  expect(onEdit).not.toHaveBeenCalled();
+  expect(onConnected).not.toHaveBeenCalled();
+  render({ drafts: { ...draft(sibling, 'Invalid sibling'), ...draft(path, 'Other workflow', handle(['steps', 'other'])) } });
+  call.mockImplementationOnce(async function* () { yield reply; });
+  await connect(edge(key));
+  expect(onEdit.mock.lastCall[0](flow).steps.read.in.options).toEqual({ limit: '=inputs.page', other: 2 });
+  expect(onConnected).toHaveBeenCalledOnce();
 });
 
 it('removes stale wires and protects edited literals from a delayed connection delete', async () => {
@@ -793,6 +1383,43 @@ it('leaves vertical arrows to a scrolling inspector while horizontal arrows stil
   expect(inspector(render()).props.data.name).toBe('send');
 });
 
+it.each(['expose', 'drop'])('protects a defaulted object against %s before checking and at commit', async action => {
+  const edit = vi.fn(), path = ['steps', 'send', 'in', 'options'], child = [...path, 'limit'];
+  const drafts = { [handle(child)]: { path: child, error: 'Enter a number.' } };
+  const port = { kind: 'object', default: { limit: 2 } };
+  const flow = { ...workflow, steps: { ...workflow.steps, send: { use: 'send' } } };
+  const render = select(handle(['steps', 'send']), { onEdit: edit, workflow: flow,
+    catalog: [...catalog, { name: 'send', inputs: { options: port } }] });
+  await check(render);
+  call.mockClear();
+  const tree = render(), source = ['read', 'body'];
+  const expose = inspector(tree).props.data.exposePort;
+  const fromHandle = { type: 'source', nodeId: handle(['steps', 'read']), id: handle(source) };
+  tree.props.ref.current.contains = () => true;
+  getInternalNode.mockReturnValue({ internals: { handleBounds: { source: [fromHandle] } } });
+  document.elementFromPoint = () => ({ matches: () => false, closest: selector => selector === '.react-flow__node' && {
+    getAttribute: () => handle(['steps', 'send']),
+  } });
+  const start = () => action === 'expose' ? expose({ type: 'target', path, port })
+    : drawing(tree).onConnectEnd({ type: 'pointerup', clientX: 100, clientY: 80 }, { fromHandle });
+  render({ drafts });
+  await start();
+  expect(call).not.toHaveBeenCalled();
+  expect(byClass(render({ drafts }), 'notice').props.children).toBe('Finish or clear active edits first');
+  const reply = { ...emptyReport, references: [{ path, from: action === 'drop' ? source : ['inputs', 'options'] }] };
+  const delayed = Promise.withResolvers(), started = Promise.withResolvers();
+  if (action === 'drop') call.mockImplementationOnce(async function* () { yield reply; });
+  call.mockImplementationOnce(async function* () { started.resolve(); yield delayed.promise; });
+  render({ drafts: {} });
+  const pending = start();
+  await started.promise;
+  render({ drafts });
+  delayed.resolve(reply);
+  await pending;
+  expect(edit).not.toHaveBeenCalled();
+  expect(byClass(render({ drafts }), 'notice').props.children).toBe('Finish or clear active edits first');
+});
+
 it('probes all unfilled ports on a card drop, commits a single match and offers a choice for multiple matches', async () => {
   const edit = vi.fn(), source = ['read', 'body'];
   const flow = { ...workflow, steps: { ...workflow.steps, send: { use: 'send', in: { keep: false } } } };
@@ -868,6 +1495,15 @@ it('probes all unfilled ports on a card drop, commits a single match and offers 
   expect(picker()).toBeUndefined();
   await onto(handle(['steps', 'send']));
   key('Tab');
+  expect(picker()).toBeUndefined();
+  await onto(handle(['steps', 'send']));
+  const choice = picker().props.children[0].props.onClick;
+  const path = ['steps', 'send', 'in', 'first'];
+  render({ drafts: { [handle(path)]: { path, error: 'Invalid value' } } });
+  call.mockClear();
+  await choice();
+  expect(call).not.toHaveBeenCalled();
+  expect(byClass(render(), 'notice').props.children).toBe('Finish or clear active edits first');
   expect(picker()).toBeUndefined();
   await onto(handle(['steps', 'send']));
   picker().props.onBlur({ currentTarget: { contains: () => false }, relatedTarget: null });
@@ -1097,7 +1733,7 @@ it('keeps step results in a single editor and filters recorded values to the sel
   const editor = select(id, { workflow: { ...workflow, outputs: {} }, onEdit: vi.fn(), onRunPart: vi.fn(), stepRun: { step: 'read', record } })();
   const result = renderToStaticMarkup(find(editor, el => el.props?.inspector));
   expect(result).toMatch(/Run to here.*Returned.*hello.*Received.*Give this back/);
-  expect(result).toMatch(/<h3 tabindex="-1">Step Result.*value-summary.*value-scalar.*hello.*<details class="step-result-received"><summary>Received<\/summary>.*<h4>Inputs/);
+  expect(result).toMatch(/<h3 tabindex="-1">Step Result.*value-kv.*value-scalar.*hello.*<details class="step-result-received"><summary>Received<\/summary>.*<h4>Inputs/);
   expect(find(editor, el => el.props?.className === 'inspector step-result')).toBeUndefined();
   const run = select(boundaryCardNodeId('inputs', 'in2'), { record })();
   const html = renderToStaticMarkup(find(run, el => el.type === 'aside'));
@@ -1107,6 +1743,25 @@ it('keeps step results in a single editor and filters recorded values to the sel
   const details = renderToStaticMarkup(find(plugin, el => el.type === 'aside'));
   expect(details).toMatch(/Read a page.*Outputs.*body/);
   expect(details).not.toContain('Delete step');
+});
+
+it('puts recorded returns first, opening received values only for failures without output', () => {
+  const onFrom = vi.fn(), onCall = vi.fn();
+  const result = (state, outputs) => {
+    const read = { state, workflow: {}, inputs: { url: 'home' }, outputs, steps: { fetch: { node: 'http.get', state: 'done' } } };
+    return byClass(select(handle(['steps', 'read']), { record: { workflow, steps: { read } }, onFrom, onCall })(), 'inspector');
+  };
+  const tree = result('done', { body: 'hello' });
+  const html = renderToStaticMarkup(tree);
+  expect(html).toMatch(/inspector-head.*read.*step-result-meta.*done.*duration.*Run from here.*Returned.*hello.*Received.*home.*fetch · http.get/);
+  expect(html).not.toContain('Call fetch');
+  button(tree, 'Run from here').props.onClick();
+  byClass(tree, 'call').props.onClick();
+  expect(onFrom).toHaveBeenCalledWith('read');
+  expect(onCall).toHaveBeenCalledWith(['read', 'fetch']);
+  for (const [state, outputs, open] of [['done', undefined, false], ['failed', { body: false }, false], ['failed', {}, true], ['failed', undefined, true]]) {
+    expect(byClass(result(state, outputs), 'step-result-received').props.open).toBe(open);
+  }
 });
 
 it('shows live run answers, controls, nested calls and a last-step fallback in the editor', () => {
@@ -1142,6 +1797,17 @@ it('shows live run answers, controls, nested calls and a last-step fallback in t
   expect(retry).toHaveBeenCalledOnce();
   const staleStep = { ...record, state: 'stopped', steps: { read: { state: 'running' } } };
   expect(button(result({ ...stepRun, record: staleStep }), 'Stop run')).toBeUndefined();
+});
+
+it('shows a removed live result without failure, retry, stop or open actions', () => {
+  const stepRun = { id: 'gone', removed: true, step: 'read', record: null };
+  const render = select(handle(['steps', 'read']), { stepRun, onEdit: vi.fn(), onOpenRun: vi.fn(), onRetryFollow: vi.fn(), onStopLiveRun: vi.fn() });
+  for (const extra of [{}, { error: 'Old error', followError: 'Old failure', record: { workflow, state: 'waiting' } }]) {
+    const panel = byClass(render({ stepRun: { ...stepRun, ...extra } }), 'step-result');
+    expect(byClass(panel, 'removed').props.children).toBe('removed');
+    expect(byClass(panel, 'empty-outputs').props.children).toBe('This run was removed.');
+    expect(renderToStaticMarkup(panel)).not.toMatch(/failed|problem|Retry|Stop run|Open full run|Running up to|Old error|Old failure/);
+  }
 });
 
 it('labels a failed upstream step when the requested target never ran and respects an active field', () => {
@@ -1377,6 +2043,7 @@ it('restores a blank list item on blur while a sibling has an invalid draft', ()
   const value = [{}, { b: 2 }, { c: 3 }], change = vi.fn(), reportValidity = vi.fn();
   const tree = mount(<Field port={port} value={value} onChange={change} />)();
   const first = mount(find(tree, el => el.type === Field));
+  button(first(), 'JSON').props.onClick();
   const entry = () => find(first(), el => el.type === 'textarea').props;
   const target = { value: '', setCustomValidity: vi.fn() };
   const erase = () => { entry().onChange({ target }); entry().onBlur({ target }); };

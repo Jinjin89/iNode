@@ -5,18 +5,24 @@ import { beforeEach, expect, it, vi } from 'vitest';
 const mockState = { rows: [], search: [], reply: null, inspect: null, activeDraft: null, nodesCalls: 0 };
 
 vi.mock('./Canvas', () => ({
+  owner: () => mockState.dialog,
+  useShortcuts: (keys, own) => { mockState.keys = keys; mockState.own = own; },
   Dialog: ({ children }) => <div data-dialog="">{children}</div>,
   Field: ({ value }) => <span data-secret="">{value}</span>,
   useReply: (operation, _args, receive) => {
+    if (operation === 'secret list' && receive !== mockState.receiveNames) {
+      mockState.receiveNames = receive;
+      receive(mockState.list());
+    }
     if (operation === 'plugins' && mockState.rows.length) receive(mockState.rows);
     if (operation === 'search' && mockState.search.length) receive(mockState.search);
     if (operation === 'plugins inspect' && mockState.reply) receive(mockState.reply);
   },
 }));
 vi.mock('./client', () => ({
-  op: { plugins: 'plugins', search: 'search', 'plugins inspect': 'plugins inspect', add: 'add', remove: 'remove', nodes: 'nodes', 'secret list': 'secret list', 'secret create': 'secret create', 'secret set': 'secret set' },
+  op: { plugins: 'plugins', search: 'search', 'plugins inspect': 'plugins inspect', add: 'add', remove: 'remove', nodes: 'nodes', 'secret list': 'secret list', 'secret create': 'secret create', 'secret set': 'secret set', 'secret remove': 'secret remove' },
   call: (operation, ...args) => (async function* () {
-    if (operation === 'secret list') yield mockState.list();
+    if (operation === 'secret remove' || operation === 'remove') mockState.remove(operation, ...args);
     if (operation === 'secret create' || operation === 'secret set') {
       yield null;
       mockState.store(operation, ...args);
@@ -41,15 +47,21 @@ vi.mock('react', async () => {
       return [slots[index], next => { slots[index] = typeof next === 'function' ? next(slots[index]) : next; }];
     },
     useRef: initial => mockState.slots[mockState.slot++] ??= { current: initial },
-    useCallback: fn => fn,
-    useEffect: () => {},
+    useCallback: (fn, deps) => {
+      const index = mockState.slot++, prev = mockState.slots[index];
+      if (!prev || deps.some((dep, i) => dep !== prev.deps[i])) mockState.slots[index] = { fn, deps };
+      return mockState.slots[index].fn;
+    },
+    useEffect: fn => mockState.effects?.push(fn),
   };
 });
 
 import { PluginDetails, PluginInspection, Plugins, inspectSourceWith, pluginChangeHandler } from './Plugins';
 import { NewSecretDialog, Secrets } from './Secrets';
 
-function renderPlugins(props) {
+function renderPlugins(props = {}) {
+  props = { sources: [], catalog: [], pending: [], changed: {}, perform: action => action(), ...props };
+  mockState.slot = 0;
   Plugins(props);
   mockState.slot = 0;
   return Plugins(props);
@@ -68,7 +80,13 @@ function findElement(node, predicate) {
   return findElement(node.props?.children, predicate);
 }
 
+const button = (tree, label) => findElement(tree, el => el.type === 'button' && el.props.children === label)?.props;
+
 beforeEach(() => {
+  mockState.dialog = null;
+  mockState.effects = null;
+  mockState.remove = vi.fn();
+  mockState.receiveNames = null;
   mockState.rows = [];
   mockState.reloadError = null;
   mockState.search = [];
@@ -84,16 +102,125 @@ beforeEach(() => {
 
 it('uses source labels supplied by the backend and reads naturally without adapters', () => {
   const render = sources => renderToStaticMarkup(<Plugins sources={sources} pending={[]} catalog={[]} changed={{}} />);
-  expect(render([])).toContain('Enter a folder or a git URL to see what it will do before installing.');
-  expect(render(['Example source', 'Another source'])).toContain('Enter a folder or a git URL, or another source (Example source, Another source) to see what it will do before installing.');
+  expect(render([])).toContain('Add nodes from a folder or git URL.');
+  expect(render(['Example source', 'Another source'])).toContain('Add nodes from a folder or git URL, or Example source, Another source.');
 });
 
-it('offers starter plugins before manual entry when nothing is installed', () => {
+it('opens Available by default with no installed plugins and keeps manual entry in a dialog', () => {
   mockState.search = [{ name: 'openai', source: 'starter:openai', origin: 'starter' }];
-  const html = renderToStaticMarkup(renderPlugins({ sources: [], catalog: [], pending: [], changed: {} }));
-  expect(html).toContain('Choose a plugin below');
-  expect(html).toMatch(/Available plugins.*openai.*Starter.*>Add<.*Add a plugin/);
-  expect(html).toContain('aria-label="Plugin source" placeholder="Folder path, git URL, or starter:openai"');
+  const html = renderToStaticMarkup(renderPlugins());
+  expect(html).toContain('+ Add plugin');
+  expect(html).toMatch(/<details [^>]*open="">.*Available.*openai.*Starter.*starter:openai.*>Add</);
+  expect(html).not.toMatch(/<form|<table|Plugin source|>Installed</);
+});
+
+it('puts problems first, keeps installed permissions collapsed and confirms removal', async () => {
+  mockState.rows = [
+    { name: 'ok', state: 'running', source: 'local', version: '2', doc: 'Healthy', accesses: ['Read files'], process: ['python3', 'run.py'], env: { TOKEN: 'api_key' } },
+    { name: 'broken', state: 'installed', error: 'Cannot load' },
+    { name: 'boot', state: 'starting' },
+    { name: 'gone', state: 'missing' },
+    { name: 'down', state: 'unavailable' },
+  ];
+  const ask = vi.fn(), setLog = vi.fn();
+  const tree = renderPlugins({ ask, setLog, log: 'Installation complete', changed: { ok: 'version' },
+    catalog: [{ name: 'ok.echo' }, { name: 'okay.other' }] });
+  const html = renderToStaticMarkup(tree);
+  expect(html).toMatch(/Installed.*group-count">5<.*broken.*Cannot load.*gone.*down.*>ok<.*>boot</);
+  expect(mockState.rows[0].name).toBe('ok');
+  expect(html).toContain('class="state failed">missing');
+  expect(html).toContain('class="state failed">unavailable');
+  expect(html).toContain('class="state running">starting');
+  expect(html).toContain('class="state done">running');
+  expect(html).toMatch(/1 node<.*Healthy.*Changed since confirmation: version.*chip-list.*ok.echo/);
+  expect(html).not.toContain('okay.other');
+  expect(html).toMatch(/<details class="item-details"><summary>Accesses &amp; program<\/summary><small>Source: local.*Read files.*Program: python3 run.py.*TOKEN from secret api_key/);
+  expect(html).toContain('Installation complete');
+  button(tree, 'Dismiss').onClick({ preventDefault() {} });
+  expect(setLog).toHaveBeenCalledWith('');
+  button(tree, 'Remove').onClick();
+  expect(mockState.remove).not.toHaveBeenCalled();
+  expect(ask).toHaveBeenCalledWith('Remove plugin?', expect.stringContaining('broken'), 'Remove plugin', expect.any(Function));
+  await ask.mock.calls[0][3]();
+  expect(mockState.remove).toHaveBeenCalledWith('remove', 'broken');
+});
+
+it('opens Available during search and clears the filter on Escape outside dialogs', () => {
+  mockState.rows = [{ name: 'ok', state: 'installed' }];
+  const group = () => findElement(renderPlugins(), el => el.props?.className?.includes('available-plugins'));
+  const available = group();
+  expect(available.props.open).toBe(false);
+  const summary = findElement(available, el => el.type === 'summary');
+  expect(summary).toBeTruthy();
+  expect(findElement(summary, el => el.type === 'input')).toBeNull();
+  const input = findElement(available, el => el.props?.['aria-label'] === 'Search available plugins');
+  const details = { open: false };
+  input.props.ref.current = {
+    closest: selector => selector === 'details' ? details : null,
+    focus: vi.fn(() => expect(details.open).toBe(true)),
+  };
+  mockState.keys.find();
+  expect(input.props.ref.current.focus).toHaveBeenCalledOnce();
+  input.props.onChange({ target: { value: ' ' } });
+  expect(group().props.open).toBe(true);
+  input.props.onChange({ target: { value: 'openai' } });
+  expect(group().props.open).toBe(true);
+  expect(mockState.own({ isComposing: true })).toBe(false);
+  mockState.dialog = {};
+  expect(mockState.own({})).toBe(false);
+  mockState.dialog = null;
+  mockState.keys.close();
+  expect(group().props.open).toBe(false);
+});
+
+function sourceDialog() {
+  const ask = vi.fn(), setDraft = vi.fn();
+  const render = () => renderPlugins({ ask, setDraft });
+  const dialog = () => findElement(render(), el => el.props?.label === 'Add plugin');
+  const submit = () => findElement(dialog(), el => el.type === 'form').props.onSubmit({ preventDefault() {} });
+  button(render(), '+ Add plugin').onClick();
+  const input = findElement(dialog(), el => el.props?.['aria-label'] === 'Plugin source');
+  expect(input.props).toMatchObject({ autoFocus: true, required: true, placeholder: 'Folder path, git URL, or starter:openai' });
+  input.props.onChange({ target: { value: 'local' } });
+  return { ask, setDraft, dialog, submit };
+}
+
+it('keeps source errors in the dialog and hands a successful retry to expanded confirmation', async () => {
+  mockState.inspect = vi.fn().mockRejectedValueOnce(new Error('Bad source')).mockResolvedValue({ name: 'api', source: 'local', accesses: ['Send requests'] });
+  const { ask, setDraft, dialog, submit } = sourceDialog();
+  await submit();
+  expect(renderToStaticMarkup(dialog())).toContain('role="alert">Bad source');
+  expect(ask).not.toHaveBeenCalled();
+  await submit();
+  expect(mockState.inspect).toHaveBeenLastCalledWith('local');
+  expect(dialog()).toBeNull();
+  expect(setDraft).not.toHaveBeenCalled();
+  expect(ask).toHaveBeenCalledOnce();
+  const details = renderToStaticMarkup(ask.mock.calls[0][1]);
+  expect(details).toContain('Send requests');
+  expect(details).not.toContain('<details');
+});
+
+it('hands editable sources straight to inspection', async () => {
+  const input = { source: 'local', kind: 'command' };
+  mockState.inspect = () => ({ preparation: { input, editable: [{ name: 'env' }] } });
+  const { ask, setDraft, dialog, submit } = sourceDialog();
+  await submit();
+  expect(dialog()).toBeNull();
+  expect(setDraft).toHaveBeenCalledExactlyOnceWith(input);
+  expect(ask).not.toHaveBeenCalled();
+});
+
+it('discards an inspection that returns after Cancel', async () => {
+  const result = Promise.withResolvers();
+  mockState.inspect = () => result.promise;
+  const { ask, dialog, submit } = sourceDialog();
+  const pending = submit();
+  button(dialog(), 'Cancel').onClick();
+  result.resolve({ name: 'api', source: 'local' });
+  await pending;
+  expect(dialog()).toBeNull();
+  expect(ask).not.toHaveBeenCalled();
 });
 
 it('renders standalone plugin details and the editable inspection dialog', () => {
@@ -109,9 +236,11 @@ it('renders standalone plugin details and the editable inspection dialog', () =>
   expect(dialog).toContain('Install plugin?');
   expect(dialog).toContain('value="TOKEN"');
   expect(dialog).toContain('Manage secrets');
+  expect(dialog).toContain('Calls API');
+  expect(dialog).not.toContain('item-details');
 });
 
-it('passes { source } on Add again so Inspection displays merged bound and unbound env rows', async () => {
+it('passes { source } on Reinstall so Inspection displays merged bound and unbound env rows', async () => {
   const inspected = {
     name: 'multi',
     version: '1.0.0',
@@ -127,9 +256,7 @@ it('passes { source } on Add again so Inspection displays merged bound and unbou
   const setDraft = vi.fn();
   const perform = action => action();
   const tree = renderPlugins({ sources: ['OpenAPI'], catalog: [], setCatalog: () => {}, perform, pending: [], ask: () => {}, fail: () => {}, log: '', setLog: () => {}, changed: {}, setChanged: () => {}, draft: null, setDraft, showSecrets: () => {} });
-  const addAgain = findElement(tree, el => el.type === 'button' && el.props?.children === 'Add again');
-  expect(addAgain).toBeTruthy();
-  await addAgain.props.onClick();
+  await button(tree, 'Reinstall').onClick();
   expect(setDraft).toHaveBeenCalledWith({ source: 'multi' });
 
   mockState.reply = inspected;
@@ -156,9 +283,8 @@ it('renders available plugins from op.search, inspects starter plugins on Add, a
   const ask = vi.fn();
   const perform = action => action();
   const tree = renderPlugins({ sources: ['OpenAPI'], catalog: [], setCatalog: () => {}, perform, pending: [], ask, fail: () => {}, log: '', setLog: () => {}, changed: {}, setChanged: () => {}, draft: null, setDraft: () => {}, showSecrets: () => {} });
-  const addBtn = findElement(tree, el => el.type === 'button' && el.props?.children === 'Add');
-  expect(addBtn).toBeTruthy();
-  await addBtn.props.onClick();
+  expect(renderToStaticMarkup(tree)).toMatch(/helper.*Local.*Local helper.*item-meta.*helper.*>Reinstall</);
+  await button(tree, 'Add').onClick();
   expect(ask).toHaveBeenCalledTimes(1);
   const confirmHtml = renderToStaticMarkup(ask.mock.calls[0][1]);
   expect(confirmHtml).toContain('Setup: python3 -m pip install openai');
@@ -166,7 +292,7 @@ it('renders available plugins from op.search, inspects starter plugins on Add, a
   mockState.reply = inspected;
   mockState.activeDraft = { source: 'starter:openai' };
   const html = renderToStaticMarkup(<Plugins sources={['OpenAPI']} catalog={[]} setCatalog={() => {}} perform={perform} pending={[]} ask={ask} fail={() => {}} log="" setLog={() => {}} changed={{}} setChanged={() => {}} draft={{ source: 'starter:openai' }} setDraft={() => {}} showSecrets={() => {}} />);
-  expect(html).toContain('Available plugins');
+  expect(html).toContain('>Available<');
   expect(html).toContain('Filter available plugins…');
   expect(html).toContain('Setup: python3 -m pip install openai');
 });
@@ -179,8 +305,7 @@ it('routes catalog updates after plugin install through onCatalogChanged instead
   const ask = vi.fn();
   const perform = action => action();
   const tree = renderPlugins({ sources: [], catalog: [], onCatalogChanged, perform, pending: [], ask, fail: () => {}, log: '', setLog: () => {}, changed: {}, setChanged: () => {}, draft: null, setDraft: () => {}, showSecrets: () => {} });
-  const addBtn = findElement(tree, el => el.type === 'button' && el.props?.children === 'Add');
-  await addBtn.props.onClick();
+  await button(tree, 'Add').onClick();
   const confirmAction = ask.mock.calls[0][3];
   await confirmAction();
   expect(onCatalogChanged).toHaveBeenCalledWith(true);
@@ -230,16 +355,16 @@ it('threads revision into Inspection secret Field so CLI secret additions refres
   expect(secretField.props.revision).toBe('rev-42');
 });
 
-function secretDialog(existingNames) {
+function secretDialog(existingNames, initialName = '') {
   const onCreated = vi.fn(), onClose = vi.fn();
   const render = () => {
     mockState.slot = 0;
-    return NewSecretDialog({ existingNames, onCreated, onClose });
+    return NewSecretDialog({ existingNames, initialName, onCreated, onClose });
   };
   const form = () => findElement(render(), el => el.type === 'form').props;
   const input = label => findElement(render(), el => el.props?.['aria-label'] === label).props;
   const event = { preventDefault: vi.fn(), stopPropagation: vi.fn() };
-  input('Secret name').onChange({ target: { value: 'token' } });
+  if (!initialName) input('Secret name').onChange({ target: { value: 'token' } });
   input('Secret value').onChange({ target: { value: 'example' } });
   return { render, input, submit: () => form().onSubmit(event), event, onCreated, onClose };
 }
@@ -309,6 +434,85 @@ it('discards a conflict confirmation if the secret name changes', async () => {
   expect(mockState.store).toHaveBeenLastCalledWith('secret create', 'other', 'example');
 });
 
+it('prefills only the name, focuses the password and still requires a second submit to replace', async () => {
+  const { input, submit, onCreated } = secretDialog(['api'], 'api');
+  expect(input('Secret name')).toMatchObject({ autoFocus: false, value: 'api' });
+  expect(input('Secret value')).toMatchObject({ autoFocus: true, type: 'password' });
+  await submit();
+  expect(mockState.store).not.toHaveBeenCalled();
+  await submit();
+  expect(mockState.store).toHaveBeenCalledExactlyOnceWith('secret set', 'api', 'example');
+  expect(onCreated).toHaveBeenCalledWith('api');
+});
+
+function secretsScreen() {
+  const ask = vi.fn(), perform = vi.fn(action => action());
+  const render = (props = {}) => {
+    mockState.slot = 0;
+    mockState.effects = [];
+    const tree = Secrets({ ask, perform, pending: [], ...props });
+    mockState.effects.forEach(fn => fn());
+    mockState.effects = null;
+    return tree;
+  };
+  const dialog = props => findElement(render(props), el => el.type === NewSecretDialog)?.props;
+  render();
+  return { ask, perform, render, dialog };
+}
+
+it('offers the same dialog from both empty-state actions and refreshes the list on creation', () => {
+  mockState.list.mockReturnValue([]);
+  const { render, dialog } = secretsScreen();
+  const html = renderToStaticMarkup(render());
+  expect(html).toContain('empty-state');
+  expect(html).not.toMatch(/<form|<table/);
+  button(render(), 'Store a secret').onClick();
+  expect(dialog()).toMatchObject({ initialName: '', existingNames: [] });
+  dialog().onClose();
+  expect(dialog()).toBeUndefined();
+  button(render(), '+ Store secret').onClick();
+  mockState.list.mockReturnValue(['token']);
+  const opened = dialog();
+  opened.onCreated('token');
+  opened.onClose();
+  render();
+  expect(mockState.list).toHaveBeenCalledTimes(2);
+  const stored = renderToStaticMarkup(render());
+  expect(stored).toContain('<section class="list-group"><div class="group-heading"><span>Stored secrets</span><span class="group-count">1</span></div><ul class="list-card item-list">');
+  expect(stored).toMatch(/token.*Replace….*Remove/);
+});
+
+it('prefills a replacement by name and opens missing-secret presets only once per ID', () => {
+  const { render, dialog } = secretsScreen();
+  button(render(), 'Replace…').onClick();
+  expect(dialog()).toMatchObject({ initialName: 'token', existingNames: ['token'] });
+  dialog().onClose();
+  const preset = { presetName: 'other', presetId: 1 };
+  render(preset);
+  const opened = dialog(preset);
+  expect(opened.initialName).toBe('other');
+  opened.onClose();
+  expect(dialog(preset)).toBeUndefined();
+  render({ ...preset, presetId: 2 });
+  expect(dialog().initialName).toBe('other');
+});
+
+it('confirms secret removal by name, disables busy actions and reloads names', async () => {
+  const { render, ask, perform } = secretsScreen();
+  button(render(), 'Remove').onClick();
+  expect(ask).toHaveBeenCalledWith('Remove secret?', expect.stringContaining('“token”'), 'Remove secret', expect.any(Function));
+  expect(mockState.remove).not.toHaveBeenCalled();
+  const busy = render({ pending: ['secret:token'] });
+  expect(button(busy, 'Working…').disabled).toBe(true);
+  expect(button(busy, 'Replace…').disabled).toBe(true);
+  mockState.list.mockReturnValue([]);
+  await ask.mock.calls[0][3]();
+  expect(perform).toHaveBeenCalledWith(expect.any(Function), 'secret:token');
+  expect(mockState.remove).toHaveBeenCalledExactlyOnceWith('secret remove', 'token');
+  render();
+  expect(renderToStaticMarkup(render())).toContain('empty-state');
+});
+
 it('keeps the newest plugin confirmation and ignores late confirmations, drafts and errors', async () => {
   const old = [Promise.withResolvers(), Promise.withResolvers(), Promise.withResolvers()];
   const plugin = { name: 'new', source: 'new' };
@@ -321,7 +525,7 @@ it('keeps the newest plugin confirmation and ignores late confirmations, drafts 
   expect(new Set(keys).size).toBe(4);
   expect(keys.every(key => key.startsWith('plugin inspect:'))).toBe(true);
   const html = renderToStaticMarkup(<Plugins sources={[]} pending={keys.slice(0, 1)} catalog={[]} changed={{}} />);
-  expect(html).toMatch(/disabled=""[^>]*>Inspecting…/);
+  expect(html).toMatch(/disabled=""[^>]*>\+ Add plugin/);
   old[0].resolve({ name: 'old', source: 'old' });
   old[1].resolve({ preparation: { editable: [{}], input: { source: 'old' } } });
   old[2].reject(new Error('stale inspection'));
@@ -333,47 +537,6 @@ it('keeps the newest plugin confirmation and ignores late confirmations, drafts 
   expect(install).toHaveBeenCalledExactlyOnceWith('new', plugin);
 });
 
-function secretsScreen() {
-  const ask = vi.fn();
-  const render = () => {
-    mockState.slot = 0;
-    return Secrets({ ask, perform: action => action(), pending: [] });
-  };
-  const input = label => findElement(render(), el => el.props?.['aria-label'] === label).props;
-  const submit = () => findElement(render(), el => el.type === 'form').props.onSubmit({ preventDefault() {} });
-  input('Secret name').onChange({ target: { value: 'token' } });
-  input('Secret value').onChange({ target: { value: 'example' } });
-  return { ask, input, submit };
-}
-
-it('creates on the Secrets screen and asks before updating a known name', async () => {
-  const { ask, input, submit } = secretsScreen();
-  await submit();
-  expect(mockState.store).toHaveBeenCalledExactlyOnceWith('secret create', 'token', 'example');
-  expect(input('Secret value').value).toBe('');
-  expect(ask).not.toHaveBeenCalled();
-  input('Secret value').onChange({ target: { value: 'replacement' } });
-  await submit();
-  expect(mockState.store).toHaveBeenCalledOnce();
-  expect(ask).toHaveBeenCalledExactlyOnceWith('Replace secret?', expect.stringContaining('“token”'), 'Replace secret', expect.any(Function));
-  await ask.mock.calls[0][3]();
-  expect(mockState.store).toHaveBeenLastCalledWith('secret set', 'token', 'replacement');
-  expect(input('Secret value').value).toBe('');
-});
-
-it('refreshes the Secrets list on a concurrent creation and waits for explicit replacement', async () => {
-  mockState.store.mockImplementationOnce(() => { throw new Error('secret "token" already exists'); });
-  const { ask, input, submit } = secretsScreen();
-  await submit();
-  expect(mockState.store).toHaveBeenCalledExactlyOnceWith('secret create', 'token', 'example');
-  expect(mockState.list).toHaveBeenCalledBefore(ask);
-  expect(ask).toHaveBeenCalledExactlyOnceWith('Replace secret?', expect.stringContaining('“token”'), 'Replace secret', expect.any(Function));
-  expect(input('Secret value').value).toBe('example');
-  await ask.mock.calls[0][3]();
-  expect(mockState.store).toHaveBeenLastCalledWith('secret set', 'token', 'example');
-  expect(input('Secret value').value).toBe('');
-});
-
 it.each([false, true])('drops plugin inspection if another confirmation is open (editable %s)', async editable => {
   const reply = Promise.withResolvers();
   mockState.inspect = () => reply.promise;
@@ -381,7 +544,7 @@ it.each([false, true])('drops plugin inspection if another confirmation is open 
   let blocked = false;
   const ask = vi.fn(), setDraft = vi.fn();
   const tree = renderPlugins({ sources: [], pending: [], catalog: [], ask, setDraft, perform: action => action(), canConfirm: () => !blocked });
-  const pending = findElement(tree, el => el.props?.children === 'Add').props.onClick();
+  const pending = button(tree, 'Add').onClick();
   blocked = true;
   reply.resolve({ name: 'api', source: 'api', preparation: editable ? { editable: [{}], input: { source: 'api' } } : undefined });
   await pending;

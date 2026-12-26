@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { cleanupRunIds, escapeLiteralFallback, groupRunsByDate, groupRunsByWorkflow, groupTriggers, isMissingRunError, isPendingTriggerRun, isTerminalRun, portAt, renameObjectKey, runCounts, shortRunTime, tableColumns } from './model';
 import { activeReferences, brief, describe as describeNode, inputs as stepInputs, orderStepInputs, shortSource, validInlineWorkflow, valueAt, wiredSubInputs } from './model';
 import { cardDropOptions, diagnosticSecretName, draftTarget, escapeStepLiterals, removeOrPromoteBoundaryCard, splice, upstreamScope } from './model';
 import { exposedOutputName, firstMissingRequiredInput, problemTarget, referenceTarget } from './model';
@@ -992,6 +993,310 @@ describe('running and values', () => {
     expect(filterRuns(triggered, '', '', 'clock')).toEqual(triggered.slice(0, 2));
     expect(filterRuns(triggered, 'tiny', 'done', 'clock')).toEqual([triggered[1]]);
     expect(filterRuns(triggered, '', '', 'missing')).toEqual([]);
+  });
+});
+
+describe('run history', () => {
+  const now = new Date(2026, 11, 26, 0, 15);
+  const today = new Date(2026, 11, 26, 0, 5).toISOString();
+  const yesterday = new Date(2026, 11, 25, 23, 59).toISOString();
+  const cutoff = now.getTime() - 7 * 24 * 60 * 60 * 1000;
+  const old = new Date(cutoff - 1).toISOString();
+  const run = (id: string, state: string, fields: Partial<Run> = {}): Run =>
+    ({ id, state, node: 'daily', inputs: {}, outputs: {}, ...fields });
+  const done = run('done', 'done', { created: today, unsaved: true });
+  const failed = run('failed', 'failed', { created: yesterday, started: today, trigger: 'clock' });
+  const interrupted = run('partial', 'interrupted', { started: old, step: 'parse' });
+  const running = run('live', 'running', { created: old, unsaved: true, node: 'other' });
+  const waiting = run('queued', 'waiting', { trigger: 'clock', created: old, step: 'read' });
+  const runs = [done, failed, interrupted, running, waiting];
+
+  it('matches the grouped state counts while retaining exact filters and backend order', () => {
+    expect(runCounts(runs)).toEqual({ all: 5, active: 2, failed: 2, done: 1 });
+    expect(runCounts([])).toEqual({ all: 0, active: 0, failed: 0, done: 0 });
+    expect(filterRuns(runs, '', 'active')).toEqual([running, waiting]);
+    expect(filterRuns(runs, '', 'failed')).toEqual([failed, interrupted]);
+    expect(filterRuns(runs, 'daily', 'failed', 'clock')).toEqual([failed]);
+    expect(filterRuns(runs, 'daily', 'active', 'clock')).toEqual([waiting]);
+    for (const row of [done, interrupted, running, waiting]) expect(filterRuns(runs, '', row.state)).toEqual([row]);
+    expect(runs.filter(isTerminalRun)).toEqual([done, failed, interrupted]);
+    expect(runs.filter(isPendingTriggerRun)).toEqual([waiting]);
+    expect(isPendingTriggerRun({ ...waiting, started: today })).toBe(false);
+    expect(isPendingTriggerRun({ ...waiting, trigger: '' })).toBe(false);
+  });
+
+  it('pins active runs and groups by local creation date with a start-time fallback', () => {
+    const missing = run('no-date', 'done'), started = run('started', 'done', { started: yesterday });
+    expect(groupRunsByDate([done, failed, started, interrupted, running, waiting, missing], now)).toEqual([
+      { key: 'active', label: 'Active', runs: [running, waiting] },
+      { key: 'today', label: 'Today', runs: [done] },
+      { key: 'yesterday', label: 'Yesterday', runs: [failed, started] },
+      { key: 'earlier', label: 'Earlier', collapsed: true, runs: [interrupted, missing] },
+    ]);
+    expect(groupRunsByDate([done], now)).toEqual([{ key: 'today', label: 'Today', runs: [done] }]);
+    expect(groupRunsByDate([], now)).toEqual([]);
+  });
+
+  it('keeps workflow groups in latest-run order with the unsaved group last', () => {
+    const draft = run('draft', 'running', { node: 'Unsaved workflow', unsaved: true });
+    const oldDraft = { ...draft, id: 'old', state: 'done' };
+    expect(groupRunsByWorkflow([draft, failed, running, interrupted, oldDraft])).toEqual([
+      { key: 'daily', label: 'daily', latestState: 'failed', runs: [failed, interrupted] },
+      { key: 'other', label: 'other', latestState: 'running', runs: [running] },
+      { key: 'Unsaved workflow', label: 'Unsaved workflow', latestState: 'running', runs: [draft, oldDraft] },
+    ]);
+    expect(groupRunsByWorkflow([])).toEqual([]);
+  });
+
+  it('cleans up only identified terminal runs, using a strict seven-day cutoff', () => {
+    const rows = [...runs, run('exact', 'done', { created: new Date(cutoff).toISOString(), started: old }),
+      run('older', 'failed', { created: old }), run('no-date', 'done'), run('invalid', 'done', { created: 'invalid' }),
+      run('unknown', 'other', { unsaved: true, created: old }), run('', 'done', { unsaved: true, created: old }),
+      { ...interrupted, id: undefined }];
+    expect(cleanupRunIds(rows, 'unsaved', [], now)).toEqual(['done', 'partial']);
+    expect(cleanupRunIds(rows, 'older7d', [], now)).toEqual(['partial', 'older']);
+    expect(cleanupRunIds(rows, 'filtered', [waiting, failed, running, ...rows.slice(-3)], now)).toEqual(['failed']);
+    expect(cleanupRunIds(rows, 'filtered', [], now)).toEqual([]);
+  });
+
+  it('formats local times across midnight and year boundaries', () => {
+    expect(shortRunTime(today, now)).toBe('00:05');
+    expect(shortRunTime(yesterday, now)).toBe('Yesterday 23:59');
+    expect(shortRunTime(new Date(2026, 11, 20).toISOString(), now)).toBe('Dec 20');
+    expect(shortRunTime(new Date(2025, 0, 3).toISOString(), now)).toBe('2025-01-03');
+    expect(shortRunTime(new Date(2025, 11, 31, 8, 4).toISOString(), new Date(2026, 0, 1))).toBe('Yesterday 08:04');
+    expect(shortRunTime(undefined, now)).toBe('');
+    expect(shortRunTime('invalid', now)).toBe('');
+  });
+
+  it('recognizes missing runs by the quoted run id and ignores unrelated errors', () => {
+    const message = 'run "gone" not found: file does not exist';
+    expect(isMissingRunError(message)).toBe(true);
+    expect(isMissingRunError('follow: ' + message, 'gone')).toBe(true);
+    expect(isMissingRunError('follow: ' + message)).toBe(false);
+    expect(isMissingRunError(message, 'other')).toBe(false);
+    expect(isMissingRunError('run "a\\"b" not found', 'a"b')).toBe(true);
+    for (const error of [undefined, 'network error', 'run "gone" NOT FOUND', 'open /not found/gone.json: permission denied']) {
+      expect(isMissingRunError(error)).toBe(false);
+      expect(isMissingRunError(error, 'gone')).toBe(false);
+    }
+    expect(isMissingRunError('run "gone" not founded')).toBe(false);
+  });
+});
+
+it('puts trigger errors first regardless of switch state and omits empty groups', () => {
+  const off = { name: 'paused', state: 'off', waiting: 2 };
+  const on = { name: 'clock', state: 'on', waiting: 0 };
+  const badOn = { ...on, name: 'bad-clock', error: 'missing' };
+  const badOff = { ...off, name: 'broken', error: 'invalid' };
+  expect(groupTriggers([off, badOn, on, badOff])).toEqual([
+    { key: 'error', label: 'Errors', rows: [badOn, badOff] },
+    { key: 'on', label: 'On', rows: [on] },
+    { key: 'off', label: 'Off', rows: [off] },
+  ]);
+  expect(groupTriggers([on])).toEqual([{ key: 'on', label: 'On', rows: [on] }]);
+  expect(groupTriggers([])).toEqual([]);
+});
+
+describe('structured values', () => {
+  it('uses first-seen own columns for two or more flat records with missing and file cells', () => {
+    const file = { $file: 'sha256:abc', name: 'input.txt', size: 100 };
+    const rows = [{ b: 0, a: 'x'.repeat(120), c: false }, { c: null, d: file, e: undefined, ['__proto__']: '' }];
+    expect(tableColumns(rows)).toEqual(['b', 'a', 'c', 'd', 'e', '__proto__']);
+    expect(tableColumns([{}, { one: 'ok' }])).toEqual(['one']);
+    expect(tableColumns([...rows, { seventh: true }])).toBeNull();
+    expect(tableColumns([file, file])).toBeNull();
+  });
+
+  it('rejects empty, mixed, nested, long and multiline tables', () => {
+    for (const value of [null, {}, [], [{ a: 1 }], [{}, {}], [{ a: 1 }, false], [[], []], [{ a: 1 }, null]]) {
+      expect(tableColumns(value)).toBeNull();
+    }
+    for (const cell of [{ child: 1 }, ['x'], 'one\ntwo', 'x'.repeat(121)]) {
+      expect(tableColumns([{ a: 1 }, { a: cell }])).toBeNull();
+    }
+  });
+
+  it('renames and edits special keys in place in the key order without inheriting object properties', () => {
+    const original = { first: 1, middle: { value: 2 }, last: 3 };
+    const renamed = renameObjectKey(original, 'middle', '__proto__');
+    expect(Object.keys(renamed)).toEqual(['first', '__proto__', 'last']);
+    expect(Object.getPrototypeOf(renamed)).toBe(Object.prototype);
+    expect(renamed.__proto__).toBe(original.middle);
+    expect(renameObjectKey(renamed, '__proto__', 'middle')).toEqual(original);
+    expect(renameObjectKey(original, 'middle', 'last')).toEqual(original);
+    expect(renameObjectKey(original, 'constructor', 'new')).toEqual(original);
+    const edited = set(renamed, ['__proto__', 'value'], 4);
+    expect(edited.__proto__.value).toBe(4);
+    expect(renamed.__proto__.value).toBe(2);
+    expect(Object.getPrototypeOf(edited)).toBe(Object.prototype);
+    expect(set(edited, ['__proto__'], undefined)).toEqual({ first: 1, last: 3 });
+    const added = set({}, ['__proto__'], (old: any) => old ?? 'new');
+    expect(Object.hasOwn(added, '__proto__')).toBe(true);
+    expect(added.__proto__).toBe('new');
+  });
+
+  it('escapes literal fallback data recursively while keeping files and special keys intact', () => {
+    const file = { $file: 'sha256:abc', name: '=name' };
+    const data = { ['__proto__']: '=a.text', rows: [file, '==', { use: { outputs: { x: '=data' } } }, null, false, 0, 'abc'] };
+    const escaped = escapeLiteralFallback(data);
+    expect(escaped).toEqual({ ['__proto__']: '==a.text', rows: [file, '===', { use: { outputs: { x: '==data' } } }, null, false, 0, 'abc'] });
+    expect(escaped.rows[0]).toBe(file);
+    expect(Object.getPrototypeOf(escaped)).toBe(Object.prototype);
+    expect(data.__proto__).toBe('=a.text');
+  });
+
+  it('escapes sibling defaults only once when wiring an open object', () => {
+    const workflow = { steps: { sink: { use: 'show' } } };
+    const path = ['steps', 'sink', 'in', 'data'];
+    const port = { type: 'object', kind: 'object', default: { keep: '=a.text', rows: [{ note: '==literal' }] } };
+    const first = connectAt(workflow, ['src', 'out'], [...path, 'first'], port);
+    const second = connectAt(first, ['src', 'next'], [...path, 'second'], port);
+    expect(valueAt(second, path)).toEqual({ keep: '==a.text', rows: [{ note: '===literal' }], first: '=src.out', second: '=src.next' });
+    expect(port.default).toEqual({ keep: '=a.text', rows: [{ note: '==literal' }] });
+  });
+
+  it('escapes list item defaults once when wiring a sibling field', () => {
+    const rows = [{ label: '=a.text', limit: 1 }];
+    const port = { type: 'list of object', kind: 'list', default: rows,
+      item: { type: 'object', kind: 'object', fields: { label: 'text', limit: 'number' } } };
+    expect(escapeLiteralFallback(rows, port)).toEqual([{ label: '==a.text', limit: 1 }]);
+    const path = ['steps', 'sink', 'in', 'rows'];
+    const wired = connectAt({ steps: { sink: { use: 'show' } } }, ['src', 'count'], [...path, '0', 'limit'], port);
+    expect(valueAt(wired, path)).toEqual([{ label: '==a.text', limit: '=src.count' }]);
+    expect(rows).toEqual([{ label: '=a.text', limit: 1 }]);
+  });
+
+  it('escapes default captures inside typed lists while preserving boxed workflow expressions', () => {
+    const fn = { use: { outputs: { text: '=inputs.item' } }, in: { item: '=a.text' } };
+    const node = { type: 'node', kind: 'node' };
+    const port = { type: 'list of object', kind: 'list', item: { type: 'object', kind: 'object', fields: { fn: node } } };
+    const escaped = escapeLiteralFallback([{ fn, data: fn }], port);
+    expect(escaped[0].fn).toEqual({ use: fn.use, in: { item: '==a.text' } });
+    expect(escaped[0].fn.use).toBe(fn.use);
+    expect(fn.in.item).toBe('=a.text');
+    expect(escaped[0].data).toEqual({ use: { outputs: { text: '==inputs.item' } }, in: { item: '==a.text' } });
+    expect(escapeLiteralFallback('=a.fn', node)).toBe('=a.fn');
+    const outer = { use: { inputs: { fn: node } }, in: { fn } };
+    expect(escapeLiteralFallback(outer, node).in.fn).toEqual(escaped[0].fn);
+  });
+
+  it('keeps the inline do workflow intact when wiring over on a named map default', () => {
+    const path = ['steps', 'sink', 'in', 'fn'];
+    const use = { inputs: { item: 'text' }, outputs: { result: '=inputs.item' } };
+    const fallback = { use: 'map', in: { over: ['x'], do: { use } } };
+    const port = { type: 'node', kind: 'node', default: fallback };
+    const workflow = { steps: { sink: { use: 'show' } } };
+    const wired = connectAt(workflow, ['src', 'items'], [...path, 'in', 'over'], port, false, resolveBoxInputs(catalog));
+    expect(valueAt(wired, path)).toEqual({ use: 'map', in: { over: '=src.items', do: { use } } });
+    expect(use.outputs.result).toBe('=inputs.item');
+    expect(fallback.in.over).toEqual(['x']);
+  });
+
+  it('resolves checked capture ports through list items, fields and nested boxes', () => {
+    const path = ['steps', 'sink', 'in', 'rows'];
+    const node = { type: 'node', kind: 'node' };
+    const port = { type: 'list of object', kind: 'list', item: { type: 'object', kind: 'object', fields: { fn: node } } };
+    const checkedPath = [...path, '0', 'fn', 'in', 'do'];
+    const nodes = { [JSON.stringify(checkedPath)]: { inputs: { child: node } } };
+    const child = { use: { outputs: { result: '=inputs.item' } }, in: { item: '=literal' } };
+    const fn = { use: 'map', in: { over: ['=x'], do: { use: 'checked', in: { child } } } };
+    const escaped = escapeLiteralFallback([{ fn }], port, path, resolveBoxInputs(catalog, { ...emptyReport, nodes }));
+    expect(escaped[0].fn.in.over).toEqual(['==x']);
+    expect(escaped[0].fn.in.do.in.child).toEqual({ use: child.use, in: { item: '==literal' } });
+  });
+
+  it('escapes default captures once and leaves explicit box bindings intact when wiring', () => {
+    const workflow = { steps: { sink: { use: 'show' } } };
+    const path = ['steps', 'sink', 'in', 'fn'];
+    const use = { outputs: { result: '=inputs.item' } };
+    const port = { type: 'node', kind: 'node', default: { use, in: { label: '=a.text' } } };
+    const wired = connectAt(workflow, ['src', 'out'], [...path, 'in', 'item'], port);
+    expect(valueAt(wired, path)).toEqual({ use, in: { label: '==a.text', item: '=src.out' } });
+    const second = connectAt(wired, ['src', 'next'], [...path, 'in', 'other'], port);
+    expect(valueAt(second, path)).toEqual({ use, in: { label: '==a.text', item: '=src.out', other: '=src.next' } });
+    const explicit = connectAt(set(workflow, path, port.default), ['src', 'out'], [...path, 'in', 'item'], port);
+    expect(valueAt(explicit, path)).toEqual({ use, in: { label: '=a.text', item: '=src.out' } });
+    expect(port.default.in).toEqual({ label: '=a.text' });
+  });
+
+  it('wires special keys through object defaults and boxed inputs without changing prototypes', () => {
+    const workflow = { steps: { sink: { use: 'show' } } };
+    const path = ['steps', 'sink', 'in', 'data'];
+    const port = { type: 'object', kind: 'object', default: { keep: true } };
+    const wired = connectAt(workflow, ['src', 'out'], [...path, '__proto__', 'nested'], port);
+    const data = valueAt(wired, path);
+    expect(data.keep).toBe(true);
+    expect(valueAt(data, ['__proto__', 'nested'])).toBe('=src.out');
+    expect(Object.getPrototypeOf(data)).toBe(Object.prototype);
+    expect(port.default).toEqual({ keep: true });
+    const box = { type: 'node', kind: 'node', default: 'format' };
+    const boxed = connectAt(workflow, ['src', 'out'], [...path, 'in', '__proto__'], box);
+    expect(valueAt(boxed, path)).toEqual({ use: 'format', in: { ['__proto__']: '=src.out' } });
+    expect(Object.getPrototypeOf(valueAt(boxed, [...path, 'in']))).toBe(Object.prototype);
+  });
+});
+
+describe('portAt', () => {
+  const values = { type: 'object', kind: 'object' };
+  const node = { type: 'node', kind: 'node' };
+  const catalog: Description[] = [
+    { name: 'text.template', inputs: { values, template: 'text' } },
+    { name: 'retry', inputs: { do: node } },
+  ];
+  const template = { use: 'text.template', in: { values: { key: '=a.text' }, extra: 1 } };
+  const workflow = { steps: { render: template, attempt: { use: 'retry', in: { do: template } } } };
+  const top = ['steps', 'render', 'in', 'values'];
+  const nested = ['steps', 'attempt', 'in', 'do'];
+
+  it('resolves text.template.values directly and inside retry.do', () => {
+    expect(portAt(workflow, top, catalog)).toBe(values);
+    expect(portAt(workflow, nested, catalog)).toBe(node);
+    expect(portAt(workflow, [...nested, 'in', 'values'], catalog)).toBe(values);
+    expect(portAt(workflow, [...nested, 'in', 'extra'], catalog)).toBe('any');
+    const shorthand = { steps: { attempt: { use: 'retry', in: { do: 'text.template' } } } };
+    expect(portAt(shorthand, [...nested, 'in', 'values'], catalog)).toBe(values);
+  });
+
+  it('prefers checked ports at each step and keeps unchecked catalog inputs', () => {
+    const rows = { type: 'list of object', kind: 'list', item: { type: 'object', kind: 'object', fields: { options: values } } };
+    const descriptions = {
+      [JSON.stringify(top.slice(0, 2))]: { inputs: { values: rows } },
+      [JSON.stringify(nested)]: { inputs: { values: rows } },
+    };
+    for (const path of [top, [...nested, 'in', 'values']]) {
+      expect(portAt(workflow, path, catalog, descriptions)).toBe(rows);
+      for (const index of [0, '0']) expect(portAt(workflow, [...path, index, 'options'], catalog, descriptions)).toBe(values);
+      expect(portAt(workflow, [...path, 'bad', 'options'], catalog, descriptions)).toBeUndefined();
+    }
+    expect(portAt(workflow, [...nested, 'in', 'template'], catalog, descriptions)).toBe('text');
+  });
+
+  it('follows declared fields and list items into defaulted inline boxes', () => {
+    const item = { type: 'object', kind: 'object', fields: { fn: { ...node, default: { use: { inputs: { values } } } } } };
+    const nodes = [{ name: 'batch', inputs: { rows: { type: 'list of object', kind: 'list', item } } }];
+    const path = ['steps', 'b', 'in', 'rows', '0', 'fn', 'in', 'values'];
+    expect(portAt({ steps: { b: { use: 'batch' } } }, path, nodes)).toBe(values);
+  });
+
+  it('retains outer defaults when wiring an undeclared key by reverse drag', () => {
+    const nodes: Description[] = [
+      { name: 'src', outputs: { text: 'text' } },
+      { name: 'text.template', inputs: { values: { ...values, default: { keep: '=a.text' } } } },
+    ];
+    const flow = { steps: { render: { use: 'text.template' } } };
+    const path = [...top, 'key'];
+    expect(portAt(flow, path, nodes)).toBeUndefined();
+    const result = extend(flow, 'src', { x: 0, y: 0 }, { type: 'target', path }, nodes);
+    expect(valueAt(result.tries[0].workflow, top)).toEqual({ keep: '==a.text', key: '=src.text' });
+  });
+
+  it('stops at missing or inherited keys, invalid box paths and undeclared JSON children', () => {
+    for (const path of [[], ['outputs', 'result'], ['steps', 'render', 'in'], ['steps', 'missing', 'in', 'values'],
+      ['steps', 'render', 'in', 'constructor'], [...nested, 'in'], [...nested, 'values'], [...nested, 'in', 'missing'],
+      [...top, 'key'], [...top, 'key', 'in', 'values']]) {
+      expect(portAt(workflow, path, catalog)).toBeUndefined();
+    }
   });
 });
 

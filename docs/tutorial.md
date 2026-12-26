@@ -99,7 +99,7 @@ The workflow now gives back only the first greeting.
 
 **8. Get more nodes.**
 - Search **Nodes** or **Plugins** for a starter like `openai` and click **Add**.
-- For an unlisted source, enter its folder or URL in **Plugins** and click **Add plugin**.
+- For an unlisted source, click **+ Add plugin** in **Plugins**, enter the folder or URL and click **Inspect**.
 - Review what the plugin can access, then confirm with **Install plugin**.
 - At a secret input, choose **+ New secret…** to store a value in place, or run `inode secret set <name>`.
 

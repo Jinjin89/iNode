@@ -188,7 +188,7 @@ setup: python3 setup.py      # optional, run once in the installed folder
 | `inode check <workflow>` | JSON; `problems` is empty, `unchecked` lists connections only verified while running | problems exit 1, one line each naming step, input and fix |
 | `inode show <node>` | JSON description; a workflow also carries its definition | |
 | `inode fits <node or workflow> <port or path> [--all] [--json]` | ranked tab-separated name, status, detail and description. `--all` includes incompatible nodes and reasons. `--json` returns the full result. | with no matches, the default table is empty and stderr suggests what to try |
-| `inode runs` | one line per run, newest first: id, node, state, what started it | |
+| `inode runs [--node …] [--trigger …] [--state …]`, `inode runs remove <id>...` | One line per matching run, newest first (id, node, state, what started it). Filters match exactly. Removal is silent on success. | only finished runs can be removed |
 | `inode runs show <id>` | JSON record: `state`, `inputs`, `outputs`, `error`, and `steps` | |
 | `inode search [query]` | tab-separated `name`, `origin`, `installed`, `source`, `doc` | |
 | `inode watch` | an initial baseline `{revision}` JSON line, then a new line on each project change | |
@@ -199,7 +199,7 @@ setup: python3 setup.py      # optional, run once in the installed folder
 
 ## Triggers
 
-`inode trigger add <kind> key=value … run=<node> key=value …` writes `triggers/<name>.flow` and prints the name. Kinds are nodes (`schedule.every`, `schedule.daily`, `folder.new_file`; `inode show` them): the settings are the kind's inputs, and its outputs are the event, used as `=event.<output>`:
+`inode trigger add [--doc <text>] <kind> key=value … run=<node> key=value …` writes `triggers/<name>.flow` and prints the name. The optional note supplies the display title. Inspect the kind with `inode show` (e.g. `schedule.every`, `schedule.daily`, `folder.new_file`). Its inputs are settings and its outputs supply event data via `=event.<output>`.
 
 ```sh
 inode trigger add folder.new_file path=inbox run=count_file path==event.path

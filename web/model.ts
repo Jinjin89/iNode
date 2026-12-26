@@ -18,6 +18,8 @@ export const INPUT_TYPE_PRESETS = ['text', 'number', 'bool', 'secret', 'file', '
 export type Description = { name?: string; doc?: string; trigger?: boolean; inputs?: Record<string, Port>; outputs?: Record<string, Port>; workflow?: Workflow; version?: string };
 export type Source = { run: string; step: string; inputs: Record<string, string[]> };
 export type Run = { id?: string; node: string; step?: string; unsaved?: boolean; trigger?: string; source?: Source; created?: string; started?: string; finished?: string; state: string; inputs: Values; outputs: Values; steps?: Record<string, Run>; workflow?: Workflow; error?: string };
+export type RunGroup = { key: string; label: string; runs: Run[]; collapsed?: boolean; latestState?: string };
+export type TriggerRow = { name: string; workflow?: Workflow; state: string; current?: Run; waiting: number; last?: Run; last_failure?: Run; error?: string };
 export type Problem = { step: string; input: string; message: string };
 export type Reference = { step: string; input: string; from: string[]; path: Path; bad?: boolean; unchecked?: boolean };
 export type Report = { problems: Problem[]; unchecked: Problem[]; references: Reference[]; nodes: Record<string, Description> };
@@ -186,7 +188,117 @@ export function brief(value: any, port?: Port, expressions = false): string {
 
 export const textPreview = (text: string): string => text.split('\n').slice(0, 8).join('\n').slice(0, 400);
 export const canReference = (path: Path): boolean => path.length >= 2 && path.every(part => !String(part).includes('.'));
-export const filterRuns = (runs: Run[], node: string, state: string, trigger = ''): Run[] => runs.filter(run => (!node || run.node === node) && (!state || run.state === state) && (!trigger || run.trigger === trigger));
+
+export function tableColumns(value: any): string[] | null {
+  if (!Array.isArray(value) || value.length < 2) return null;
+  const columns = new Set<string>();
+  for (const row of value) {
+    if (!isObject(row) || fileValue(row)) return null;
+    for (const [key, cell] of Object.entries(row)) {
+      columns.add(key);
+      if (columns.size > 6) return null;
+      if (cell === null || cell === undefined || typeof cell === 'number' || typeof cell === 'boolean' || fileValue(cell)) continue;
+      if (typeof cell !== 'string' || cell.length > 120 || cell.includes('\n')) return null;
+    }
+  }
+  return columns.size ? [...columns] : null;
+}
+
+const isActiveRun = (run: Run) => run.state === 'running' || run.state === 'waiting';
+const isFailedRun = (run: Run) => run.state === 'failed' || run.state === 'interrupted';
+export const isTerminalRun = (run: Run): boolean => run.state === 'done' || isFailedRun(run);
+export const isPendingTriggerRun = (run: Run): boolean => !!run.trigger && run.state === 'waiting' && !run.started;
+export function isMissingRunError(message?: string, id?: string): boolean {
+  return id !== undefined
+    ? (message || '').includes('run ' + JSON.stringify(id) + ' not found')
+    : /^run "[^"]*" not found\b/.test(message || '');
+}
+
+export function filterRuns(runs: Run[], node: string, state: string, trigger = ''): Run[] {
+  return runs.filter(run => (!node || run.node === node) && (!trigger || run.trigger === trigger)
+    && (!state || (state === 'active' ? isActiveRun(run) : state === 'failed' ? isFailedRun(run) : run.state === state)));
+}
+
+export function runCounts(runs: Run[]) {
+  const counts = { all: runs.length, active: 0, failed: 0, done: 0 };
+  for (const run of runs) {
+    if (isActiveRun(run)) counts.active++;
+    else if (isFailedRun(run)) counts.failed++;
+    else if (run.state === 'done') counts.done++;
+  }
+  return counts;
+}
+
+const runTime = (run: Run) => Date.parse(run.created || run.started || '');
+const previousDay = (now: Date) => new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).toDateString();
+
+export function groupRunsByDate(runs: Run[], now = new Date()): RunGroup[] {
+  const today = now.toDateString(), yesterday = previousDay(now);
+  const groups: Record<string, RunGroup> = {
+    active: { key: 'active', label: 'Active', runs: [] },
+    today: { key: 'today', label: 'Today', runs: [] },
+    yesterday: { key: 'yesterday', label: 'Yesterday', runs: [] },
+    earlier: { key: 'earlier', label: 'Earlier', runs: [], collapsed: true },
+  };
+  for (const run of runs) {
+    if (isActiveRun(run)) groups.active.runs.push(run);
+    else if (isTerminalRun(run)) {
+      const day = new Date(runTime(run)).toDateString();
+      const group = day === today ? groups.today : day === yesterday ? groups.yesterday : groups.earlier;
+      group.runs.push(run);
+    }
+  }
+  return Object.values(groups).filter(group => group.runs.length);
+}
+
+export function groupRunsByWorkflow(runs: Run[]): RunGroup[] {
+  // The backend returns newest first, so first appearance determines group order and latest state.
+  const groups = new Map<string, RunGroup>();
+  for (const run of runs) {
+    const key = run.node || 'Unsaved workflow';
+    if (!groups.has(key)) groups.set(key, { key, label: key, runs: [], latestState: run.state });
+    groups.get(key)!.runs.push(run);
+  }
+  const unsaved = groups.get('Unsaved workflow');
+  if (unsaved) {
+    groups.delete(unsaved.key);
+    groups.set(unsaved.key, unsaved);
+  }
+  return [...groups.values()];
+}
+
+export function cleanupRunIds(runs: Run[], scope: 'unsaved' | 'older7d' | 'filtered', filtered: Run[], now = new Date()): string[] {
+  const cutoff = now.getTime() - 7 * 24 * 60 * 60 * 1000;
+  const ids: string[] = [];
+  for (const run of scope === 'filtered' ? filtered : runs) {
+    if (!run.id || !isTerminalRun(run)) continue;
+    if (scope === 'unsaved' && !run.unsaved && !run.step) continue;
+    if (scope === 'older7d' && !(runTime(run) < cutoff)) continue;
+    ids.push(run.id);
+  }
+  return ids;
+}
+
+export function shortRunTime(iso?: string, now = new Date()): string {
+  const date = new Date(iso || '');
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const time = pad(date.getHours()) + ':' + pad(date.getMinutes());
+  if (date.toDateString() === now.toDateString()) return time;
+  if (date.toDateString() === previousDay(now)) return 'Yesterday ' + time;
+  if (date.getFullYear() === now.getFullYear()) return date.toLocaleDateString('en-US', { month: 'short', day: '2-digit' });
+  return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate());
+}
+
+export function groupTriggers(rows: TriggerRow[]): { key: string; label: string; rows: TriggerRow[] }[] {
+  const error: TriggerRow[] = [], on: TriggerRow[] = [], off: TriggerRow[] = [];
+  for (const row of rows) (row.error ? error : row.state === 'on' ? on : off).push(row);
+  return [
+    { key: 'error', label: 'Errors', rows: error },
+    { key: 'on', label: 'On', rows: on },
+    { key: 'off', label: 'Off', rows: off },
+  ].filter(group => group.rows.length);
+}
 
 export function filterPlugins(available: PluginEntry[], query: string, onlyUninstalled = true): PluginEntry[] {
   const search = query.trim().toLowerCase();
@@ -243,25 +355,43 @@ export function inputValues(workflow: Workflow, values: Values = {}): Values {
   return Object.fromEntries(Object.keys(workflow.inputs || {}).filter(name => Object.hasOwn(values, name)).map(name => [name, values[name]]));
 }
 
+export function escapeLiteralFallback(value: any, port?: Port, boxPath: Path = [], boxInputs?: BoxInputResolver): any {
+  if (fileValue(value)) return value;
+  if (box(port)) {
+    if (!isObject(value) || !isObject(value.in)) return value;
+    const captures = expressionChildren(value, port, boxInputs, boxPath)
+      .map(([key, child, spec, path]) => [key, escapeLiteralFallback(child, spec, path, boxInputs)]);
+    return { ...value, in: Object.fromEntries(captures) };
+  }
+  if (typeof value === 'string' && value.startsWith('=')) return '=' + value;
+  const spec = typeof port === 'object' ? port : undefined;
+  if (Array.isArray(value)) return value.map((item, i) => escapeLiteralFallback(item, spec?.item, [...boxPath, String(i)], boxInputs));
+  if (!isObject(value)) return value;
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== null && prototype !== Object.prototype) return value;
+  return Object.fromEntries(Object.entries(value).map(([key, child]) =>
+    [key, escapeLiteralFallback(child, valueAt(spec?.fields, [key]), [...boxPath, key], boxInputs)]));
+}
+
+function escapeStepValue(value: any, port?: Port): any {
+  if (!value || typeof value !== 'object') return escapeLiteralFallback(value);
+  if (fileValue(value)) return structuredClone(value);
+  const spec = typeof port === 'object' ? port : undefined;
+  if (Array.isArray(value)) return value.map(item => escapeStepValue(item, spec?.item));
+  const use = value.use;
+  const inferBox = !port || kind(port) === 'any' || type(port) === 'any';
+  const inline = inferBox && Object.hasOwn(value, 'use') && use && typeof use === 'object'
+    && ('steps' in use || 'inputs' in use || 'outputs' in use);
+  if (box(port) || inline) {
+    if (!value.in) return structuredClone(value);
+    const { in: captures, ...step } = value;
+    return { ...structuredClone(step), in: escapeStepLiterals(captures, use?.inputs) };
+  }
+  return escapeStepLiterals(value, spec?.fields);
+}
+
 export function escapeStepLiterals(values: Values | undefined, ports?: Record<string, Port>): Values {
-  const escape = (value: any, port?: Port): any => {
-    if (typeof value === 'string' && value.startsWith('=')) return '=' + value;
-    if (!value || typeof value !== 'object') return value;
-    if (fileValue(value)) return structuredClone(value);
-    const spec = typeof port === 'object' ? port : undefined;
-    if (Array.isArray(value)) return value.map(item => escape(item, spec?.item));
-    const use = value.use;
-    const inferBox = !port || kind(port) === 'any' || type(port) === 'any';
-    const inline = inferBox && Object.hasOwn(value, 'use') && use && typeof use === 'object'
-      && ('steps' in use || 'inputs' in use || 'outputs' in use);
-    if (box(port) || inline) {
-      if (!value.in) return structuredClone(value);
-      const { in: captures, ...step } = value;
-      return { ...structuredClone(step), in: escapeStepLiterals(captures, use?.inputs) };
-    }
-    return escapeStepLiterals(value, spec?.fields);
-  };
-  return Object.fromEntries(Object.entries(values || {}).map(([key, value]) => [key, escape(value, ports?.[key])]));
+  return Object.fromEntries(Object.entries(values || {}).map(([key, value]) => [key, escapeStepValue(value, ports?.[key])]));
 }
 
 export function firstMissingRequiredInput(inputs: Record<string, Port> | undefined, values: Values = {}, order?: string[]): string | undefined {
@@ -288,15 +418,21 @@ export function isPartInputError(message: string, needed: string[]): boolean {
 export const formatPartError = (message: string): string =>
   message.replace(/(^|[\s"'])\(inline\)\//g, '$1').replace(/(^|[\s"'])\(inline\)(?=$|[\s"',:;)])/g, '$1Workflow');
 
+export function renameObjectKey(obj: Values, from: string, to: string): Values {
+  if (!Object.hasOwn(obj, from) || Object.hasOwn(obj, to)) return obj;
+  return Object.fromEntries(Object.entries(obj).map(([key, value]) => [key === from ? to : key, value]));
+}
+
 export function set(value: any, path: Path, next: any): any {
   if (!path.length) return typeof next === 'function' ? next(value) : next;
   const [key, ...rest] = path;
-  const item = set(value?.[key], rest, next);
-  const copy = Array.isArray(value) ? [...value] : { ...value, [key]: item };
+  const item = set(valueAt(value, [key]), rest, next);
+  const copy = Array.isArray(value) ? [...value] : { ...value };
   if (Array.isArray(copy)) {
     if (item === undefined) copy.splice(Number(key), 1);
     else copy[Number(key)] = item;
   } else if (item === undefined) delete copy[key];
+  else Object.defineProperty(copy, key, { value: item, enumerable: true, writable: true, configurable: true });
   return copy;
 }
 
@@ -543,36 +679,54 @@ const isBoxBoundary = (head: string | number, rest: Path, raw: any, objPort?: Po
     ))
   );
 
-function resolveSocketTarget(raw: any, path: Path, port: Port | undefined, boxPath: Path, boxInputs: BoxInputResolver): { port?: Port; raw: any } {
-  if (!path.length) return { port, raw };
-  const [head, ...rest] = path;
-  const objPort = typeof port === 'object' && port !== null ? port : undefined;
-  const source = raw !== undefined ? raw : objPort?.default;
-  if (isBoxBoundary(head, rest, raw, objPort)) {
-    const use = typeof source === 'string' ? source : source !== null && typeof source === 'object' && !Array.isArray(source) ? source.use : undefined;
-    const inVals = source !== null && typeof source === 'object' && !Array.isArray(source) ? source.in : undefined;
-    const childKey = String(rest[0]);
-    const childPort = boxInputs(boxPath, use)?.[childKey];
-    return resolveSocketTarget(inVals?.[childKey], rest.slice(1), childPort, [...boxPath, 'in', childKey], boxInputs);
+function stepInputs(step: Step, path: Path, catalog: Description[], descriptions?: Record<string, Description>): Record<string, Port> {
+  return { ...inputs(step.use, step.in, catalog), ...descriptions?.[JSON.stringify(path)]?.inputs };
+}
+
+function resolveSocketTarget(workflow: Workflow, path: Path, catalog: Description[], descriptions?: Record<string, Description>) {
+  if (path[0] !== 'steps' || typeof path[1] !== 'string' || path[2] !== 'in' || typeof path[3] !== 'string') return;
+  const stepPath = path.slice(0, 2);
+  const step: Step | undefined = valueAt(workflow, stepPath);
+  if (!step || (typeof step.use !== 'string' && !isObject(step.use))) return;
+  const originPort: Port | undefined = valueAt(stepInputs(step, stepPath, catalog, descriptions), [path[3]]);
+  if (originPort == null) return;
+  let port: Port | undefined = originPort, raw = valueAt(step.in, [path[3]]);
+  // An open object's keys have no declared port, but wiring still needs the outer default.
+  for (let i = 4; i < path.length; i++) {
+    if (!port || typeof port !== 'object') return { originPort };
+    const source = raw !== undefined ? raw : port.default;
+    const key = path[i];
+    if (box(port)) {
+      const name = path[i + 1];
+      if (key !== 'in' || typeof name !== 'string') return { originPort };
+      const child: Step | undefined = typeof source === 'string' ? { use: source } : source;
+      if (!child || (typeof child.use !== 'string' && !isObject(child.use))) return { originPort };
+      port = valueAt(stepInputs(child, path.slice(0, i), catalog, descriptions), [name]);
+      raw = valueAt(child.in, [name]);
+      i++;
+    } else {
+      if (isListPort(port)) {
+        if (!/^(0|[1-9]\d*)$/.test(String(key))) return { originPort };
+        port = port.item;
+      } else {
+        port = valueAt(port.fields, [key]);
+      }
+      raw = valueAt(source, [key]);
+    }
+    if (port == null) return { originPort };
   }
-  const childPort = objPort ? (kind(objPort) === 'list' ? objPort.item : objPort.fields?.[String(head)]) : undefined;
-  return resolveSocketTarget(source?.[head], rest, childPort, [...boxPath, head], boxInputs);
+  return { originPort, port, raw };
+}
+
+export function portAt(workflow: Workflow, path: Path, catalog: Description[], descriptions?: Record<string, Description>): Port | undefined {
+  return resolveSocketTarget(workflow, path, catalog, descriptions)?.port;
 }
 
 export function extend(workflow: Workflow, use: string, position: { x: number; y: number }, origin: Origin, catalog: Description[], report: Report = emptyReport, candidate?: FitCandidate) {
   const added = add(workflow, use, position), name = created(workflow, added);
   const boxInputs = resolveBoxInputs(catalog, report);
-  let listTarget = false, originPort: Port | undefined;
-  if (origin.type === 'target' && origin.path[0] === 'steps' && origin.path[2] === 'in') {
-    const step = workflow.steps?.[String(origin.path[1])], portName = String(origin.path[3]);
-    if (step) {
-      originPort = report.nodes[JSON.stringify(['steps', String(origin.path[1])])]?.inputs?.[portName]
-        ?? describe(step.use, catalog).inputs?.[portName];
-      const basePath = origin.path.slice(0, 4);
-      const { port: socketPort, raw: socketRaw } = resolveSocketTarget(step.in?.[portName], origin.path.slice(4), originPort, basePath, boxInputs);
-      listTarget = isListPort(socketPort) && (socketRaw === undefined || Array.isArray(socketRaw) && !socketRaw.length);
-    }
-  }
+  const socket = origin.type === 'target' ? resolveSocketTarget(workflow, origin.path, catalog, report.nodes) : undefined;
+  const listTarget = isListPort(socket?.port) && (socket?.raw === undefined || Array.isArray(socket.raw) && !socket.raw.length);
   const choices = candidates(name, describe(use, catalog), origin, listTarget);
   if (candidate?.mode === 'wire' && candidate.port) {
     const port = candidate.port, parts = port.split('.'), wrapList = !!candidate.wrap_list;
@@ -587,15 +741,11 @@ export function extend(workflow: Workflow, use: string, position: { x: number; y
     workflow: added,
     name,
     tries: choices.map(({ source, target, port, wrapList }) => ({
-      workflow: connectAt(added, source, target, origin.type === 'target' ? originPort : undefined, wrapList, boxInputs),
+      workflow: connectAt(added, source, target, socket?.originPort, wrapList, boxInputs),
       path: target,
       port,
     })),
   };
-}
-
-function stepInputs(step: Step, name: string, catalog: Description[], report: Report): Record<string, Port> {
-  return { ...inputs(step.use, step.in, catalog), ...report.nodes[JSON.stringify(['steps', name])]?.inputs };
 }
 
 export function splice(
@@ -611,7 +761,7 @@ export function splice(
   let targetPort: Port | undefined;
   if (path.length >= 5 && path[0] === 'steps' && path[2] === 'in') {
     const id = String(path[1]), step = workflow.steps?.[id];
-    if (step) targetPort = stepInputs(step, id, catalog, report)[String(path[3])];
+    if (step) targetPort = stepInputs(step, ['steps', id], catalog, report.nodes)[String(path[3])];
   }
   for (const inc of candidates(name, info, { type: 'source', path: ref.from })) {
     const incoming = connectAt(added, inc.source, inc.target, undefined, inc.wrapList, boxInputs);
@@ -635,7 +785,7 @@ export function cardDropOptions(
     return [{ port: 'after', label: 'after', target, type: 'after', workflow: connectAt(workflow, sourcePath, target) }];
   }
   const options: CardDropOption[] = [], boxInputs = resolveBoxInputs(catalog, report);
-  const entries = Object.entries(stepInputs(step, targetStep, catalog, report));
+  const entries = Object.entries(stepInputs(step, ['steps', targetStep], catalog, report.nodes));
   entries.sort(([, a], [, b]) => Number(isOptionalOrDefaulted(a)) - Number(isOptionalOrDefaulted(b)));
   for (const [port, spec] of entries) {
     const raw = step.in?.[port], base = ['steps', targetStep, 'in', port];
@@ -668,29 +818,19 @@ function setWithDefaults(raw: any, path: Path, value: any, port?: Port, boxPath:
   const [head, ...rest] = path;
   const objPort = typeof port === 'object' && port !== null ? port : undefined;
   const fallback = objPort?.default;
+  const source = raw === undefined && fallback !== undefined ? escapeLiteralFallback(fallback, objPort, boxPath, boxInputs) : raw;
   if (isBoxBoundary(head, rest, raw, objPort)) {
-    const source = raw !== undefined ? raw : fallback;
-    const base = typeof source === 'string'
-      ? { use: source, in: {} }
-      : source !== null && typeof source === 'object' && !Array.isArray(source)
-        ? { ...source, in: source.in !== null && typeof source.in === 'object' && !Array.isArray(source.in) ? { ...source.in } : {} }
-        : { in: {} };
+    const base: Values = typeof source === 'string' ? { use: source } : isObject(source) ? source : {};
+    const values = isObject(base.in) ? base.in : {};
     const childKey = String(rest[0]);
-    const childPort = boxInputs?.(boxPath, base.use)?.[childKey];
-    const nextChild = setWithDefaults(base.in[childKey], rest.slice(1), value, childPort, [...boxPath, 'in', childKey], boxInputs);
-    return { ...base, in: { ...base.in, [childKey]: nextChild } };
+    const childPort = valueAt(boxInputs?.(boxPath, base.use), [childKey]);
+    const nextChild = setWithDefaults(valueAt(values, [childKey]), rest.slice(1), value, childPort, [...boxPath, 'in', childKey], boxInputs);
+    return { ...base, in: set(values, [childKey], nextChild) };
   }
-  const base = raw !== undefined ? raw
-    : Array.isArray(fallback) ? [...fallback]
-    : fallback !== null && typeof fallback === 'object' ? { ...fallback }
-    : kind(objPort) === 'list' ? []
-    : undefined;
-  const childPort = objPort ? (kind(objPort) === 'list' ? objPort.item : objPort.fields?.[String(head)]) : undefined;
-  const nextChild = setWithDefaults(base?.[head], rest, value, childPort, [...boxPath, head], boxInputs);
-  const copy = Array.isArray(base) ? [...base] : { ...(base && typeof base === 'object' ? base : {}) };
-  if (Array.isArray(copy)) copy[Number(head)] = nextChild;
-  else copy[head] = nextChild;
-  return copy;
+  const base = Array.isArray(source) || isObject(source) ? source : kind(objPort) === 'list' ? [] : {};
+  const childPort = kind(objPort) === 'list' ? objPort?.item : valueAt(objPort?.fields, [head]);
+  const nextChild = setWithDefaults(valueAt(base, [head]), rest, value, childPort, [...boxPath, head], boxInputs);
+  return set(base, [head], nextChild);
 }
 
 export function connectAt(workflow: Workflow, source: Path, target: Path, port?: Port, wrapList = false, boxInputs?: BoxInputResolver): Workflow {
@@ -699,7 +839,7 @@ export function connectAt(workflow: Workflow, source: Path, target: Path, port?:
   const value = wrapList ? ['=' + source.join('.')] : '=' + source.join('.');
   if (dest.length >= 5 && dest[0] === 'steps' && dest[2] === 'in' && (port !== undefined || dest[4] === 'in')) {
     const basePath = dest.slice(0, 4);
-    const rawValue = workflow.steps?.[String(dest[1])]?.in?.[String(dest[3])];
+    const rawValue = valueAt(workflow, basePath);
     return set(workflow, basePath, setWithDefaults(rawValue, dest.slice(4), value, port, basePath, boxInputs));
   }
   return set(workflow, dest, value);
@@ -712,8 +852,8 @@ export function connect(workflow: Workflow, source: Path, target: Path, wrapList
 // Only a node port introduces a new scope. Its captures still belong to the enclosing workflow.
 function expressionChildren(value: Values, port: Port | undefined, boxInputs: BoxInputResolver | undefined, path: Path): [string, any, Port | undefined, Path][] {
   if (box(port)) {
-    const fields = value.use && (boxInputs?.(path, value.use) ?? value.use.inputs);
-    return Object.entries(value.in || {}).map(([key, child]) => [key, child, fields?.[key], [...path, 'in', key]]);
+    const fields = boxInputs?.(path, value.use) ?? (isObject(value.use) ? value.use.inputs : undefined);
+    return Object.entries(value.in || {}).map(([key, child]) => [key, child, valueAt(fields, [key]), [...path, 'in', key]]);
   }
   const spec = typeof port === 'object' ? port : undefined;
   return Object.entries(value).map(([key, child]) => [key, child,

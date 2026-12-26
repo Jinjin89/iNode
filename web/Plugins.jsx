@@ -1,10 +1,13 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Dialog, Field, useReply } from './Canvas';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Dialog, Field, owner, useReply, useShortcuts } from './Canvas';
 import { call, op } from './client';
 import { commandText } from './model';
 
-export function PluginDetails({ plugin }) {
-  return <><strong>{plugin.name} · {plugin.version}</strong>{plugin.source && <small>Source: {plugin.source}</small>}{plugin.doc && <p>{plugin.doc}</p>}<h3>What it says it accesses</h3>
+export function PluginDetails({ plugin, compact = false }) {
+  return <>{!compact && <strong>{plugin.name} · {plugin.version}</strong>}
+    {plugin.source && <small>Source: {plugin.source}</small>}
+    {!compact && plugin.doc && <p>{plugin.doc}</p>}
+    <h3>What it says it accesses</h3>
     {plugin.accesses?.length ? <ul>{plugin.accesses.map((text, i) => <li key={i}>{text}</li>)}</ul> : <p>No access description available.</p>}
     {plugin.setup && <small>Setup: {typeof plugin.setup === 'string' ? plugin.setup : commandText(plugin.setup)}</small>}
     {plugin.process && <><small>Program: {commandText(plugin.process)}</small>{Object.entries(plugin.env || {}).map(([key, name]) => <small key={key}>{key} from secret {name}</small>)}</>}</>;
@@ -44,13 +47,14 @@ let inspectionSeq = 0;
 
 export function invalidatePluginInspection() { inspectionSeq++; }
 
-export function inspectSourceWith({ source, perform, ask, setDraft, setSourceError, install, canConfirm = () => true }) {
+export function inspectSourceWith({ source, perform, ask, setDraft, setSourceError, install, canConfirm = () => true, onInspected }) {
   if (!canConfirm()) return;
   const seq = ++inspectionSeq;
   return perform(async () => {
     setSourceError('');
     try { for await (const plugin of call(op['plugins inspect'], source)) {
       if (seq !== inspectionSeq || !canConfirm()) return;
+      onInspected?.();
       if (plugin.preparation?.editable?.length) {
         const existingFolder = typeof source === 'string' && plugin.preparation.input?.source !== source;
         setDraft(existingFolder ? { source } : plugin.preparation.input);
@@ -78,8 +82,14 @@ export function pluginChangeHandler({ perform, setLog, setChanged, onCatalogChan
   }, confirmed ? 'plugin add:' + confirmed.name : 'plugin:' + value);
 }
 
+function pluginState(plugin) {
+  if (plugin.error || plugin.state === 'unavailable' || plugin.state === 'missing') return 'failed';
+  return plugin.state === 'starting' ? 'running' : 'done';
+}
+
 export function Plugins({ sources, catalog, onCatalogChanged, revision = '', perform, pending, ask, canConfirm, fail, log, setLog, changed, setChanged, draft, setDraft, showSecrets }) {
   const [rows, setRows] = useState([]), [source, setSource] = useState(''), [sourceError, setSourceError] = useState('');
+  const [addOpen, setAddOpen] = useState(false), search = useRef(null);
   const [query, setQuery] = useState(''), [settledQuery, setSettledQuery] = useState(''), [available, setAvailable] = useState([]), [searchError, setSearchError] = useState(''), [searchTick, setSearchTick] = useState(0);
   useEffect(() => { const timer = setTimeout(() => setSettledQuery(query), 200); return () => clearTimeout(timer); }, [query]);
   const receiveAvailable = useCallback(entries => setAvailable(entries || []), [revision, searchTick]);
@@ -91,37 +101,82 @@ export function Plugins({ sources, catalog, onCatalogChanged, revision = '', per
   } });
   const inspecting = pending.some(name => name.startsWith('plugin inspect'));
   const adding = pending.some(name => name.startsWith('plugin add:'));
-  const inspectSource = source => inspectSourceWith({ source, perform, ask, canConfirm, setDraft, setSourceError, install: (value, plugin) => change(op.add, value, plugin) });
+  const inspectSource = source => inspectSourceWith({
+    source, perform, ask, canConfirm, setDraft, setSourceError,
+    onInspected: () => setAddOpen(false), install: (value, plugin) => change(op.add, value, plugin),
+  });
+  const cancelAdd = () => {
+    invalidatePluginInspection();
+    setSourceError('');
+    setAddOpen(false);
+  };
+  useShortcuts({
+    find: () => {
+      const input = search.current;
+      if (!input) return false;
+      input.closest('details').open = true;
+      input.focus();
+    },
+    close: () => {
+      if (!query) return false;
+      setQuery('');
+    },
+  }, event => !event.isComposing && !owner());
+  const installed = [...rows].sort((a, b) => Number(pluginState(b) === 'failed') - Number(pluginState(a) === 'failed'));
   return <section className="plugins">
-    <h1>Plugins</h1><p>Plugins add nodes to your project. Enter a folder or a git URL{sources.length > 0 && ', or another source (' + sources.join(', ') + ')'} to see what it will do before installing.</p>
-    {log && <section className="install-log"><div className="row"><h2>Install log</h2><button onClick={() => setLog('')}>Dismiss log</button></div><pre className="manifest" role="log" aria-label="Plugin install log">{log}</pre></section>}
-    {!rows.length ? <p>Choose a plugin below or enter a source to make its nodes available on Canvas.</p> : <div className="table-scroll"><table>
-      <thead><tr><th>Plugin</th><th>State</th><th>Nodes</th><th>Actions</th></tr></thead>
-      <tbody>{rows.map(plugin => {
+    <header className="page-head">
+      <div><h1>Plugins</h1><p className="page-subtitle">Add nodes from a folder or git URL{sources.length > 0 && ', or ' + sources.join(', ')}.</p></div>
+      <button type="button" className="primary" disabled={inspecting || adding} onClick={() => { setSource(''); setSourceError(''); setAddOpen(true); }}>+ Add plugin</button>
+    </header>
+    {log && <details open className="install-log">
+      <summary className="row">Install log<button type="button" className="quiet" onClick={event => { event.preventDefault(); setLog(''); }}>Dismiss</button></summary>
+      <pre className="manifest" role="log" aria-label="Plugin install log">{log}</pre>
+    </details>}
+    {!addOpen && sourceError && <p className="problem" role="alert">{sourceError}</p>}
+    {installed.length > 0 && <details className="list-group" open>
+      <summary className="group-heading"><span>Installed</span><span className="group-count">{installed.length}</span></summary>
+      <ul className="list-card item-list">{installed.map(plugin => {
         const working = pending.includes('plugin:' + plugin.name) || pending.includes('plugin add:' + plugin.name);
-        return <tr key={plugin.name} aria-busy={working}>
-          <td><PluginDetails plugin={plugin} />{changed[plugin.name] && <p className="problem">Changed since confirmation: {changed[plugin.name]}. Review the installed details above.</p>}</td>
-          <td>{plugin.state}{plugin.error && <p className="problem">{plugin.error}</p>}</td><td>{catalog.filter(node => node.name.startsWith(plugin.name + '.')).map(node => <div key={node.name}>{node.name}</div>)}</td>
-          <td><button disabled={working || inspecting || adding} onClick={() => inspectSource(plugin.source)}>Add again</button><button disabled={working} onClick={() => ask('Remove plugin?', 'Remove plugin “' + plugin.name + '” and its installed files? Workflows using its nodes will report it missing.', 'Remove plugin', () => change(op.remove, plugin.name))}>{working ? 'Working…' : 'Remove'}</button></td>
-        </tr>;
-      })}</tbody>
-    </table></div>}
-    <section className="available-plugins">
-      <header className="form-heading"><h2>Available plugins</h2><input aria-label="Search available plugins" placeholder="Filter available plugins…" value={query} onChange={event => setQuery(event.target.value)} /></header>
-      {searchError && <p className="problem">{searchError}</p>}
-      {!available.length ? <p>No matching plugins found.</p> : <div className="table-scroll"><table>
-        <thead><tr><th>Plugin</th><th>Source</th><th>Actions</th></tr></thead>
-        <tbody>{available.map(entry => <tr key={entry.origin + ':' + entry.source}>
-          <td><strong>{entry.name}</strong> <span className="origin-badge">{entry.origin === 'starter' ? 'Starter' : 'Local'}</span><small>{entry.doc}</small></td>
-          <td><small>{entry.source}</small></td>
-          <td><button type="button" disabled={inspecting || adding} onClick={() => inspectSource(entry.source)}>{entry.installed ? 'Add again' : 'Add'}</button></td>
-        </tr>)}</tbody>
-      </table></div>}
-    </section>
-    <form className="screen-form" onSubmit={event => { event.preventDefault(); inspectSource(source); }}>
-      <header className="form-heading"><h2>Add a plugin</h2><button className="primary" disabled={inspecting || adding} type="submit">{inspecting ? 'Inspecting…' : adding ? 'Installing…' : 'Add plugin'}</button></header><div className="row"><label>Plugin source<input aria-label="Plugin source" placeholder="Folder path, git URL, or starter:openai" value={source} onChange={event => setSource(event.target.value)} required /></label>
-      </div>
-    </form>
-    {sourceError && <p className="problem">{sourceError}</p>}{draft && <PluginInspection draft={draft} setDraft={setDraft} change={change} pending={pending} showSecrets={showSecrets} revision={revision} />}
+        const pluginNodes = catalog.filter(node => node.name.startsWith(plugin.name + '.'));
+        return <li className="plugin-card" key={plugin.name} aria-busy={working}>
+          <header className="row">
+            <strong>{plugin.name}</strong><small className="version">{plugin.version}</small>
+            <span className={'state ' + pluginState(plugin)}>{plugin.state}</span>
+            <small>{pluginNodes.length} {pluginNodes.length === 1 ? 'node' : 'nodes'}</small>
+            <div className="row-actions">
+              <button type="button" className="quiet" disabled={working || inspecting || adding} onClick={() => inspectSource(plugin.source)}>Reinstall</button>
+              <button type="button" className="quiet danger-text" disabled={working} onClick={() => ask('Remove plugin?', 'Remove plugin “' + plugin.name + '” and its installed files? Workflows using its nodes will report it missing.', 'Remove plugin', () => change(op.remove, plugin.name))}>{working ? 'Working…' : 'Remove'}</button>
+            </div>
+          </header>
+          {plugin.doc && <p className="item-doc">{plugin.doc}</p>}
+          {plugin.error && <p className="problem">{plugin.error}</p>}
+          {changed[plugin.name] && <p className="problem">Changed since confirmation: {changed[plugin.name]}. Review the installed details below.</p>}
+          {pluginNodes.length > 0 && <div className="chip-list">{pluginNodes.map(node => <span key={node.name}>{node.name}</span>)}</div>}
+          <details className="item-details"><summary>Accesses &amp; program</summary><PluginDetails plugin={plugin} compact /></details>
+        </li>;
+      })}</ul>
+    </details>}
+    <details className="list-group available-plugins" open={!rows.length || !!query}>
+      <summary className="group-heading"><span>Available</span><span className="group-count">{available.length}</span></summary>
+      <input ref={search} aria-label="Search available plugins" placeholder="Filter available plugins…" value={query}
+        onChange={event => setQuery(event.target.value)} />
+      {searchError ? <p className="problem" role="alert">{searchError}</p> : !available.length ? <p>No matching plugins found.</p> :
+        <ul className="list-card item-list">{available.map(entry => <li className="row" key={entry.origin + ':' + entry.source}>
+          <div><strong>{entry.name}</strong><span className="origin-badge">{entry.origin === 'starter' ? 'Starter' : 'Local'}</span>
+            <small>{entry.doc}</small><small className="item-meta">{entry.source}</small></div>
+          <button type="button" disabled={inspecting || adding} onClick={() => inspectSource(entry.source)}>{entry.installed ? 'Reinstall' : 'Add'}</button>
+        </li>)}</ul>}
+    </details>
+    {addOpen && <Dialog className="run-inputs" label="Add plugin" onClose={cancelAdd}>
+      <form onSubmit={event => { event.preventDefault(); if (!inspecting && !adding) return inspectSource(source); }}>
+        <h2>Add plugin</h2>
+        <label>Plugin source<input aria-label="Plugin source" placeholder="Folder path, git URL, or starter:openai" autoFocus required
+          disabled={inspecting} value={source} onChange={event => { setSource(event.target.value); setSourceError(''); }} /></label>
+        {sourceError && <p className="problem" role="alert">{sourceError}</p>}
+        <div className="row"><button type="button" onClick={cancelAdd}>Cancel</button>
+          <button type="submit" className="primary" disabled={inspecting || adding}>{inspecting ? 'Inspecting…' : 'Inspect'}</button></div>
+      </form>
+    </Dialog>}
+    {draft && <PluginInspection draft={draft} setDraft={setDraft} change={change} pending={pending} showSecrets={showSecrets} revision={revision} />}
   </section>;
 }

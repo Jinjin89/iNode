@@ -64,6 +64,7 @@ vi.mock('./Canvas', () => ({
   },
   Dialog: () => null,
   Field: () => null,
+  Messages: () => null,
   hasUnwiredOutputs: vi.fn(() => false),
   owner: () => null,
   ownsPage: () => true,
@@ -74,17 +75,21 @@ vi.mock('./Canvas', () => ({
       harness.replyHandlers.push([operation, receive, fail]);
     }
   },
-  useProposal: (_w, _e, _s, rev) => { harness.proposalRevision = rev; return [null, () => {}]; },
+  useProposal: (workflow, edit, _s, rev) => {
+    harness.proposalRevision = rev;
+    harness.cancelProposal = vi.fn();
+    return [null, build => edit(build(workflow).workflow), null, harness.cancelProposal];
+  },
   useShortcuts: handlers => { harness.shortcuts = handlers; },
 }));
 vi.mock('./client', () => ({
-  op: { 'plugins inspect': 'plugins inspect', search: 'search', add: 'add', plugins: 'plugins', help: 'help', nodes: 'nodes', runs: 'runs', show: 'show', save: 'save', check: 'check', run: 'run', 'run part': 'run part', 'runs follow': 'runs follow', 'runs from': 'runs from', 'runs again': 'runs again', 'runs stop': 'runs stop', watch: 'watch', 'secret list': 'secret list', 'trigger list': 'trigger list' },
+  op: { 'plugins inspect': 'plugins inspect', search: 'search', add: 'add', plugins: 'plugins', help: 'help', nodes: 'nodes', runs: 'runs', show: 'show', save: 'save', check: 'check', run: 'run', 'run part': 'run part', 'runs follow': 'runs follow', 'runs show': 'runs show', 'runs from': 'runs from', 'runs again': 'runs again', 'runs stop': 'runs stop', watch: 'watch', 'secret list': 'secret list', 'trigger list': 'trigger list', 'trigger add': 'trigger add', 'trigger on': 'trigger on', 'trigger off': 'trigger off', 'trigger clear': 'trigger clear', 'trigger remove': 'trigger remove' },
   call: (operation, ...args) => {
     harness.calls.push([operation, ...args]);
     return harness.callImpl(operation, ...args);
   },
 }));
-vi.mock('./When', () => ({ When: props => { harness.whenProps = props; return null; } }));
+vi.mock('./When', async original => ({ ...await original(), When: props => { harness.whenProps = props; return null; } }));
 vi.mock('./Secrets', () => ({ NewSecretDialog: () => null, Secrets: props => { harness.secretsProps = props; return null; } }));
 vi.mock('./Runs', () => ({ Runs: () => null }));
 vi.mock('./Value', () => ({ Duration: () => null, Value: () => null }));
@@ -2285,7 +2290,7 @@ it('commits before Enter submission and reserves plain Enter in JSON and picker 
   expect(invoker.focus).toHaveBeenCalledOnce();
 });
 
-it('reports hidden required picker validation on the visible trigger', async () => {
+it.each([['.box-picker', '.box-picker-trigger'], ['.kv-editor', '.kv-add']])('reports hidden required %s validation on the visible trigger', async (container, control) => {
   const form = { setAttribute: vi.fn(), removeAttribute: vi.fn() };
   harness.submit = { form };
   harness.callImpl = op => (async function* () {
@@ -2295,7 +2300,8 @@ it('reports hidden required picker validation on the visible trigger', async () 
   await harness.canvasProps.onRunNode('agent');
   renderApp();
   const trigger = { focus: vi.fn(), scrollIntoView: vi.fn() };
-  const invalid = { matches: selector => selector === '.sr-required', closest: selector => selector === '#run-inputs' ? form : { querySelector: () => trigger }, reportValidity: vi.fn() };
+  const invalid = { matches: selector => selector === '.sr-required', closest: selector => selector === '#run-inputs' ? form
+    : selector === container ? { querySelector: name => name === control ? trigger : null } : null, reportValidity: vi.fn() };
   document.querySelector = selector => selector === '#run-inputs :invalid' && invalid;
   runForm().onSubmit({ preventDefault() {} });
   expect(form.setAttribute).toHaveBeenCalledWith('data-validated', 'true');
@@ -2929,6 +2935,432 @@ it('retains the partial target and full editor snapshot across Open full run and
   expect(harness.canvasProps.workflow).toEqual(workflow);
 });
 
+it.each(['live', 'seeded'])('retires a removed %s run without leaving Run locked', async view => {
+  const workflow = { steps: { task: { use: 'noop' } } };
+  harness.callImpl = op => (async function* () {
+    if (op === 'show') yield { name: 'saved', version: '1', workflow };
+    if (op === 'run') yield 'live';
+  })();
+  await openSaved(workflow);
+  toolbarRun().onClick();
+  await flush(8);
+  followRecord({ id: 'live', node: 'saved', workflow, state: 'waiting' });
+  const openFull = button('Open full run').onClick;
+  const fail = message => { harness.replyHandlers.findLast(([op]) => op === 'runs follow')[2](message); renderApp(); };
+  fail('run "different" not found');
+  expect(button('Retry follow')).toBeTruthy();
+  expect(toolbarRun().disabled).toBe(true);
+  if (view === 'seeded') {
+    button('Open full run').onClick();
+    renderApp();
+    expect(harness.canvasProps.record.id).toBe('live');
+    fail('Permission denied');
+    expect(harness.canvasProps.record.id).toBe('live');
+    fail('');
+  }
+  fail('run "live" not found: file does not exist');
+  if (view === 'seeded') {
+    expect(harness.canvasProps).toBeNull();
+    expect(findProps(harness.rendered, el => el.props?.className === 'removed-tag').children).toBe('Removed');
+    button('Back to Runs').onClick();
+    renderApp();
+    button('Canvas').onClick();
+    renderApp();
+  }
+  openFull();
+  renderApp();
+  expect(harness.canvasProps.stepRun).toMatchObject({ removed: true, record: null, followError: '', error: '' });
+  expect(findProps(harness.rendered, el => el.props?.className === 'live-status state removed').children).toBe('removed');
+  expect(button('Retry follow')).toBeNull();
+  expect(button('Stop')).toBeNull();
+  expect(button('Open full run')).toBeNull();
+  expect(toolbarRun().disabled).toBe(false);
+  expect(hasErrorNotice(harness.rendered)).toBe(false);
+});
+
+it('shows Removed locally for missing runs and clears it on the next opening', async () => {
+  renderApp();
+  await flush(8);
+  button('Runs').onClick();
+  renderApp();
+  expect(screenProps(Runs)).toMatchObject({ perform: expect.any(Function), ask: expect.any(Function), pending: [] });
+  screenProps(Runs).showRun('gone');
+  renderApp();
+  const fail = harness.replyHandlers.findLast(([op]) => op === 'runs follow')[2];
+  fail('run "gone" not found: file does not exist');
+  renderApp();
+  expect(findProps(harness.rendered, el => el.props?.className === 'removed-tag').children).toBe('Removed');
+  expect(findProps(harness.rendered, el => el.props?.children === 'Opening run…')).toBeNull();
+  expect(hasErrorNotice(harness.rendered)).toBe(false);
+  expect(harness.canvasProps).toBeNull();
+  button('Back to Runs').onClick();
+  renderApp();
+  screenProps(Runs).showRun('other');
+  renderApp();
+  fail('run "gone" not found');
+  renderApp();
+  expect(findProps(harness.rendered, el => el.props?.children === 'Opening run…')).toBeTruthy();
+  harness.replyHandlers.findLast(([op]) => op === 'runs follow')[2]('Connection failed');
+  renderApp();
+  expect(hasErrorNotice(harness.rendered)).toBe(true);
+});
+
+it('retains a removed source ID and step without a broken link or global warning', async () => {
+  renderApp();
+  await flush(8);
+  harness.canvasProps.onOpenRun('copy');
+  renderApp();
+  followRecord({ id: 'copy', node: 'w', state: 'done', workflow: {}, source: { run: 'original', step: 'read' } });
+  const slots = [];
+  let Source;
+  const source = findProps(harness.rendered, el => {
+    if (el.props?.source?.run !== 'original' || !el.props.showRun) return false;
+    Source = el.type;
+    return true;
+  });
+  const draw = () => runIn(slots, () => Source(source));
+  expect(findProps(draw(), el => el.type === 'button').children).toBe('original');
+  const fail = harness.replyHandlers.findLast(([op]) => op === 'runs show')[2];
+  fail('run "original" not found');
+  const removed = draw();
+  expect(findProps(removed, el => el.props?.className === 'removed-tag').children.join('')).toBe('original (removed)');
+  expect(findProps(removed, el => el.type === 'button')).toBeNull();
+  expect(findProps(removed, el => el.props?.children?.includes?.('read'))).toBeTruthy();
+  renderApp();
+  expect(button('Run again').disabled).toBe(false);
+  expect(hasErrorNotice(harness.rendered)).toBe(false);
+  fail('Permission denied');
+  renderApp();
+  expect(hasErrorNotice(harness.rendered)).toBe(true);
+});
+
+it.each(['lookup', 'start'])('keeps a removed preview source local and blocks subsequent starts on %s', async action => {
+  const workflow = { steps: { task: { use: 'noop' } } };
+  harness.callImpl = (op, run, step, start) => (async function* () {
+    if (op !== 'runs from') return;
+    if (start) throw new Error('run "source" not found');
+    yield { source: { run, step }, workflow };
+  })();
+  renderApp();
+  await flush(8);
+  harness.canvasProps.onOpenRun('source');
+  renderApp();
+  followRecord({ id: 'source', node: 'saved', workflow, state: 'done', finished: 'now' });
+  await harness.canvasProps.onFrom('task');
+  renderApp();
+  const start = button('Start run').onClick;
+  const slots = [];
+  const draw = () => {
+    let Source;
+    const props = findProps(harness.rendered, el => {
+      if (!el.props?.onMissing) return false;
+      Source = el.type;
+      return true;
+    });
+    return runIn(slots, () => Source(props));
+  };
+  draw();
+  if (action === 'lookup') harness.replyHandlers.findLast(([op]) => op === 'runs show')[2]('run "source" not found');
+  else await start();
+  renderApp();
+  expect(button('Start run').disabled).toBe(true);
+  expect(findProps(draw(), el => el.props?.className === 'removed-tag').children.join('')).toBe('source (removed)');
+  expect(hasErrorNotice(harness.rendered)).toBe(false);
+  await button('Start run').onClick();
+  await start();
+  expect(harness.calls.filter(([op, , , start]) => op === 'runs from' && start)).toHaveLength(action === 'lookup' ? 0 : 1);
+  expect(button('Back').disabled).toBe(false);
+});
+
+it('ignores stale Runs navigation after leaving and returning and after opening a different run', async () => {
+  renderApp();
+  await flush(8);
+  button('Runs').onClick();
+  renderApp();
+  const early = screenProps(Runs).showRun;
+  button('When').onClick();
+  renderApp();
+  early('late');
+  renderApp();
+  expect(screenProps(When)).toBeTruthy();
+  button('Runs').onClick();
+  renderApp();
+  early('late');
+  renderApp();
+  const open = screenProps(Runs).showRun;
+  open('chosen');
+  open('late');
+  renderApp();
+  expect(harness.replies).toContainEqual(['runs follow', 'chosen']);
+  expect(harness.replies).not.toContainEqual(['runs follow', 'late']);
+});
+
+it('runs a derived record again by its own ID and ignores a late reply after leaving the viewer', async () => {
+  const reply = Promise.withResolvers();
+  harness.callImpl = op => (async function* () { if (op === 'runs again') yield reply.promise; })();
+  renderApp();
+  await flush(8);
+  harness.canvasProps.onOpenRun('copy');
+  renderApp();
+  followRecord({ id: 'copy', node: 'saved', workflow: {}, state: 'done', source: { run: 'removed', step: 'read' } });
+  const pending = button('Run again').onClick();
+  expect(harness.calls).toContainEqual(['runs again', 'copy']);
+  button('Runs').onClick();
+  renderApp();
+  reply.resolve('late');
+  await pending;
+  renderApp();
+  expect(screenProps(Runs)).toBeTruthy();
+  expect(harness.replies).not.toContainEqual(['runs follow', 'late']);
+});
+
+it('keeps the open When composer and its note and inputs across a visit to Secrets', async () => {
+  renderApp();
+  await flush(8);
+  button('When').onClick();
+  renderApp();
+  const { When: RealWhen } = await vi.importActual('./When');
+  const slots = [], draw = () => runIn(slots, () => RealWhen(screenProps(When)));
+  const triggerButton = (tree, label) => findProps(tree, el => el.type === 'button' && el.props.children === label);
+  triggerButton(draw(), '+ New trigger').onClick();
+  renderApp();
+  findProps(draw(), el => el.props?.['aria-label'] === 'Trigger note').onChange({ target: { value: 'Morning digest' } });
+  renderApp();
+  findProps(draw(), el => el.props?.['aria-label'] === 'Trigger kind').onChange({ target: { value: 'schedule.every' } });
+  renderApp();
+  screenProps(When).showSecrets('token');
+  renderApp();
+  expect(screenProps(Secrets).presetName).toBe('token');
+  button('When').onClick();
+  renderApp();
+  expect(screenProps(When).composerOpen).toBe(true);
+  expect(screenProps(When).draft).toMatchObject({ doc: 'Morning digest', steps: { event: { use: 'schedule.every' } } });
+  const reopened = runIn([], () => RealWhen(screenProps(When)));
+  expect(findProps(reopened, el => el.props?.['aria-label'] === 'Trigger note').value).toBe('Morning digest');
+});
+
+async function triggerComposer() {
+  const { When: RealWhen, triggerDraft } = await vi.importActual('./When');
+  renderApp();
+  await flush(8);
+  button('When').onClick();
+  renderApp();
+  const draft = triggerDraft('notify', { config: { limit: 2 } });
+  draft.steps.event.use = 'timer';
+  screenProps(When).setDraft(draft);
+  screenProps(When).setComposerOpen(true);
+  renderApp();
+  const slots = [], draw = (state = slots) => runIn(state, () => RealWhen(screenProps(When)));
+  const form = () => findProps(draw(), el => el.type === 'form');
+  const checkValidity = vi.fn(() => true);
+  const submit = () => form().onSubmit({ preventDefault() {}, currentTarget: { checkValidity } });
+  const checked = () => harness.replyHandlers.findLast(([op]) => op === 'check')[1](emptyReport);
+  return { draw, draft, form, checkValidity, submit, checked };
+}
+
+it.each(['input', 'invalid'])('cancels a trigger add waiting for checks on subsequent %s', async reason => {
+  const { draw, form, checkValidity, submit, checked } = await triggerComposer();
+  submit();
+  draw();
+  if (reason === 'input') {
+    form().onInputCapture();
+    expect(harness.cancelProposal).toHaveBeenCalledOnce();
+  } else checkValidity.mockReturnValue(false);
+  checked();
+  draw();
+  expect(checkValidity).toHaveBeenCalledTimes(reason === 'invalid' ? 1 : 0);
+  expect(harness.calls.some(([op]) => op === 'trigger add')).toBe(false);
+});
+
+it.each(['invalid', 'detached'])('blocks trigger submission with an %s inline draft until the edits are discarded', async state => {
+  const { draw, draft, submit, checked, checkValidity } = await triggerComposer();
+  const path = ['steps', 'inner', 'in', 'options'];
+  const id = handle(['steps', 'run', 'in', 'box']) + ':' + handle(path);
+  // A check is already pending when an inline field unmounts.
+  submit();
+  draw();
+  screenProps(When).onDraftChange(id, { path, text: '{', error: state === 'invalid' ? 'Incomplete' : '', detached: state === 'detached' });
+  renderApp();
+  checked();
+  const add = () => findProps(draw(), el => el.props?.type === 'submit');
+  expect(add().disabled).toBe(true);
+  const notice = findProps(draw(), el => el.props?.role === 'alert');
+  expect(notice.children[0]).toBe('Finish or discard invalid draft edits before adding this trigger.');
+  submit();
+  draw();
+  expect(checkValidity).not.toHaveBeenCalled();
+  expect(harness.calls.some(([op]) => op === 'trigger add')).toBe(false);
+  findProps(notice.children, el => el.props?.children === 'Discard draft edits').onClick();
+  renderApp();
+  expect(screenProps(When).drafts).toEqual({});
+  expect(screenProps(When).draft).toBe(draft);
+  expect(add().disabled).toBeFalsy();
+  expect(harness.calls.some(([op]) => op === 'trigger add')).toBe(false);
+  submit();
+  draw();
+  await flush();
+  expect(harness.calls).toContainEqual(['trigger add', draft]);
+});
+
+it.each(['unchanged', 'reopened', 'new note', 'field edit'])('resets only the submitted trigger composer after a delayed add (%s)', async action => {
+  const pending = Promise.withResolvers();
+  harness.callImpl = op => (async function* () { if (op === 'trigger add') yield pending.promise; })();
+  const { draw, draft, submit, checked } = await triggerComposer();
+  draw();
+  checked();
+  submit();
+  draw();
+  renderApp();
+  expect(harness.calls).toContainEqual(['trigger add', draft]);
+  if (action === 'reopened' || action === 'new note') {
+    screenProps(When).showSecrets();
+    renderApp();
+    button('When').onClick();
+    renderApp();
+    if (action === 'new note') findProps(draw([]), el => el.props?.['aria-label'] === 'Trigger note').onChange({ target: { value: 'Next trigger' } });
+  }
+  if (action === 'field edit') screenProps(When).onDraftChange('limit', { text: '', error: 'Enter a number.' });
+  renderApp();
+  pending.resolve();
+  await flush(8);
+  const props = screenProps(When);
+  expect(props.pending).not.toContain('trigger add');
+  expect(props.composerOpen).toBe(action !== 'unchanged');
+  expect(props.draft.steps.run.use).toBe(action === 'unchanged' ? '' : 'notify');
+  if (action === 'new note') expect(props.draft.doc).toBe('Next trigger');
+  if (action === 'field edit') expect(props.drafts.limit.error).toBe('Enter a number.');
+});
+
+it.each(['json', 'kv-num'])('retains an invalid %s field draft across Secrets and clears it when changing the target', async controlKind => {
+  const { draw } = await triggerComposer();
+  const field = tree => findProps(tree, el => el.props?.label === 'config' && el.props.path);
+  const config = field(draw());
+  const path = controlKind === 'json' ? config.path : [...config.path, 'limit'];
+  const id = handle(path);
+  const draft = { path, rootStep: 'run', controlKind, shape: controlKind === 'json' ? 'object' : 'number',
+    text: controlKind === 'json' ? '{' : '', error: 'Incomplete' };
+  config.onDraftChange(id, draft);
+  renderApp();
+  config.onManageSecrets('key');
+  config.onDraftChange(id, previous => ({ ...previous, detached: true }));
+  renderApp();
+  button('When').onClick();
+  renderApp();
+  const reopened = draw([]);
+  expect(field(reopened).drafts[id]).toEqual({ ...draft, detached: true });
+  findProps(reopened, el => el.props?.['aria-label'] === 'Node to run').onChange({ target: { value: 'other' } });
+  renderApp();
+  expect(screenProps(When).drafts).toEqual({});
+});
+
+it('confirms replacing a note-only trigger draft with Run without you before navigating', async () => {
+  renderApp();
+  await flush(8);
+  button('When').onClick();
+  renderApp();
+  screenProps(When).setDraft(previous => ({ ...previous, doc: 'Keep my note' }));
+  button('Canvas').onClick();
+  renderApp();
+  const preset = () => harness.canvasProps.onTriggerFromRun('saved', { text: '=literal' });
+  preset();
+  renderApp();
+  expect(findProps(harness.rendered, el => el.props?.label === 'Replace trigger form?')).toBeTruthy();
+  button('Cancel').onClick();
+  renderApp();
+  expect(screenProps(When)).toBeNull();
+  preset();
+  renderApp();
+  button('Replace').onClick();
+  renderApp();
+  const { When: RealWhen } = await vi.importActual('./When');
+  expect(screenProps(When).draft.doc).toBe('Keep my note');
+  runIn([], () => RealWhen(screenProps(When)));
+  renderApp();
+  expect(screenProps(When).draft.doc).toBeUndefined();
+  expect(screenProps(When).draft.steps.run).toMatchObject({ use: 'saved', in: { text: '==literal' } });
+});
+
+it('opens an empty trigger list once, keeps event data in the field header and resets after adding', async () => {
+  const { When: RealWhen } = await vi.importActual('./When');
+  const slots = [], focus = vi.fn();
+  const catalog = [{ name: 'timer', trigger: true, outputs: { date: 'text' } }, { name: 'notify', inputs: { text: 'text' } }];
+  const draw = () => runIn(slots, () => RealWhen({ catalog, perform: fn => fn(), fail: vi.fn() }));
+  const byLabel = label => findProps(draw(), el => el.props?.['aria-label'] === label);
+  const byButton = label => findProps(draw(), el => el.type === 'button' && el.props.children === label);
+  const reply = (name, data) => harness.replyHandlers.findLast(([op]) => op === name)[1](data);
+  expect(byButton('+ New trigger')).toBeTruthy();
+  reply('trigger list', []);
+  byButton('Close').ref.current = { focus };
+  const blur = vi.fn();
+  harness.shortcuts.close({ target: { blur } }, true);
+  expect(blur).toHaveBeenCalledOnce();
+  expect(byButton('Close')).toBeTruthy();
+  harness.shortcuts.close();
+  expect(focus).toHaveBeenCalledOnce();
+  reply('trigger list', []);
+  const empty = findProps(draw(), el => el.props?.className === 'empty-state');
+  expect(findProps(empty.children, el => el.props?.children === '+ New trigger')).toBeTruthy();
+  byButton('+ New trigger').onClick();
+  byLabel('Trigger note').onChange({ target: { value: 'Morning' } });
+  byLabel('Node to run').onChange({ target: { value: 'notify' } });
+  expect(byLabel('Use event data for text')).toBeNull();
+  byLabel('Trigger kind').onChange({ target: { value: 'timer' } });
+  const field = () => findProps(draw(), el => el.props?.label === 'text' && el.props?.path);
+  expect(field().children.props['aria-label']).toBe('Use event data for text');
+  field().children.props.onChange({ target: { value: 'date' } });
+  expect(field().value).toBe('=event.date');
+  reply('check', emptyReport);
+  findProps(draw(), el => el.type === 'form').onSubmit({ preventDefault() {}, currentTarget: { checkValidity: () => true } });
+  draw();
+  await vi.waitFor(() => expect(focus).toHaveBeenCalledTimes(2));
+  expect(harness.calls).toContainEqual(['trigger add', expect.objectContaining({
+    doc: 'Morning', steps: expect.objectContaining({ run: expect.objectContaining({ in: { text: '=event.date' } }) }),
+  })]);
+  byButton('+ New trigger').onClick();
+  expect(byLabel('Trigger note').value).toBe('');
+  expect(byLabel('Node to run').value).toBe('');
+});
+
+it('groups trigger cards, keeps the last failure and confirms replacing a note-only draft', async () => {
+  const { When: RealWhen, triggerDraft } = await vi.importActual('./When');
+  const slots = [], ask = vi.fn(), showRuns = vi.fn(), showRun = vi.fn();
+  const draw = () => runIn(slots, () => RealWhen({ catalog: [], perform: fn => fn(), ask, showRun, showRuns }));
+  const workflow = triggerDraft('notify', { text: '=event.date' });
+  workflow.doc = '  Daily notice  ';
+  workflow.steps.event = { use: 'timer', in: { seconds: 60 } };
+  const row = { name: 'timer-1', state: 'on', workflow, current: { id: 'busy', state: 'waiting' }, waiting: 2,
+    last: { id: 'ok', state: 'done' }, last_failure: { id: 'bad', state: 'interrupted' } };
+  draw();
+  harness.replyHandlers.findLast(([op]) => op === 'trigger list')[1]([
+    { name: 'disabled', state: 'off', workflow }, row, { name: 'broken', error: 'Invalid workflow' },
+  ]);
+  const tree = draw();
+  const groups = findProps(tree, el => el.type === 'section').children.at(-1);
+  expect(groups.map(group => group.key)).toEqual(['error', 'on', 'off']);
+  const card = findProps(tree, el => el.key === row.name);
+  expect(findProps(card.children, el => el.props?.className === 'state waiting').children[0]).toBe('waiting');
+  const action = label => findProps(card.children, el => el.type === 'button' && el.props.children === label);
+  expect(findProps(card.children, el => el.type === 'strong').children).toBe('Daily notice');
+  expect(findProps(card.children, el => el.props?.className === 'trigger-sentence').children.join('')).toBe('When timer (seconds: 60) → Run notify (text: =event.date)');
+  for (const id of ['busy', 'ok', 'bad']) {
+    findProps(card.children, el => el.props?.title === id).onClick();
+    expect(showRun).toHaveBeenLastCalledWith(id);
+  }
+  action('View runs').onClick();
+  expect(showRuns).toHaveBeenCalledWith(row.name);
+  expect(action('Clear')).toBeTruthy();
+  expect(findProps(groups[2], el => el.props?.className === 'waiting-pill')).toBeNull();
+  findProps(tree, el => el.props?.children === '+ New trigger').onClick();
+  const note = () => findProps(draw(), el => el.props?.['aria-label'] === 'Trigger note');
+  note().onChange({ target: { value: 'My note' } });
+  findProps(draw(), el => el.props?.children === 'Duplicate').onClick();
+  expect(ask).toHaveBeenCalledWith('Replace trigger draft?', expect.any(String), 'Duplicate', expect.any(Function));
+  expect(note().value).toBe('My note');
+  ask.mock.lastCall[3]();
+  expect(note().value).toBe(workflow.doc);
+  expect(findProps(draw(), el => el.props?.['aria-label'] === 'Node to run').value).toBe('notify');
+});
+
 it('restores filtered Runs and When directly without validating the hidden editor', async () => {
   renderApp();
   await flush(8);
@@ -3164,6 +3596,7 @@ it('sends a saved full run to When once without validating the hidden editor', a
   renderApp();
   expect(reportValidity).not.toHaveBeenCalled();
   expect(screenProps(When).preset).toEqual({ id: 1, node: 'saved', inputs: record.inputs });
+  expect(screenProps(When).composerOpen).toBe(true);
   screenProps(When).onPresetApplied();
   renderApp();
   expect(screenProps(When).preset).toBeNull();
