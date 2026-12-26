@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { Field, Messages, useProposal, useReply } from './Canvas';
 import { call, op } from './client';
 import { content, emptyReport, inputs, problems, set } from './model';
@@ -6,6 +7,8 @@ import { content, emptyReport, inputs, problems, set } from './model';
 export function When({ catalog, onSave, perform, pending, ask, fail, showRun, showRuns, showSecrets, revision = '' }) {
   const [rows, setRows] = useState([]);
   const [draft, edit] = useState({ inputs: {}, steps: { event: { use: '', in: {} }, run: { use: '', in: {}, after: ['event'] } }, outputs: {} });
+  const latestDraft = useRef(draft);
+  latestDraft.current = draft;
   const [notice, propose] = useProposal(draft, edit, '(inline)', revision);
   const [checked, setChecked] = useState({ document: '', revision: '', report: emptyReport });
   const [submitted, submit] = useState(null);
@@ -50,7 +53,11 @@ export function When({ catalog, onSave, perform, pending, ask, fail, showRun, sh
         </tr>;
       })}</tbody>
     </table></div>}
-    <form className="screen-form" onSubmit={event => { event.preventDefault(); submit(key); }}>
+    <form className="screen-form" onSubmit={event => {
+      event.preventDefault();
+      flushSync(() => document.activeElement?.blur());
+      submit(content(latestDraft.current));
+    }}>
       <header className="form-heading"><h2>Add trigger</h2><button className="primary" disabled={pending.includes('trigger add') || !!reason} title={reason || 'Add trigger'} type="submit">{pending.includes('trigger add') ? 'Adding…' : 'Add trigger'}</button></header><div className="trigger-steps">
         {['event', 'run'].map(key => {
           const step = draft.steps[key];

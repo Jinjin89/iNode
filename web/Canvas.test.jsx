@@ -7,11 +7,12 @@ import { ReactFlow } from '@xyflow/react';
 import { Canvas, Dialog, Field, NodeList, hasUnwiredOutputs, useProposal } from './Canvas';
 import { NewSecretDialog } from './Secrets';
 import { call } from './client';
-import { boundaryCardNodeId, emptyReport, handle } from './model';
+import { boundaryCardNodeId, boundaryCards, emptyReport, handle } from './model';
 
-vi.mock('./client', () => ({ op: { fits: 'fits' }, call: vi.fn() }));
+const getInternalNode = vi.hoisted(() => vi.fn());
+vi.mock('./client', () => ({ op: { fits: 'fits', check: 'check' }, call: vi.fn() }));
 vi.mock('@xyflow/react', async importOriginal => ({
-  ...await importOriginal(), useUpdateNodeInternals: () => () => {}, useReactFlow: () => ({}), useKeyPress: () => false,
+  ...await importOriginal(), useUpdateNodeInternals: () => () => {}, useReactFlow: () => ({ getInternalNode }), useKeyPress: () => false,
   useStore: read => read({ width: 1000, height: 700, nodeLookup: [], transform: [0, 0, 1] }),
 }));
 
@@ -42,6 +43,7 @@ vi.mock('react', async importOriginal => {
     },
     useEffect: (effect, deps) => {
       if (!active) return react.useEffect(effect, deps);
+      active.effects.push({ effect, deps });
       if (deps?.[0] === 'fits' && !active.started) { active.start = effect; active.started = true; }
     },
   };
@@ -49,9 +51,10 @@ vi.mock('react', async importOriginal => {
 
 function mount({ type, props }) {
   const state = { slots: [] };
-  return (updates = {}) => {
+  const render = (updates = {}) => {
     state.index = 0;
     state.layout = [];
+    state.effects = [];
     active = state;
     try {
       const tree = type({ ...props, ...updates });
@@ -61,6 +64,10 @@ function mount({ type, props }) {
       return tree;
     } finally { active = undefined; }
   };
+  render.runEffects = match => {
+    for (const { effect, deps } of state.effects) if (match(deps)) effect();
+  };
+  return render;
 }
 
 function find(tree, test) {
@@ -172,6 +179,105 @@ it('uses fits for box choices and distinguishes caller inputs from secrets and z
   }
 });
 
+it('navigates fitting nodes and inline workflows without submitting or closing the containing form', () => {
+  const change = vi.fn(), focus = vi.fn();
+  const catalog = [{ name: 'a' }, { name: 'bad', status: 'incompatible' }, { name: 'b' }];
+  const field = mount(<Field port={{ kind: 'node' }} catalog={catalog} onChange={change} />)();
+  const render = mount(find(field, el => el.props?.fits));
+  const trigger = find(render(), el => el.props?.className === 'box-picker-trigger');
+  trigger.props.ref.current = { focus };
+  const search = () => find(render(), el => el.props?.role === 'combobox').props;
+  const press = key => {
+    const event = { key, preventDefault: vi.fn(), stopPropagation: vi.fn() };
+    if (key === 'Escape') render().props.onKeyDown(event);
+    else search().onKeyDown(event);
+    expect(event.preventDefault).toHaveBeenCalledOnce();
+    expect(event.stopPropagation).toHaveBeenCalledOnce();
+  };
+  trigger.props.onClick();
+  press('ArrowUp');
+  expect(find(render(), el => el.props?.['aria-selected']).props.children).toBe('Inline workflow');
+  press('ArrowDown'); press('ArrowDown');
+  const selected = find(render(), el => el.props?.['aria-selected']);
+  expect(selected.props.tabIndex).toBe(-1);
+  expect(selected.props.id).toBe(search()['aria-activedescendant']);
+  expect(selected.props.children.props.node.name).toBe('b');
+  const first = find(render(), el => el.props?.role === 'option');
+  const pointer = { clientX: 20, clientY: 40 };
+  first.props.onPointerMove(pointer);
+  expect(find(render(), el => el.props?.['aria-selected']).props.children.props.node.name).toBe('a');
+  press('ArrowDown');
+  first.props.onPointerMove(pointer);
+  expect(search()['aria-activedescendant']).toBe(selected.props.id);
+  first.props.onPointerMove({ ...pointer, clientY: 41 });
+  expect(search()['aria-activedescendant']).toBe(first.props.id);
+  press('ArrowDown');
+  press('Enter');
+  expect(change).toHaveBeenCalledWith({ use: 'b' });
+  trigger.props.onClick();
+  search().onChange({ target: { value: 'bad' } });
+  expect(search()['aria-activedescendant']).toBeUndefined();
+  press('Enter');
+  focus.mockClear();
+  press('Escape');
+  expect(change).toHaveBeenCalledOnce();
+  expect(focus).toHaveBeenCalledOnce();
+  expect(find(render(), el => el.props?.role === 'combobox')).toBeUndefined();
+});
+
+it('waits for fits before choosing with Enter', () => {
+  const change = vi.fn();
+  const field = mount(<Field port={{ kind: 'node' }} onChange={change} />)();
+  const render = mount(find(field, el => el.props?.fits));
+  byClass(render(), 'box-picker-trigger').props.onClick();
+  const menu = render({ fits: { state: 'loading' } });
+  const event = { key: 'Enter', preventDefault: vi.fn(), stopPropagation: vi.fn() };
+  find(menu, el => el.props?.role === 'combobox').props.onKeyDown(event);
+  expect(change).not.toHaveBeenCalled();
+  expect(event.preventDefault).toHaveBeenCalledOnce();
+  expect(event.stopPropagation).toHaveBeenCalledOnce();
+  button(menu, 'Inline workflow').props.onClick();
+  expect(change).toHaveBeenCalledOnce();
+});
+
+it('contains modified Enter throughout an open picker and preserves native disclosure and plugin actions', () => {
+  const field = mount(<Field port={{ kind: 'node' }} onChange={vi.fn()} />)();
+  const render = mount(find(field, el => el.props?.fits));
+  byClass(render(), 'box-picker-trigger').props.onClick();
+  const picker = render();
+  const press = (selector, key, modifiers) => {
+    const target = { closest: query => query === selector || query === '.box-picker-menu' && selector !== '.box-picker-trigger' };
+    const event = { target, key, ...modifiers, preventDefault: vi.fn(), stopPropagation: vi.fn() };
+    picker.props.onKeyDown(event);
+    return event;
+  };
+  for (const selector of ['.box-picker-trigger', '.catalog-plugins button', 'summary', 'input']) {
+    for (const modifier of ['ctrlKey', 'metaKey', 'shiftKey', 'altKey']) {
+      const event = press(selector, 'Enter', { [modifier]: true });
+      expect(event.preventDefault).toHaveBeenCalledOnce();
+      expect(event.stopPropagation).toHaveBeenCalledOnce();
+    }
+  }
+  for (const key of ['Enter', ' ']) {
+    const event = press('summary', key);
+    expect(event.preventDefault).not.toHaveBeenCalled();
+    expect(event.stopPropagation).toHaveBeenCalledOnce();
+  }
+  expect(press('.catalog-plugins button', 'Enter').preventDefault).not.toHaveBeenCalled();
+});
+
+it('reserves Enter for submit only in the run inputs form', () => {
+  const field = mount(<Field port={{ kind: 'text', type: 'text' }} onChange={vi.fn()} />)();
+  const input = find(field, el => el.type === 'input');
+  const blur = vi.fn();
+  input.props.onKeyDown({ key: 'Enter', currentTarget: { blur, form: { id: 'run-inputs' } } });
+  expect(blur).not.toHaveBeenCalled();
+  input.props.onKeyDown({ key: 'Enter', currentTarget: { blur, form: { id: 'other' } } });
+  expect(blur).toHaveBeenCalledOnce();
+  input.props.onKeyDown({ key: 'Enter', currentTarget: { blur } });
+  expect(blur).toHaveBeenCalledTimes(2);
+});
+
 it('runs catalog nodes, opens local workflows, inspects plugin workflows and adds matching plugins', () => {
   const catalog = [{ name: 'mine', workflow: {}, version: '1' }, { name: 'tool.chat', workflow: {} }];
   const open = vi.fn(), inspect = vi.fn(), run = vi.fn(), add = vi.fn();
@@ -183,6 +289,9 @@ it('runs catalog nodes, opens local workflows, inspects plugin workflows and add
   expect(open).toHaveBeenCalledWith('mine');
   expect(inspect).toHaveBeenCalledWith('tool.chat');
   expect(run).toHaveBeenCalledWith('mine');
+  const invoker = {};
+  button(list, 'Run').props.onClick({ currentTarget: invoker });
+  expect(run).toHaveBeenCalledWith('mine', invoker);
   const search = find(list, el => el.type === 'input').props.onChange;
   search({ target: { value: 'models' } });
   const matches = render();
@@ -209,6 +318,220 @@ function select(id, props) {
   flow.props.onNodeClick({ target: { closest: () => null } }, { id });
   return render;
 }
+
+const inspector = tree => find(tree, el => el.props?.inspector);
+const boundary = tree => mount(find(mount(inspector(tree))(), el => el.props?.fieldProps && el.props?.data))();
+const byClass = (tree, name) => find(tree, el => el.props?.className?.split(' ').includes(name));
+
+async function check(render, report = emptyReport) {
+  call.mockImplementationOnce(async function* () { yield report; });
+  render.runEffects(deps => deps?.[0] === 'check');
+  await vi.waitFor(() => expect(inspector(render()).props.data.fresh).toBe(true));
+}
+
+it('jumps from diagnostics to the offending field and keeps the repair action separate', async () => {
+  const secrets = vi.fn();
+  const render = select(handle(['inputs']), { onEdit: vi.fn(), onManageSecrets: secrets });
+  const problem = { step: '(inline)/read', input: 'key', message: 'Secret key is not stored' };
+  await check(render, { ...emptyReport, problems: [problem], unchecked: [{ ...problem, step: 'other' }] });
+  const row = byClass(render(), 'report-item'), link = byClass(row, 'report-link');
+  expect(renderToStaticMarkup(link)).toContain(problem.message);
+  expect(renderToStaticMarkup(link)).not.toContain('Open Secrets');
+  expect(renderToStaticMarkup(row)).toContain('Open Secrets');
+  expect(byClass(byClass(render(), 'unchecked'), 'report-link')).toBeUndefined();
+  link.props.onClick();
+  expect(inspector(render()).props.data).toMatchObject({ name: 'read', focus: ['steps', 'read', 'in', 'key'] });
+  expect(secrets).not.toHaveBeenCalled();
+});
+
+it('reveals and focuses the report once for an unresolved problem request', () => {
+  const render = select(handle(['inputs']), { onEdit: vi.fn() });
+  const focusRequest = { id: 123, showReport: true };
+  const panel = { open: false, focus: vi.fn(), scrollIntoView: vi.fn() };
+  render({ focusRequest }).props.ref.current.querySelector = () => panel;
+  render.runEffects(deps => deps?.[0] === focusRequest.id);
+  render({ focusRequest });
+  render.runEffects(deps => deps?.[0] === focusRequest.id);
+  expect(panel.open).toBe(true);
+  expect(panel.focus).toHaveBeenCalledOnce();
+  expect(panel.scrollIntoView).toHaveBeenCalledOnce();
+});
+
+it('jumps between a linked field, its producer, and the owning Outputs card', () => {
+  const flow = { ...workflow, steps: { ...workflow.steps, show: { use: 'show', in: { text: '=read.body' } } },
+    outputs: { answer: '=read.body' } };
+  const render = select(handle(['steps', 'show']), { workflow: flow, onEdit: vi.fn() });
+  const field = find(mount(inspector(render()))(), el => el.type === Field);
+  byClass(mount(field)(), 'ref-link').props.onClick();
+  const producer = inspector(render());
+  expect(producer.props.data.focus).toEqual(['read', 'body']);
+  const html = renderToStaticMarkup(producer);
+  expect(html).toContain('Output: answer');
+  expect(html).not.toContain('Give this back');
+  const label = find(mount(producer)(), el => el.props?.actions);
+  byClass(label.props.actions, 'exposed-link').props.onClick();
+  expect(inspector(render()).props).toMatchObject({ id: boundaryCardNodeId('outputs', 'out2'), data: { focus: ['outputs', 'answer'] } });
+  const output = find(boundary(render()), el => el.props?.path?.[1] === 'answer');
+  byClass(mount(output)(), 'ref-link').props.onClick();
+  expect(inspector(render()).props.data.focus).toEqual(['read', 'body']);
+});
+
+it('offers pending connections on step inputs and workflow outputs and cancels a late check', async () => {
+  const edit = vi.fn(), connected = vi.fn(), pendingSource = ['read', 'body'];
+  const render = select(handle(['steps', 'read']), { catalog: [{ name: 'read', inputs: { text: 'text' } }],
+    onEdit: edit, pendingSource, onConnected: connected });
+  const tree = render();
+  expect(byClass(tree, 'canvas').props['data-pending-source']).toBe('');
+  expect(renderToStaticMarkup(inspector(tree))).toMatch(/Connect =read.body.*Connect here/);
+  inspector(tree).props.data.choose({ ids: [handle(['outputs'])] });
+  const connect = byClass(boundary(render()), 'connect-pending');
+  let release;
+  const waiting = new Promise(resolve => { release = resolve; });
+  call.mockImplementationOnce(async function* () {
+    await waiting;
+    yield { ...emptyReport, references: [{ from: pendingSource, path: ['outputs', 'wired'] }] };
+  });
+  const pending = connect.props.onClick();
+  expect(byClass(boundary(render()), 'connect-pending').props.disabled).toBe(true);
+  button(render(), 'Cancel').props.onClick();
+  release();
+  await pending;
+  expect(connected).toHaveBeenCalledOnce();
+  expect(edit).not.toHaveBeenCalled();
+});
+
+it('ignores pending values at the after socket', () => {
+  const tree = select(handle(['outputs']), { onEdit: vi.fn(), pendingSource: ['read', 'body'] })();
+  const flow = find(tree, el => el.type === ReactFlow).props;
+  const node = flow.nodes.find(node => node.data.name === 'read');
+  const wire = vi.fn();
+  const card = mount({ type: flow.nodeTypes.step, props: { ...node, data: { ...node.data, wire } } })();
+  const after = find(card, el => el.props?.id === handle(['steps', 'read', 'after']));
+  expect(after.props.isConnectable).toBe(false);
+  after.props.onClickCapture({ stopPropagation: vi.fn() });
+  expect(wire).not.toHaveBeenCalled();
+});
+
+it('restores a cleared selection or an edge on return, giving explicit run picks priority', () => {
+  const read = handle(['steps', 'read']), send = handle(['steps', 'send']);
+  const edge = handle(['steps', 'send', 'after', 0]);
+  const flow = { ...workflow, steps: { ...workflow.steps, send: { use: 'send', after: ['read'] } } };
+  const run = { id: 'run-1', workflow: flow, state: 'failed', steps: { read: { state: 'failed' } } };
+  const render = select(read, { workflow: flow, onEdit: vi.fn() });
+  const transition = record => {
+    render({ record });
+    // Run the selection effects for a change of run or selected IDs.
+    render.runEffects(deps => deps?.includes(run.id) || Array.isArray(deps?.[2]));
+    return find(render({ record }), el => el.type === ReactFlow).props;
+  };
+  transition().onPaneClick();
+  transition();
+  expect(transition(run).nodes.find(node => node.selected).id).toBe(read);
+  expect(transition().nodes.some(node => node.selected)).toBe(false);
+  transition().onEdgeClick(null, { id: edge });
+  transition();
+  transition(run);
+  expect(transition().edges.find(item => item.selected).id).toBe(edge);
+  transition(run).onNodeClick({ target: { closest: () => null } }, { id: send });
+  expect(transition().nodes.find(node => node.selected).id).toBe(send);
+});
+
+const noModifiers = { ctrlKey: false, metaKey: false, altKey: false, shiftKey: false };
+
+it('keeps the inspector inert and leaves run form shortcuts and native copy to the browser', async () => {
+  const edit = vi.fn(), listeners = {};
+  const render = select(handle(['steps', 'read']), { onEdit: edit, runInputsOpen: true });
+  await check(render);
+  expect(renderToStaticMarkup(inspector(render()))).toContain('inert=""');
+  document.addEventListener = (type, fn) => { listeners[type] = fn; };
+  render.runEffects(deps => !deps);
+  const preventDefault = vi.fn(), target = { closest: selector => selector === '#run-inputs' };
+  for (const key of ['Delete', 'Backspace', 'ArrowRight', 'Escape']) listeners.keydown({ ...noModifiers, key, target, preventDefault });
+  const outside = { closest: () => null };
+  listeners.keydown({ ...noModifiers, key: 'Escape', target: outside, preventDefault });
+  expect(inspector(render()).props.data.name).toBe('read');
+  expect(edit).not.toHaveBeenCalled();
+  const copy = { type: 'copy', target: outside, clipboardData: { setData: vi.fn() }, preventDefault };
+  vi.stubGlobal('window', { getSelection: () => 'some text' });
+  listeners.copy(copy);
+  expect(preventDefault).not.toHaveBeenCalled();
+  expect(copy.clipboardData.setData).not.toHaveBeenCalled();
+  window.getSelection = () => '';
+  listeners.copy(copy);
+  expect(copy.clipboardData.setData).toHaveBeenCalledOnce();
+});
+
+it('leaves the clipboard alone for drawer targets, drawer focus and a fully covered canvas', async () => {
+  const edit = vi.fn(), listeners = {}, preventDefault = vi.fn();
+  const render = select(handle(['steps', 'read']), { onEdit: edit, runInputsOpen: true });
+  await check(render);
+  document.addEventListener = (type, fn) => { listeners[type] = fn; };
+  const inside = { closest: selector => selector === '#run-inputs' }, outside = { closest: () => null };
+  const clipboardData = { getData: vi.fn(), setData: vi.fn() };
+  for (const [target, focused, canvasCovered] of [[inside, outside, false], [outside, inside, false], [outside, outside, true]]) {
+    document.activeElement = focused;
+    expect(render({ canvasCovered }).props.inert).toBe(canvasCovered || undefined);
+    render.runEffects(deps => !deps);
+    for (const type of ['copy', 'cut', 'paste']) listeners[type]({ type, target, clipboardData, preventDefault });
+    if (canvasCovered) listeners.keydown({ ...noModifiers, key: 'Delete', target, preventDefault });
+  }
+  expect(clipboardData.getData).not.toHaveBeenCalled();
+  expect(clipboardData.setData).not.toHaveBeenCalled();
+  expect(preventDefault).not.toHaveBeenCalled();
+  expect(edit).not.toHaveBeenCalled();
+});
+
+it('leaves vertical arrows to a scrolling inspector while horizontal arrows still walk steps', () => {
+  const listeners = {}, preventDefault = vi.fn();
+  const flow = { steps: { read: { use: 'read' }, send: { use: 'send' } },
+    view: { positions: { [handle(['steps', 'read'])]: { x: 0, y: 0 }, [handle(['steps', 'send'])]: { x: 300, y: 300 } } } };
+  const render = select(handle(['steps', 'read']), { onEdit: vi.fn(), workflow: flow });
+  document.addEventListener = (type, fn) => { listeners[type] = fn; };
+  render();
+  render.runEffects(deps => !deps);
+  const target = { closest: selector => selector === '.inspector' && { scrollHeight: 500, clientHeight: 200 } };
+  listeners.keydown({ ...noModifiers, key: 'ArrowDown', target, preventDefault });
+  expect(preventDefault).not.toHaveBeenCalled();
+  listeners.keydown({ ...noModifiers, key: 'ArrowRight', target, preventDefault });
+  expect(inspector(render()).props.data.name).toBe('send');
+});
+
+it('tries unfilled ports on a card drop and exposes a drop on the correct Outputs card', async () => {
+  const edit = vi.fn(), source = ['read', 'body'];
+  const flow = { ...workflow, steps: { ...workflow.steps, send: { use: 'send', in: { keep: false } } } };
+  const render = select(handle(['steps', 'read']), { onEdit: edit, workflow: flow,
+    catalog: [...catalog, { name: 'send', inputs: { keep: 'bool', first: 'number', second: 'text' } }] });
+  const tree = render(), drop = find(tree, el => el.type === ReactFlow).props.onConnectEnd;
+  const fromHandle = { type: 'source', nodeId: handle(['steps', 'read']), id: handle(source) };
+  tree.props.ref.current.contains = () => true;
+  getInternalNode.mockReturnValue({ internals: { handleBounds: { source: [fromHandle] } } });
+  const onto = (id, onHandle = false) => {
+    document.elementFromPoint = () => ({
+      matches: () => false,
+      closest: selector => selector === '.react-flow__handle' ? onHandle : { getAttribute: () => id },
+    });
+    return drop({ type: 'pointerup' }, { fromHandle });
+  };
+  await onto(fromHandle.nodeId, true);
+  expect(byClass(render(), 'notice')).toBeUndefined();
+  await onto(fromHandle.nodeId);
+  expect(byClass(render(), 'notice').props.children).toBe('Connect to another step or Outputs card.');
+  expect(call).not.toHaveBeenCalled();
+  const accepts = path => ({ ...emptyReport, references: [{ path, from: source }] });
+  call.mockImplementationOnce(async function* () { yield emptyReport; })
+    .mockImplementationOnce(async function* () { yield accepts(['steps', 'send', 'in', 'second']); })
+    .mockImplementationOnce(async function* () { yield accepts(['outputs', 'body']); });
+  await onto(handle(['steps', 'send']));
+  expect(call).toHaveBeenCalledTimes(2);
+  expect(edit.mock.calls[0][0](flow).steps.send.in).toEqual({ keep: false, second: '=read.body' });
+  await onto(boundaryCardNodeId('outputs', 'out2'));
+  const exposed = edit.mock.calls[1][0](flow);
+  expect(exposed.outputs.body).toBe('=read.body');
+  expect(boundaryCards(exposed, 'outputs').find(card => card.cardId === 'out2').ports).toContain('body');
+  await onto(handle(['inputs']));
+  expect(byClass(render(), 'notice').props.children).toBe('Outputs cannot connect into Inputs.');
+  expect(edit).toHaveBeenCalledTimes(2);
+});
 
 it('edits each boundary in the inspector with compact cards, moves, type and output pickers', () => {
   for (const kind of ['inputs', 'outputs']) {
@@ -291,8 +614,10 @@ it('keeps the fits path through list indices and object fields', () => {
 it('keeps step results in a single editor and filters recorded values to the selected input card', () => {
   const id = handle(['steps', 'read']), values = { page: 'home', key: 'private' };
   const record = { workflow, inputs: values, steps: { read: { state: 'done', inputs: {}, outputs: { body: 'hello' } } } };
-  const editor = select(id, { onEdit: vi.fn(), onRunPart: vi.fn(), stepRun: { step: 'read', record } })();
-  expect(renderToStaticMarkup(find(editor, el => el.props?.inspector))).toMatch(/Run to here.*Give this back.*Received.*Returned.*hello/);
+  const editor = select(id, { workflow: { ...workflow, outputs: {} }, onEdit: vi.fn(), onRunPart: vi.fn(), stepRun: { step: 'read', record } })();
+  const result = renderToStaticMarkup(find(editor, el => el.props?.inspector));
+  expect(result).toMatch(/Run to here.*Returned.*hello.*Received.*Give this back/);
+  expect(result).toMatch(/<h3 tabindex="-1">Step Result.*value-summary.*value-scalar.*hello.*<details class="step-result-received"><summary>Received<\/summary>.*<h4>Inputs/);
   expect(find(editor, el => el.props?.className === 'inspector step-result')).toBeUndefined();
   const run = select(boundaryCardNodeId('inputs', 'in2'), { record })();
   const html = renderToStaticMarkup(find(run, el => el.type === 'aside'));

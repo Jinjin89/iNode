@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'r
 import { flushSync } from 'react-dom';
 import { Canvas, DiagnosticAction, Dialog, Field, hasUnwiredOutputs, owner, ownsPage, press, useReply, useShortcuts } from './Canvas';
 import { call, op } from './client';
-import { boundaryCards, parseBoundaryCard, content, emptyReport, formatPartError, handle, history, inputValues, isPartInputError, findShortcuts, keysText, runMessages, runTrail, runWorkflow, set, tip, type, upstreamInputs, upstreamSteps, workflowDescription } from './model';
+import { boundaryCards, parseBoundaryCard, content, emptyReport, firstMissingRequiredInput, formatPartError, handle, history, inputValues, isPartInputError, findShortcuts, keysText, problemTarget, runMessages, runTrail, runWorkflow, set, shortcut, tip, type, upstreamInputs, upstreamSteps, workflowDescription } from './model';
 import { When } from './When';
 import { Secrets } from './Secrets';
 import { Runs } from './Runs';
@@ -22,6 +22,21 @@ function Source({ source, showRun, fail }) {
 const empty = { inputs: {}, steps: {}, outputs: {} };
 const editor = ':is(.canvas-layout[data-editable], .box-editor)';
 const screens = ['Canvas', 'Runs', 'When', 'Plugins', 'Secrets'];
+
+function reportInvalid(el) {
+  if (!el) return true;
+  el.closest?.('#run-inputs')?.setAttribute?.('data-validated', 'true');
+  if (el.matches?.('.sr-required')) {
+    const trigger = el.closest?.('.box-picker')?.querySelector?.('.box-picker-trigger');
+    if (trigger) {
+      trigger.scrollIntoView?.({ block: 'nearest' });
+      trigger.focus?.({ preventScroll: true });
+      el.addEventListener?.('invalid', event => event.preventDefault(), { once: true });
+    }
+  } else el.scrollIntoView?.({ block: 'nearest' });
+  el.reportValidity?.();
+  return false;
+}
 
 export function App() {
   const [catalog, setCatalog] = useState([]);
@@ -67,6 +82,14 @@ export function App() {
   const [keys, setKeys] = useState(false);
   const [name, setName] = useState('');
   const [drafts, setDrafts] = useState({});
+  const [runFocus, setRunFocus] = useState(null);
+  const [focusRequest, setFocusRequest] = useState(null);
+  const toolbarRunRef = useRef(null), runInvokerRef = useRef(null);
+  const backToEditingRef = useRef(null), focusBack = useRef(false);
+  const narrowViewport = useMemo(() => window.matchMedia?.('(max-width: 700px)'), []);
+  const [narrow, setNarrow] = useState(!!narrowViewport?.matches);
+  const inputLookup = useRef(null);
+  const focusSeq = useRef(0), lastHandledRunFocusRef = useRef(0), focusReqSeq = useRef(0);
   const latest = useRef({ workflow, opened, report: emptyReport, drafts: {}, runInputs: {}, runDisabled: false }), saveButton = useRef(null), runButton = useRef(null), descriptionVisit = useRef({}), runSeq = useRef(0), docId = useRef(0), navSeq = useRef(0), catalogSeq = useRef(0), latestCatalog = useRef([]), catalogRetry = useRef(null), saveInFlight = useRef(false), mounted = useRef(true);
   const report = checked.report;
   const diskKey = item => item ? item.name + ':' + item.kind + ':' + item.version : '';
@@ -77,6 +100,7 @@ export function App() {
   const unsaved = JSON.stringify(workflow) !== JSON.stringify(opened.workflow) || Object.keys(drafts).length > 0;
   const trail = record ? runTrail(record, runPath) : [];
   const shown = trail.at(-1)?.run;
+  const emptyOutputs = shown?.state === 'done' && !!shown.workflow && !Object.keys(shown.workflow.outputs || {}).length && !Object.keys(shown.outputs || {}).length;
   const viewed = shown ? runWorkflow(shown, catalog) : workflow;
   const inputNode = standaloneNode || workflow;
   const values = inputValues(inputNode, standaloneNode ? standaloneInputs : runInputs);
@@ -86,16 +110,51 @@ export function App() {
     .map(card => ({ ...card, ports: card.ports.filter(name => shownInputNames.includes(name)) }))
     .filter(card => card.ports.length) : [];
   const grouped = inputCards.length > 1 || inputCards.some(card => card.title !== 'Inputs');
+  const runPromptKey = standaloneNode ? 'node:' + standaloneNode.name : partTarget ? 'part:' + partTarget : 'workflow:' + opened.key;
   const messages = runMessages(runError, shownInputNames);
-  const runReason = checked.document !== content(workflow) || (checked.revision ?? '') !== revision ? '' : checked.error ? 'Fix the check error to run'
+  const fresh = checked.document === content(workflow) && (checked.revision ?? '') === revision;
+  const runReason = !fresh ? '' : checked.error ? 'Fix the check error to run'
     : report.problems.length ? 'Fix problems to run' : '';
-  const runDisabled = pending.includes('run') || pending.includes('inputs') || !!runReason;
+  const loadingInputs = pending.includes('inputs');
+  const waitingLaunch = !enterInputs && (loadingInputs || !!runRequest);
+  const runDisabled = startingRun || loadingInputs || !!runReason;
   latest.current = {
-    workflow, opened, report, checkedDocument: checked.document, checkedRevision: checked.revision ?? '',
+    workflow, opened, report, revision, checkedDocument: checked.document, checkedRevision: checked.revision ?? '',
     enterInputs, partTarget, standaloneNode, standaloneInputs, startingRun, editing: screen === 'Canvas' && !runId && !inspectedNode,
-    runId, screen, naming,
+    runId, screen, naming, loadingInputs, runRequest,
     editsPast: edits.past.length, editsFuture: edits.future.length, diskChange, drafts, runInputs, runDisabled,
   };
+  useEffect(() => {
+    const resize = event => setNarrow(event.matches);
+    narrowViewport?.addEventListener?.('change', resize);
+    return () => narrowViewport?.removeEventListener?.('change', resize);
+  }, [narrowViewport]);
+  useEffect(() => {
+    if (enterInputs) runButton.current?.form?.removeAttribute?.('data-validated');
+  }, [enterInputs, runInputs, standaloneInputs, runPromptKey]);
+  useEffect(() => {
+    if (!runId || !focusBack.current) return;
+    focusBack.current = false;
+    backToEditingRef.current?.focus?.({ preventScroll: true });
+  }, [runId]);
+  useEffect(() => {
+    if (!runFocus || lastHandledRunFocusRef.current === runFocus.id) return;
+    lastHandledRunFocusRef.current = runFocus.id;
+    if (!enterInputs || !runFocus.allowFocus || owner()) return;
+    const form = runButton.current?.form || document.getElementById?.('run-inputs');
+    if (!form) return;
+    const fieldSlot = name => {
+      if (name === undefined) return;
+      const slot = Array.from(form.querySelectorAll?.('[data-input]') || []).find(el => el.getAttribute('data-input') === name);
+      return slot?.querySelector('.box-picker-trigger, input:not(.sr-required):not([type="hidden"]), textarea, select') || slot?.querySelector('button:not(.clear)');
+    };
+    const order = grouped ? inputCards.flatMap(card => card.ports) : inputCards[0]?.ports || shownInputNames;
+    const target = (runFocus.kind === 'error'
+      ? fieldSlot(messages.find(message => message.input)?.input) || form.querySelector?.('.problem')
+      : fieldSlot(firstMissingRequiredInput(inputNode.inputs, values, order))) || runButton.current;
+    target?.focus?.({ preventScroll: true });
+    target?.scrollIntoView?.({ block: 'nearest' });
+  }, [enterInputs, runFocus]);
   useEffect(() => {
     const previous = previousInputs.current;
     const inputs = workflow.inputs || {};
@@ -115,12 +174,42 @@ export function App() {
     for (const name of previousInputs.current.removed) delete inputs[name];
     return inputs;
   };
-  const perform = async (action, name) => {
+  const clearInputsLookup = () => {
+    if (!inputLookup.current) return;
+    inputLookup.current = null;
+    setPending(previous => previous.filter(item => item !== 'inputs'));
+  };
+  const perform = async (action, name, lookup) => {
+    if (lookup) inputLookup.current = lookup;
     setPending(previous => [...previous, name]); setError('');
     try { await action(); } catch (error) { setError(error.message); }
-    finally { setPending(previous => previous.filter(item => item !== name)); }
+    finally {
+      if (!lookup) setPending(previous => previous.filter(item => item !== name));
+      else if (lookup === inputLookup.current) clearInputsLookup();
+    }
   };
+  const invalidateLaunch = () => {
+    runSeq.current++;
+    clearInputsLookup();
+    setRunRequest(null);
+  };
+  const draftAffectsPending = (entry, stepName) => {
+    if (!entry) return false;
+    if (!stepName) return true;
+    if (entry.rootOutput) return false;
+    if (!entry.rootStep && !entry.rootInput) return true;
+    const { workflow, report } = latest.current;
+    if (entry.rootStep) return upstreamSteps(workflow, stepName, report).has(entry.rootStep);
+    return upstreamInputs(workflow, stepName, report).includes(entry.rootInput);
+  };
+  const hasActiveDraft = stepName => Object.values(latest.current.drafts).some(entry => !entry.detached && draftAffectsPending(entry, stepName));
+  const hasBlockingDraft = stepName => Object.values(latest.current.drafts).some(entry => (entry.detached || entry.error) && draftAffectsPending(entry, stepName));
   const updateDraft = useCallback((id, entry) => {
+    const { runRequest, loadingInputs, standaloneNode, startingRun } = latest.current;
+    // The check queue clears before the input history lookup finishes.
+    const request = runRequest || (loadingInputs && inputLookup.current);
+    if (!startingRun && request?.seq === runSeq.current && !standaloneNode && !request.standalone
+      && entry && typeof entry === 'object' && !entry.detached && draftAffectsPending(entry, request.step)) invalidateLaunch();
     setDrafts(prev => {
       const value = typeof entry === 'function' ? entry(prev[id]) : entry;
       if (!value) {
@@ -132,16 +221,6 @@ export function App() {
       return { ...prev, [id]: value };
     });
   }, []);
-  const draftBlocks = (entry, stepName) => {
-    if (!entry.detached && !entry.error) return false;
-    if (!stepName) return true;
-    if (entry.rootOutput) return false;
-    if (!entry.rootStep && !entry.rootInput) return true;
-    const { workflow, report } = latest.current;
-    if (entry.rootStep) return upstreamSteps(workflow, stepName, report).has(entry.rootStep);
-    return upstreamInputs(workflow, stepName, report).includes(entry.rootInput);
-  };
-  const hasBlockingDraft = stepName => Object.values(latest.current.drafts).some(entry => draftBlocks(entry, stepName));
   const blurEditor = () => {
     const active = typeof document !== 'undefined' ? document.activeElement : null;
     if (active?.closest?.(`${editor}, #run-inputs`)) flushSync(() => active.blur());
@@ -172,7 +251,7 @@ export function App() {
     blurEditor();
     if (hasBlockingDraft()) { setError('Resolve or discard uncommitted drafts before continuing.'); return false; }
     const input = document.querySelector(editor + ' :invalid') || (includeForm && document.querySelector('#run-inputs :invalid'));
-    if (input && !input.reportValidity()) return false;
+    if (!reportInvalid(input)) return false;
     if (hasUnwiredOutputs?.(latest.current.workflow)) {
       setError('Connect each unwired output or choose Write value before continuing.');
       return false;
@@ -182,46 +261,69 @@ export function App() {
   const validPart = (stepName, includeForm = false) => {
     blurEditor();
     if (hasBlockingDraft(stepName)) { setError('Resolve or discard uncommitted drafts before continuing.'); return false; }
-    const boxInvalid = document.querySelector('.box-editor :invalid');
-    if (boxInvalid) { boxInvalid.reportValidity(); return false; }
+    if (!reportInvalid(document.querySelector('.box-editor :invalid'))) return false;
     if (includeForm) {
-      const formInvalid = document.querySelector('#run-inputs :invalid');
-      if (formInvalid) { formInvalid.reportValidity(); return false; }
+      if (!reportInvalid(document.querySelector('#run-inputs :invalid'))) return false;
     } else if (!latest.current.standaloneNode) {
       const needed = new Set(upstreamInputs(latest.current.workflow, stepName, latest.current.report));
       for (const field of document.querySelectorAll('#run-inputs [data-input]')) {
         if (!needed.has(field.getAttribute('data-input'))) continue;
-        const invalid = field.querySelector(':invalid');
-        if (invalid) { invalid.reportValidity(); return false; }
+        if (!reportInvalid(field.querySelector(':invalid'))) return false;
       }
     }
     const allowed = new Set([...upstreamSteps(latest.current.workflow, stepName, latest.current.report)].map(id => handle(['steps', id])));
     for (const node of document.querySelectorAll('.canvas-layout[data-editable] :is(.react-flow__node, .editor-inspector)')) {
       const id = node.getAttribute('data-id');
       if (!allowed.has(id) && parseBoundaryCard(id)?.kind !== 'inputs') continue;
-      const input = node.querySelector(':invalid');
-      if (input) { input.reportValidity(); return false; }
+      if (!reportInvalid(node.querySelector(':invalid'))) return false;
     }
     return true;
+  };
+  const ownsRunFocus = () => {
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    return !active || active === document.body || active === runInvokerRef.current || !!active.closest?.('#run-inputs');
+  };
+  const showInputs = (error = '') => {
+    // Mounting the drawer can blur the inspector as it becomes inert.
+    const allowFocus = ownsRunFocus();
+    setRunError(error); setEnterInputs(true);
+    setRunFocus({ id: ++focusSeq.current, kind: error ? 'error' : 'open', allowFocus });
   };
   const closeInputs = () => {
     setEnterInputs(false); setPartTarget(null); setStandaloneNode(null); setStandaloneInputs({});
   };
-  const cancelInputs = () => {
+  const cancelInputs = (restoreFocus = true) => {
     if (latest.current.startingRun) return;
-    runSeq.current++;
+    invalidateLaunch();
+    const seq = runSeq.current;
     closeInputs();
+    if (!restoreFocus) return;
+    const restore = () => {
+      if (runSeq.current !== seq) return;
+      const invoker = runInvokerRef.current;
+      const target = invoker?.isConnected ? invoker : toolbarRunRef.current;
+      target?.scrollIntoView?.({ block: 'nearest' });
+      target?.focus?.();
+    };
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(restore);
+    else restore();
+  };
+  const jumpToFirstProblem = () => {
+    if (enterInputs || waitingLaunch) cancelInputs(false);
+    const target = problemTarget(report.problems[0], workflow, '(inline)');
+    setFocusRequest({ id: ++focusReqSeq.current, ...(target || { showReport: true }) });
   };
   const replace = (node, back = '') => {
-    runSeq.current++;
+    invalidateLaunch();
     navSeq.current++;
     docId.current++;
     latest.current.drafts = {};
+    setFocusRequest(null);
     setDrafts({});
     dispatch({ type: 'reset', value: node.workflow });
     setOpened(previous => ({ name: node.name, version: node.version, workflow: node.workflow, key: previous.key + 1 }));
     setDiskChange(null); setDismissedDiskVersion('');
-    setRunId(''); setRecord(null); setStepRun(null); setInspectedNode(null); setReturnTo(null); closeInputs(); setRunRequest(null); setScreen('Canvas'); setRunInputs({}); setRunError(''); setPendingSource(null); setReturnRun(back);
+    setRunId(''); setRecord(null); setStepRun(null); setInspectedNode(null); setReturnTo(null); closeInputs(); setScreen('Canvas'); setRunInputs({}); setRunError(''); setPendingSource(null); setReturnRun(back);
   };
   const confirmReplace = (loaded, { back = '', startNav, startDoc, startCatalog, startKey = null, requireDiskChange = false }) => {
     leave(async () => {
@@ -283,13 +385,14 @@ export function App() {
   const inspectWorkflow = name => perform(async () => {
     if (startingRun) return;
     blurEditor();
+    clearInputsLookup();
     const seq = ++navSeq.current;
     try {
       for await (const node of call(op.show, name)) {
         if (seq !== navSeq.current) return;
         if (!node?.workflow) throw new Error('This node has no workflow to inspect.');
         runSeq.current++;
-        closeInputs(); setRunRequest(null); setReturnTo(null);
+        closeInputs(); setRunRequest(null); setReturnTo(null); setFocusRequest(null);
         setInspectedNode({ name, workflow: node.workflow });
         setRunId(''); setRecord(null); setScreen('Canvas');
       }
@@ -297,7 +400,7 @@ export function App() {
   }, 'open');
   const closeInspection = () => {
     navSeq.current++;
-    cancelInputs();
+    if (enterInputs || loadingInputs) cancelInputs();
     setInspectedNode(null);
   };
   const reloadFromDisk = name => perform(async () => {
@@ -452,20 +555,25 @@ export function App() {
     if (!latest.current.opened.name) return saveAs();
     if (valid()) write(latest.current.opened.name);
   };
+  const launch = (action, name = 'run') => {
+    if (latest.current.startingRun) return;
+    latest.current.startingRun = true;
+    clearInputsLookup();
+    setRunError('');
+    return perform(action, name);
+  };
   const run = seq => {
-    const activeSeq = seq ?? ++runSeq.current;
     const curWorkflow = latest.current.workflow;
     const curOpened = latest.current.opened;
     const targetKey = curOpened.key;
-    const isStale = () => latest.current.opened.key !== targetKey || runSeq.current !== activeSeq;
+    const isStale = () => latest.current.opened.key !== targetKey || runSeq.current !== seq;
     const hasConflict = !!latest.current.diskChange && latest.current.diskChange.name === curOpened.name;
     const useSaved = !!curOpened.version && !hasConflict && content(curWorkflow) === content(curOpened.workflow);
     const target = useSaved ? curOpened.name : curWorkflow;
     const basedOn = useSaved ? curOpened.version : '';
     const curValues = inputValues(curWorkflow, latest.current.runInputs);
-    return perform(async () => {
+    return launch(async () => {
       if (isStale()) return;
-      setRunError('');
       try {
         for await (const id of call(op.run, target, curValues, curOpened.name || 'Unsaved workflow', basedOn)) {
           if (isStale()) return;
@@ -474,12 +582,11 @@ export function App() {
       } catch (error) {
         if (isStale()) return;
         if (/changed on disk/i.test(error.message)) refreshCatalog(true);
-        setPartTarget(null); setRunError(error.message); setEnterInputs(true);
+        setPartTarget(null); showInputs(error.message);
       }
-    }, 'run');
+    });
   };
-  const startStandalone = (node, inputs, seq) => perform(async () => {
-    setRunError('');
+  const startStandalone = (node, inputs, seq) => launch(async () => {
     try {
       const origin = inspectedNode ? { kind: 'inspect', node: inspectedNode } : { kind: 'editor' };
       for await (const id of call(op.run, node.name, inputs, node.name, node.version || '')) {
@@ -494,14 +601,19 @@ export function App() {
         return;
       }
       if (!Object.keys(node.inputs || {}).length) throw error;
-      setRunError(error.message);
+      showInputs(error.message);
     }
-  }, 'run');
-  const runStandaloneNode = name => {
-    if (startingRun) return;
+  });
+  const rememberInvoker = invoker => {
+    runInvokerRef.current = invoker || (document.activeElement !== document.body && document.activeElement) || toolbarRunRef.current;
+  };
+  const runStandaloneNode = (name, invoker) => {
+    if (latest.current.startingRun) return;
+    rememberInvoker(invoker);
     blurEditor();
-    const seq = ++runSeq.current, nav = ++navSeq.current;
-    const stale = () => seq !== runSeq.current || nav !== navSeq.current;
+    clearInputsLookup();
+    const seq = ++runSeq.current, nav = ++navSeq.current, startRevision = latest.current.revision;
+    const stale = () => seq !== runSeq.current || nav !== navSeq.current || latest.current.revision !== startRevision;
     closeInputs(); setRunRequest(null);
     return perform(async () => {
       try {
@@ -513,10 +625,10 @@ export function App() {
           if (stale()) return;
           setRunId(''); setRecord(null);
           setStandaloneInputs(inputValues(node, previous?.inputs));
-          setStandaloneNode(node); setRunError(''); setEnterInputs(true);
+          setStandaloneNode(node); showInputs();
         }
       } catch (error) { if (!stale()) throw error; }
-    }, 'inputs');
+    }, 'inputs', { standalone: true, seq });
   };
   const dismissStepRun = () => setStepRun(null);
   const startPart = (stepName, partValues, seq) => {
@@ -525,16 +637,14 @@ export function App() {
     const curReport = latest.current.report;
     const curEditing = latest.current.editing;
     const targetKey = curOpened.key;
-    const activeSeq = seq ?? ++runSeq.current;
-    const isStale = () => latest.current.opened.key !== targetKey || runSeq.current !== activeSeq;
+    const isStale = () => latest.current.opened.key !== targetKey || runSeq.current !== seq;
     const hasConflict = !!latest.current.diskChange && latest.current.diskChange.name === curOpened.name;
     const isSavedClean = !!curOpened.name && !!curOpened.version && !hasConflict && content(curWorkflow) === content(curOpened.workflow)
       && !(curEditing && document.querySelector(editor + ' :is([data-draft="true"], :invalid)'));
     const target = isSavedClean ? curOpened.name : curWorkflow;
     const basedOn = isSavedClean ? curOpened.version : '';
-    return perform(async () => {
+    return launch(async () => {
       if (isStale()) return;
-      setRunError('');
       try {
         for await (const id of call(op['run part'], target, stepName, partValues, curOpened.name || 'Unsaved workflow', basedOn)) {
           if (isStale()) return;
@@ -544,7 +654,7 @@ export function App() {
       } catch (error) {
         if (isStale()) return;
         const needed = upstreamInputs(curWorkflow, stepName, curReport);
-        if (isPartInputError(error.message, needed)) { setRunError(error.message); setPartTarget(stepName); setEnterInputs(true); }
+        if (isPartInputError(error.message, needed)) { setPartTarget(stepName); showInputs(error.message); }
         else {
           setEnterInputs(false); setPartTarget(null); setRunError('');
           setStepRun({ id: '', step: stepName, snapshot: content(curWorkflow), record: null, error: formatPartError(error.message) });
@@ -552,19 +662,28 @@ export function App() {
       }
     }, 'run part');
   };
-  const runTo = stepName => {
+  const runTo = (stepName, invoker) => {
+    if (latest.current.startingRun) return;
+    rememberInvoker(invoker);
     blurEditor();
     const doc = content(latest.current.workflow);
     if (latest.current.checkedDocument === doc && latest.current.checkedRevision === revision && !validPart(stepName, false)) return;
+    clearInputsLookup();
     navSeq.current++;
     setRunRequest({ choice: 'part', step: stepName, seq: ++runSeq.current, document: doc });
   };
+  const inputLookupStale = (seq, stepName = '') => {
+    const { opened, workflow, revision } = latest.current;
+    const startNav = navSeq.current, startDoc = content(workflow);
+    return () => runSeq.current !== seq || latest.current.opened.key !== opened.key || navSeq.current !== startNav
+      || latest.current.revision !== revision || content(latest.current.workflow) !== startDoc || hasActiveDraft(stepName);
+  };
   const executePartRequest = (stepName, skipPrompt, seq) => {
+    if (latest.current.startingRun) return;
     const curWorkflow = latest.current.workflow;
     const curOpened = latest.current.opened;
     const curReport = latest.current.report;
-    const targetKey = curOpened.key;
-    const isStale = () => latest.current.opened.key !== targetKey || runSeq.current !== seq;
+    const isStale = inputLookupStale(seq, stepName);
     if (isStale()) return;
     if (!validPart(stepName, skipPrompt)) return;
     if (!skipPrompt && latest.current.enterInputs && latest.current.partTarget !== stepName) closeInputs();
@@ -585,8 +704,8 @@ export function App() {
         }
         if (isStale()) return;
         setRunInputs(current => ({ ...historyInputs(previous), ...inputValues(latest.current.workflow, current) }));
-        setRunError(''); setPartTarget(stepName); setEnterInputs(true);
-      }, 'inputs');
+        setPartTarget(stepName); showInputs();
+      }, 'inputs', runRequest);
       return;
     }
     const partValues = Object.fromEntries(needed.filter(inputName => Object.hasOwn(curValues, inputName)).map(inputName => [inputName, curValues[inputName]]));
@@ -595,11 +714,9 @@ export function App() {
   const requestInputs = seq => {
     const activeSeq = seq ?? ++runSeq.current;
     if (runSeq.current !== activeSeq) return;
-    const targetKey = latest.current.opened.key;
-    const isStale = () => latest.current.opened.key !== targetKey || runSeq.current !== activeSeq;
+    const isStale = inputLookupStale(activeSeq);
     if (standaloneNode) closeInputs();
-    else setPartTarget(null);
-    if (!Object.keys(latest.current.workflow.inputs || {}).length) { run(activeSeq); return; }
+    if (!Object.keys(latest.current.workflow.inputs || {}).length) { setPartTarget(null); run(activeSeq); return; }
     if (enterInputs && !partTarget && !standaloneNode) { runButton.current?.focus(); return; }
     perform(async () => {
       if (isStale()) return;
@@ -610,11 +727,12 @@ export function App() {
         catch (err) { if (isStale()) return; throw err; }
       }
       if (isStale()) return;
-      setRunInputs(historyInputs(previous)); setRunError(''); setEnterInputs(true);
-    }, 'inputs');
+      setRunInputs(historyInputs(previous)); setPartTarget(null); showInputs();
+    }, 'inputs', runRequest);
   };
   const requestRun = (choice = 'inputs') => {
-    if (!valid(choice === 'start') || latest.current.runDisabled) return;
+    if (latest.current.startingRun || !valid(choice === 'start') || latest.current.runDisabled) return;
+    clearInputsLookup();
     navSeq.current++;
     setRunRequest({ choice, seq: ++runSeq.current, document: content(latest.current.workflow) });
   };
@@ -624,6 +742,7 @@ export function App() {
     if (checked.document !== runRequest.document || (checked.revision ?? '') !== revision) return;
     setRunRequest(null);
     const isPart = runRequest.choice === 'part' || runRequest.choice === 'part-start';
+    if (hasActiveDraft(runRequest.step)) return;
     if (isPart) {
       if (!checked.error) executePartRequest(runRequest.step, runRequest.choice === 'part-start', runRequest.seq);
     } else if (!checked.error && !report.problems.length) {
@@ -631,10 +750,12 @@ export function App() {
     }
   }, [runRequest, checked, revision, workflow, screen]);
   const showRun = (id, editor = null, origin = null) => {
-    navSeq.current++; runSeq.current++;
+    const active = document.activeElement;
+    focusBack.current = latest.current.enterInputs && (!active || active === document.body || !!active.closest?.('#run-inputs'));
+    navSeq.current++; invalidateLaunch();
     setPreview(null); setReturnRun(''); setPendingSource(null); setRunPath([]);
     setFromEditor(editor === latest.current.opened.key); setReturnTo(origin);
-    closeInputs(); setInspectedNode(null);
+    closeInputs(); setInspectedNode(null); setFocusRequest(null);
     setRecord(previous => previous?.id === id ? previous : null); setRunId(id); setScreen('Canvas');
   };
   const backToEditing = () => {
@@ -670,26 +791,60 @@ export function App() {
     return () => window.removeEventListener('beforeunload', warn);
   }, []);
   const idle = () => screen === 'Canvas' && !runId && !inspectedNode && ownsPage();
-  const navigate = name => { if (valid()) { navSeq.current++; setScreen(name); } };
+  const navigate = name => { if (valid()) { navSeq.current++; setFocusRequest(null); setScreen(name); } };
+  const submitInputs = form => {
+    blurEditor();
+    if (!latest.current.startingRun && !runButton.current?.disabled) form?.requestSubmit();
+  };
+  const inputKeyDown = event => {
+    if (event.key !== 'Enter' || event.defaultPrevented || event.nativeEvent?.isComposing || owner()) return;
+    if (event.target.tagName !== 'INPUT' || event.target.closest?.('[role="combobox"], .box-picker-menu input')) return;
+    event.preventDefault();
+    if (event.repeat || event.shiftKey || event.altKey) return;
+    // The window shortcut handler skips prevented events, so handle Mod+Enter here too.
+    if ((event.ctrlKey || event.metaKey) && shortcut(event, true) !== 'run') return;
+    submitInputs(event.currentTarget);
+  };
+  useEffect(() => {
+    if (!waitingLaunch || screen !== 'Canvas') return;
+    // Cancel before the canvas can claim Escape for its selection.
+    const cancelLaunch = event => {
+      if (event.key !== 'Escape' || event.defaultPrevented || owner()) return;
+      event.preventDefault();
+      cancelInputs();
+    };
+    window.addEventListener('keydown', cancelLaunch, true);
+    return () => window.removeEventListener('keydown', cancelLaunch, true);
+  }, [waitingLaunch, screen]);
   useShortcuts({
     close: (event, typed) => {
       if (owner()) return false;
+      if (screen === 'Canvas' && (enterInputs || waitingLaunch)) { cancelInputs(); return; }
       if (typed) event.target.blur();
       else if (error) setError('');
       else if (guide) setGuide(false);
-      else if (screen === 'Canvas' && enterInputs) cancelInputs();
       else if (screen === 'Canvas' && inspectedNode) closeInspection();
       else if (screen === 'Canvas' && runId) { if (runPath.length) setRunPath(runPath.slice(0, -1)); else backToEditing(); }
       else return false;
     },
     screen: event => { if (owner()) return false; navigate(screens[Number(event.code.slice(-1)) - 1]); },
     save: () => { if (idle()) press(() => saveButton.current?.click()); },
-    run: () => { if (idle() || screen === 'Canvas' && standaloneNode && ownsPage()) press(() => runButton.current?.form ? runButton.current.form.requestSubmit() : runButton.current?.click()); },
+    run: event => {
+      if (event?.repeat || latest.current.startingRun) return;
+      if (screen === 'Canvas' && enterInputs && !runId) {
+        if (owner()) return false;
+        submitInputs(runButton.current?.form);
+      } else if (idle()) {
+        rememberInvoker();
+        press(() => requestRun());
+      }
+    },
     undo: () => { if (idle() && !enterInputs) press(() => dispatch({ type: 'undo' })); else return false; },
     redo: () => { if (idle() && !enterInputs) press(() => dispatch({ type: 'redo' })); else return false; },
     help: () => { if (!ownsPage()) return false; setKeys(true); },
   });
   const catalogActions = {
+    runInputsOpen: !runId && enterInputs, canvasCovered: !runId && enterInputs && narrow,
     availablePlugins, onAddPlugin: addPluginFromCanvas, onInspect: inspectWorkflow, onRunNode: runStandaloneNode,
     onOpen: name => perform(() => open(name), 'open'), opening: pending.includes('open'),
   };
@@ -730,7 +885,7 @@ export function App() {
             {shown && <small>{shown.started ? 'Started ' + new Date(shown.started).toLocaleString() : 'Not started'}</small>}</div>
           <span className={'state ' + shown?.state}>{shown?.state}</span>
           {shown && <Duration record={shown} />}
-          <button className="primary" title={tip('close', 'Back to editing')} disabled={pending.includes('open')} onClick={backToEditing}>Back to editing</button>
+          <button ref={backToEditingRef} className="primary" title={tip('close', 'Back to editing')} disabled={pending.includes('open')} onClick={backToEditing}>Back to editing</button>
           {!runPath.length && <>
           {record && record.state !== 'running' && record.state !== 'waiting' && <button disabled={pending.includes('again')} onClick={() => perform(async () => {
             for await (const id of call(op['runs again'], record.id)) showRun(id, fromEditor ? opened.key : null, returnTo);
@@ -757,35 +912,16 @@ export function App() {
             onChange={event => { const value = event.target.value; setWorkflow(current => set(current, ['doc'], value), descriptionVisit.current); }} />
           <span className="save-state">{unsaved ? 'Unsaved' : opened.version ? 'Saved' : 'Not saved'}</span>
           <button ref={saveButton} title={tip('save')} disabled={pending.includes('save')} onClick={save}>{pending.includes('save') ? 'Saving…' : 'Save'}</button>
-          <button ref={enterInputs ? undefined : runButton} type="button" title={tip('run', checked.error || runReason || 'Run')} className="primary"
-            disabled={runDisabled} onClick={() => requestRun()}>
-            <Icon name="run" />{pending.includes('run') ? 'Starting…' : pending.includes('inputs') ? 'Loading inputs…' : 'Run'}
+          {fresh && report.problems.length > 0 && <button type="button" className="quiet toolbar-problems" onClick={jumpToFirstProblem}>{report.problems.length} {report.problems.length === 1 ? 'problem' : 'problems'}</button>}
+          <button ref={toolbarRunRef} type="button" title={tip('run', checked.error || runReason || 'Run')} className="primary"
+            disabled={runDisabled} onClick={event => {
+              rememberInvoker(event?.currentTarget || toolbarRunRef.current);
+              requestRun();
+            }}>
+            <Icon name="run" />{pending.includes('run') ? 'Starting…' : loadingInputs ? 'Loading inputs…' : 'Run'}
           </button>
         </>}
       </div>
-        {!runId && enterInputs && <form id="run-inputs" className="run-panel" onSubmit={event => {
-          if (event.target !== event.currentTarget) return;
-          event.preventDefault();
-          if (standaloneNode) {
-            blurEditor();
-            const invalid = document.querySelector('#run-inputs :invalid');
-            if (invalid) { invalid.reportValidity(); return; }
-            if (!startingRun) startStandalone(standaloneNode, inputValues(standaloneNode, latest.current.standaloneInputs), ++runSeq.current);
-          } else if (partTarget) {
-            if (validPart(partTarget, true)) {
-              navSeq.current++;
-              setRunRequest({ choice: 'part-start', step: partTarget, seq: ++runSeq.current, document: content(latest.current.workflow) });
-            }
-          } else requestRun('start');
-        }}>
-          <h2>{standaloneNode ? 'Run ' + standaloneNode.name : partTarget ? 'Run to ' + partTarget : 'Run inputs'}</h2>
-          {messages.filter(message => !message.input).map((message, i) => <p className="problem" key={i}>{message.message}<DiagnosticAction message={message.message} onSecrets={() => navigate('Secrets')} onPlugins={() => navigate('Plugins')} /></p>)}
-          {grouped ? inputCards.map(card => <section className="run-group" key={card.nodeId}>
-            <h3 className="run-group-title">{card.title}</h3>{runFields(card.ports)}
-          </section>) : runFields(inputCards[0]?.ports || shownInputNames)}
-          <div className="row"><button ref={runButton} type="submit" className="primary" disabled={standaloneNode || partTarget ? startingRun : runDisabled} title={tip('run', (partTarget || standaloneNode ? '' : runReason) || (partTarget ? 'Run to ' + partTarget : 'Start run'))}><Icon name="run" />{pending.includes('run') || pending.includes('run part') ? 'Starting…' : partTarget ? 'Run to ' + partTarget : 'Start run'}</button>
-            <button type="button" disabled={startingRun} title={tip('close', 'Cancel')} onClick={cancelInputs}>Cancel</button></div>
-        </form>}
         {!runId && !inspectedNode && blockingDrafts.map(([id, entry]) => <div className="notice draft-warning" role="status" key={id}>
           <span>Preserved draft for {entry.path.join('.')}: <code>{entry.text}</code>{entry.error ? ' · ' + entry.error : ''}</span>
           <button type="button" onClick={() => updateDraft(id, null)}>Discard draft</button>
@@ -802,20 +938,52 @@ export function App() {
         </div>}
         {shown?.error && <div className="notice problem"><span>{shown.error}<DiagnosticAction message={shown.error} onSecrets={() => navigate('Secrets')} onPlugins={() => navigate('Plugins')} /></span></div>}
         <Source source={shown?.source} showRun={showRun} fail={setError} />
-        {runId && !record && !fromEditor ? <p className="loading">Opening run…</p> :
-          inspectedNode && !runId ? <Canvas key={'inspect:' + inspectedNode.name} workflow={inspectedNode.workflow} workflowName={inspectedNode.name} catalog={catalog} readOnlyMode="plugin" revision={revision} {...catalogActions} /> :
-          <Canvas key={runId && (!fromEditor || runPath.length) ? runId + JSON.stringify(runPath) : opened.key} workflowName={runId ? '' : opened.name || ''} workflow={fromEditor && !runPath.length && !record?.step ? { ...viewed, view: workflow.view } : viewed} catalog={catalog}
-            onEdit={runId ? undefined : setWorkflow} record={shown} stepRun={runId ? undefined : stepRun} onDismissStepRun={dismissStepRun} onOpenRun={id => showRun(id, opened.key)}
-            onRunPart={runId ? undefined : runTo} runningPart={pending.includes('run part')} revision={revision} drafts={runId ? undefined : drafts} onDraftChange={runId ? undefined : updateDraft} onManageSecrets={() => navigate('Secrets')} onOpenPlugins={() => navigate('Plugins')} onCatalogChanged={refreshCatalog}
-            trail={[opened.name || 'New workflow']} onFrom={!runPath.length && record?.workflow && record.finished && !pending.includes('from') ? from : undefined}
-            onCall={record && (path => setRunPath([...runPath, ...path]))}
-            onUse={!runId ? path => setPendingSource(path) : !runPath.length && fromEditor && record?.finished ? useValue : undefined} pendingSource={!runId && pendingSource} onConnected={() => setPendingSource(null)}
-            {...catalogActions} onSave={saveAs} onCheck={setChecked} />}
-        {shown && <details className="report run-outputs" open><summary>Run outputs</summary>
-          {shown.state === 'done' && shown.workflow && !Object.keys(shown.workflow.outputs || {}).length && !Object.keys(shown.outputs || {}).length
-            ? <p className="empty-outputs">No workflow outputs declared. Showing the last finished step above — use Give this back while editing to return outputs from this workflow.</p>
-            : <Value value={shown.outputs ?? undefined} port={{ fields: workflowDescription(report)?.outputs }} />}
-        </details>}
+        <div className="work-stage">
+          {runId && !record && !fromEditor ? <p className="loading">Opening run…</p> :
+            inspectedNode && !runId ? <Canvas key={'inspect:' + inspectedNode.name} workflow={inspectedNode.workflow} workflowName={inspectedNode.name} catalog={catalog} readOnlyMode="plugin" revision={revision} {...catalogActions} /> :
+            <Canvas key={runId && (!fromEditor || runPath.length) ? runId + JSON.stringify(runPath) : opened.key} workflowName={runId ? '' : opened.name || ''} workflow={fromEditor && !runPath.length && !record?.step ? { ...viewed, view: workflow.view } : viewed} catalog={catalog}
+              onEdit={runId ? undefined : setWorkflow} record={shown} stepRun={runId ? undefined : stepRun} onDismissStepRun={dismissStepRun} onOpenRun={id => showRun(id, opened.key)}
+              onRunPart={runId ? undefined : runTo} runningPart={startingRun} revision={revision} drafts={runId ? undefined : drafts} onDraftChange={runId ? undefined : updateDraft} onManageSecrets={() => navigate('Secrets')} onOpenPlugins={() => navigate('Plugins')} onCatalogChanged={refreshCatalog}
+              trail={[opened.name || 'New workflow']} onFrom={!runPath.length && record?.workflow && record.finished && !pending.includes('from') ? from : undefined}
+              onCall={record && (path => setRunPath([...runPath, ...path]))}
+              onUse={!runId ? path => setPendingSource(path) : !runPath.length && fromEditor && record?.finished ? useValue : undefined} pendingSource={!runId && pendingSource} onConnected={() => setPendingSource(null)}
+              {...catalogActions} onSave={saveAs} onCheck={setChecked} focusRequest={focusRequest} />}
+          {shown && <details key={(shown.id || '') + ':' + emptyOutputs} className="report run-outputs" open={!emptyOutputs}>
+            <summary>{emptyOutputs ? 'Run outputs · None declared (showing last step)' : 'Run outputs'}</summary>
+            {emptyOutputs
+              ? <p className="empty-outputs">No workflow outputs declared. Showing the last finished step above — use Give this back while editing to return outputs from this workflow.</p>
+              : <Value value={shown.outputs ?? undefined} port={{ fields: workflowDescription(report)?.outputs }} />}
+          </details>}
+          {!runId && enterInputs && <form id="run-inputs" key={runPromptKey} className="run-panel" noValidate onKeyDown={inputKeyDown} onSubmit={event => {
+            if (event.target !== event.currentTarget) return;
+            event.preventDefault();
+            if (latest.current.startingRun) return;
+            if (standaloneNode) {
+              blurEditor();
+              if (!reportInvalid(document.querySelector('#run-inputs :invalid'))) return;
+              startStandalone(standaloneNode, inputValues(standaloneNode, latest.current.standaloneInputs), ++runSeq.current);
+            } else if (partTarget) {
+              if (validPart(partTarget, true)) {
+                navSeq.current++;
+                setRunRequest({ choice: 'part-start', step: partTarget, seq: ++runSeq.current, document: content(latest.current.workflow) });
+              }
+            } else requestRun('start');
+          }}>
+            <header className="run-panel-head">
+              <h2>{standaloneNode ? 'Run ' + standaloneNode.name : partTarget ? 'Run to ' + partTarget : 'Run inputs'}</h2>
+            </header>
+            <div className="run-panel-body">
+              {messages.filter(message => !message.input).map((message, i) => <p className="problem" tabIndex={-1} key={i}>{message.message}<DiagnosticAction message={message.message} onSecrets={() => navigate('Secrets')} onPlugins={() => navigate('Plugins')} /></p>)}
+              {grouped ? inputCards.map(card => <section className="run-group" key={card.nodeId}>
+                <h3 className="run-group-title">{card.title}</h3>{runFields(card.ports)}
+              </section>) : runFields(inputCards[0]?.ports || shownInputNames)}
+            </div>
+            <div className="row run-panel-actions">
+              <button ref={runButton} type="submit" className="primary" disabled={standaloneNode || partTarget ? startingRun : runDisabled} title={tip('run', (partTarget || standaloneNode ? '' : runReason) || (partTarget ? 'Run to ' + partTarget : 'Start run'))}><Icon name="run" />{startingRun ? 'Starting…' : partTarget ? 'Run to ' + partTarget : 'Start run'}</button>
+              <button type="button" disabled={startingRun} title={tip('close', 'Cancel')} onClick={() => cancelInputs()}>Cancel</button>
+            </div>
+          </form>}
+        </div>
       </section>
     </div> : screen === 'Runs' ? <Runs showRun={showRun} fail={setError} trigger={runFilter} /> : screen === 'When' ?
       <When catalog={catalog} showSecrets={() => navigate('Secrets')} onSave={saveAs} perform={perform} pending={pending} ask={ask} fail={setError} showRun={showRun} showRuns={name => { setRunFilter(name); setScreen('Runs'); }} revision={revision} /> : screen === 'Secrets' ?

@@ -23,6 +23,7 @@ export type Reference = { step: string; input: string; from: string[]; path: Pat
 export type Report = { problems: Problem[]; unchecked: Problem[]; references: Reference[]; nodes: Record<string, Description> };
 export const emptyReport: Report = { problems: [], unchecked: [], references: [], nodes: {} };
 export type Path = (string | number)[];
+export type NavigationTarget = { nodeId: string; field?: Path };
 export const content = (workflow: Workflow | null): string => JSON.stringify(workflow && { ...workflow, view: undefined });
 
 export const type = (port?: Port): string => typeof port === 'string' ? port : port?.type || 'any';
@@ -108,6 +109,11 @@ export function duration(run: Run, now = Date.now()): string {
 
 export function inputValues(workflow: Workflow, values: Values = {}): Values {
   return Object.fromEntries(Object.keys(workflow.inputs || {}).filter(name => Object.hasOwn(values, name)).map(name => [name, values[name]]));
+}
+
+export function firstMissingRequiredInput(inputs: Record<string, Port> | undefined, values: Values = {}, order?: string[]): string | undefined {
+  if (!inputs) return;
+  return (order ?? Object.keys(inputs)).find(key => Object.hasOwn(inputs, key) && !isOptionalOrDefaulted(inputs[key]) && values?.[key] === undefined);
 }
 
 export function runMessages(message: string, inputs: string[]): { input?: string; message: string }[] {
@@ -468,6 +474,11 @@ export function decodeEscapedLiterals(value: any, port?: Port, boxInputs?: BoxIn
   return Object.fromEntries(entries);
 }
 
+export function exposedOutputName(workflow: Workflow, path: Path): string | undefined {
+  const source = '=' + path.join('.');
+  return Object.entries(workflow.outputs || {}).find(([, value]) => value === source)?.[0];
+}
+
 export function expose(workflow: Workflow, boundary: Boundary, step: string, port: string, description?: Port, options: {
   path?: Path; currentValue?: any; cardId?: string; newCardPosition?: { x: number; y: number }; newCardTitle?: string;
   boxInputs?: BoxInputResolver; targetPort?: Port;
@@ -784,6 +795,36 @@ export function layout(
     positions[id] = { x, y };
   }
   return { positions, depths: columns };
+}
+
+function boundaryTarget(workflow: Workflow, kind: Boundary, key: string): NavigationTarget | undefined {
+  if (!Object.hasOwn(workflow[kind] || {}, key)) return;
+  const card = boundaryCards(workflow, kind).find(card => card.ports.includes(key));
+  if (card) return { nodeId: card.nodeId, field: kind === 'inputs' ? ['inputs', key, 'default'] : ['outputs', key] };
+}
+
+export function problemTarget(problem: Problem, workflow: Workflow, scope = '(inline)'): NavigationTarget | undefined {
+  const { step, input } = problem;
+  if (step === scope) {
+    const [key, output] = input.split('.');
+    return input.startsWith('outputs.') ? boundaryTarget(workflow, 'outputs', output) : boundaryTarget(workflow, 'inputs', key);
+  }
+  if (!step.startsWith(scope + '/')) return;
+  const [name, enclosing] = step.slice(scope.length + 1).split('/');
+  if (Object.hasOwn(workflow.steps || {}, name) && workflow.steps?.[name]) {
+    const nodeId = handle(['steps', name]);
+    if (enclosing === undefined && (!input || input === 'use' || input === 'after')) return { nodeId };
+    return { nodeId, field: ['steps', name, 'in', (enclosing ?? input).split('.')[0]] };
+  }
+  if (name) return boundaryTarget(workflow, 'inputs', name.split('.')[0]);
+}
+
+export function referenceTarget(value: any, workflow: Workflow): NavigationTarget | undefined {
+  if (!reference(value)) return;
+  const [name, port] = value.slice(1).split('.');
+  if (name === 'inputs' && port) return boundaryTarget(workflow, 'inputs', port);
+  if (!name || !Object.hasOwn(workflow.steps || {}, name) || !workflow.steps?.[name]) return;
+  return { nodeId: handle(['steps', name]), field: port ? [name, port] : undefined };
 }
 
 export function problems(report: Report, where: string, input?: string): Problem[] {

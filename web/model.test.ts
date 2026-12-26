@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { exposedOutputName, firstMissingRequiredInput, problemTarget, referenceTarget } from './model';
 import { addBoundaryCard, boundaryCardNodeId, boundaryCards, deleteBoundaryPort, filterPlugins, lastFinishedStep, movePortToCard, parseBoundaryCard, removeBoundaryCard, renameBoundaryCard, resolveBoxInputs, workflowOutputSources } from './model';
 import { add, box, candidates, extend, place, quick, canReference, connect, connectAt, connectionProblem, content, copyText, commandText, diagnosticAction, duration, emptyReport, emptyValue, expose, extractChoices, formatPartError, copy, paste, clipboard, shortcut, shortcuts, findShortcuts, keysText, tip, filterRuns, graph, groups, handle, history, inputValues, isBoxPort, isListPort, isPartInputError, kind, move, parseHandle, layout, objectFields, reference, rename, runMessages, runTrail, runWorkflow, reveal, neighbour, set, stepLabel, textPreview, type, upstreamInputs, upstreamSteps, workflowDescription, fileInput, fileLabel, fileValue, type Workflow, type Description, type Port, type Reference, type Report, type History, type Run } from './model';
 
@@ -44,6 +45,65 @@ const refs: Reference[] = [
   { step: '(inline)', input: 'outputs.text', from: ['b', 'text'], path: ['outputs', 'text'] },
 ];
 const report = { ...emptyReport, references: refs };
+
+describe('workflow navigation', () => {
+  const workflow: Workflow = {
+    inputs: { goal: 'text', config: 'object' },
+    steps: { agent: { use: 'agent' } },
+    outputs: { answer: '=agent.result', details: '=agent.meta' },
+    view: { cards: { inputs: [{ id: 'in2', ports: ['config'] }], outputs: [{ id: 'out2', ports: ['details'] }] } },
+  };
+  const target = (step: string, input: string, scope?: string) => problemTarget({ step, input, message: 'Check this field' }, workflow, scope);
+  const nodeId = handle(['steps', 'agent']);
+  const goal = { nodeId: handle(['inputs']), field: ['inputs', 'goal', 'default'] };
+  const config = { nodeId: handle(['cards', 'inputs', 'in2']), field: ['inputs', 'config', 'default'] };
+
+  it('targets the step, its top-level input or the enclosing box', () => {
+    for (const input of ['', 'use', 'after']) expect(target('(inline)/agent', input)).toStrictEqual({ nodeId });
+    expect(target('(inline)/agent', 'goal')).toEqual({ nodeId, field: ['steps', 'agent', 'in', 'goal'] });
+    expect(target('(inline)/agent', 'a.b')).toEqual({ nodeId, field: ['steps', 'agent', 'in', 'a'] });
+    expect(target('(inline)/agent/model', 'key')).toEqual({ nodeId, field: ['steps', 'agent', 'in', 'model'] });
+    expect(target('(inline)/agent/tools/0', 'use')).toEqual({ nodeId, field: ['steps', 'agent', 'in', 'tools'] });
+    expect(target('(inline)/agent/tools.0', 'use')).toEqual({ nodeId, field: ['steps', 'agent', 'in', 'tools'] });
+    expect(target('saved/agent', 'tools.1', 'saved')).toEqual({ nodeId, field: ['steps', 'agent', 'in', 'tools'] });
+  });
+
+  it('targets the owning input or output card even for nested fields', () => {
+    expect(target('(inline)', 'goal')).toEqual(goal);
+    expect(target('saved', 'config.url', 'saved')).toEqual(config);
+    expect(target('(inline)', 'outputs.answer')).toEqual({ nodeId: handle(['outputs']), field: ['outputs', 'answer'] });
+    expect(target('(inline)', 'outputs.details.count')).toEqual({
+      nodeId: handle(['cards', 'outputs', 'out2']), field: ['outputs', 'details'],
+    });
+  });
+
+  it('targets input defaults on their owning cards when no step has that name', () => {
+    expect(target('(inline)/goal', 'use')).toEqual(goal);
+    expect(target('(inline)/config.0', 'use')).toEqual(config);
+    const shared = { ...workflow, inputs: { agent: 'text' } };
+    expect(problemTarget({ step: '(inline)/agent', input: 'use', message: 'Unknown node' }, shared)).toStrictEqual({ nodeId });
+  });
+
+  it('ignores problems outside the scope and missing steps or boundary ports', () => {
+    expect(target('saved/agent', 'goal')).toBeUndefined();
+    expect(target('(inline)/missing', 'goal')).toBeUndefined();
+    expect(target('(inline)/constructor', 'goal')).toBeUndefined();
+    expect(target('(inline)', 'missing')).toBeUndefined();
+    expect(target('(inline)', 'outputs.missing')).toBeUndefined();
+  });
+
+  it('links references to the producing step output or input default', () => {
+    for (const ref of ['=agent.meta', '=agent.meta.count']) {
+      expect(referenceTarget(ref, workflow)).toEqual({ nodeId, field: ['agent', 'meta'] });
+    }
+    expect(referenceTarget('=agent', workflow)).toEqual({ nodeId, field: undefined });
+    expect(referenceTarget('=inputs.goal', workflow)).toEqual(goal);
+    expect(referenceTarget('=inputs.config.url', workflow)).toEqual(config);
+    for (const ref of ['==agent.meta', 'plain', null, {}, '=missing.out', '=inputs.missing', '=constructor.out']) {
+      expect(referenceTarget(ref, workflow)).toBeUndefined();
+    }
+  });
+});
 
 describe('boundary cards', () => {
   it('distinguishes cards from step IDs, sockets and invalid handles', () => {
@@ -352,6 +412,22 @@ describe('document to graph', () => {
 });
 
 describe('running and values', () => {
+  it('finds the first missing required input in display order, skipping stale and optional entries', () => {
+    const inputs = {
+      label: { type: 'text', optional: true }, flag: { type: 'bool', default: false },
+      count: { type: 'number', default: 0 }, first: 'text', second: { type: 'text' },
+    };
+    const order = ['gone', 'label', 'flag', 'count', 'second', 'first'];
+    expect(firstMissingRequiredInput(inputs)).toBe('first');
+    expect(firstMissingRequiredInput(inputs, {}, order)).toBe('second');
+    expect(firstMissingRequiredInput(inputs, { second: '', first: undefined }, order)).toBe('first');
+    expect(firstMissingRequiredInput(inputs, {}, [])).toBeUndefined();
+    expect(firstMissingRequiredInput(undefined, {}, order)).toBeUndefined();
+    for (const value of [false, 0, '', null, [], {}]) {
+      expect(firstMissingRequiredInput(inputs, { first: value, second: value })).toBeUndefined();
+    }
+  });
+
   const waiting: Run = { node: 'tiny', state: 'waiting', inputs: {}, outputs: {} };
   it('selects runs and their breadcrumb paths from the original record tree at any depth', () => {
     const leaf: Run = { ...waiting, node: 'text.upper' };
@@ -625,6 +701,14 @@ describe('canvas building', () => {
     const root = { inputs: { text: { type: 'text', kind: 'text' } } };
     expect(workflowDescription({ ...emptyReport, nodes: { null: root } })).toBe(root);
   });
+  it('finds the first exact exposure of an output or its sub-field', () => {
+    const flow = { outputs: { escaped: '==a.reply', text: '=a.reply.text', reply: '=a.reply', alias: '=a.reply' } };
+    expect(exposedOutputName(flow, ['a', 'reply'])).toBe('reply');
+    expect(exposedOutputName(flow, ['a', 'reply', 'text'])).toBe('text');
+    expect(exposedOutputName(flow, ['a', 'reply', 'other'])).toBeUndefined();
+    expect(exposedOutputName({}, ['a', 'reply'])).toBeUndefined();
+  });
+
   it('exposes ports using ordinary declarations and references with unique names', () => {
     const asked = expose(tiny, 'inputs', 'a', 'text', { type: 'text', kind: 'text', default: 'hi' });
     expect(asked.inputs?.text2).toEqual({ type: 'text', default: 'hi' });
