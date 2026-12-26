@@ -4,18 +4,20 @@ import { op } from './client';
 import { filterRuns } from './model';
 import { Duration } from './Value';
 
-export function Runs({ showRun, fail, trigger = '' }) {
-  const [runs, setRuns] = useState([]), [node, setNode] = useState(''), [state, setState] = useState(''), [startedBy, setStartedBy] = useState(trigger);
+export function Runs({ showRun, fail, filters = { node: '', state: '', trigger: '' }, onFiltersChange }) {
+  const [runs, setRuns] = useState([]);
+  const { node, state, trigger } = filters;
+  const change = key => event => onFiltersChange({ ...filters, [key]: event.target.value });
   useReply(op.runs, [], setRuns, fail, 1000);
-  const rows = filterRuns(runs, node, state, startedBy);
+  const rows = filterRuns(runs, node, state, trigger);
   return <section className="runs"><h1>Runs</h1>
     {!runs.length && <p>Run a workflow on Canvas to see what each step received and returned.</p>}
-    <div className="run-filters row"><label>Workflow<select aria-label="Filter by workflow" value={node} onChange={event => setNode(event.target.value)}>
+    <div className="run-filters row"><label>Workflow<select aria-label="Filter by workflow" value={node} onChange={change('node')}>
       <option value="">All workflows and nodes</option>{[...new Set([node, ...runs.map(run => run.node)])].filter(Boolean).sort().map(name => <option key={name}>{name}</option>)}
-    </select></label><label>State<select aria-label="Filter by state" value={state} onChange={event => setState(event.target.value)}>
+    </select></label><label>State<select aria-label="Filter by state" value={state} onChange={change('state')}>
       <option value="">All states</option>{[...new Set([state, ...runs.map(run => run.state)])].filter(Boolean).sort().map(name => <option key={name}>{name}</option>)}
-    </select></label><label>Trigger<select aria-label="Filter by trigger" value={startedBy} onChange={event => setStartedBy(event.target.value)}>
-      <option value="">All triggers and manual runs</option>{[...new Set([startedBy, ...runs.map(run => run.trigger)])].filter(Boolean).sort().map(name => <option key={name}>{name}</option>)}
+    </select></label><label>Trigger<select aria-label="Filter by trigger" value={trigger} onChange={change('trigger')}>
+      <option value="">All triggers and manual runs</option>{[...new Set([trigger, ...runs.map(run => run.trigger)])].filter(Boolean).sort().map(name => <option key={name}>{name}</option>)}
     </select></label></div>
     {!rows.length ? runs.length > 0 && <p>No runs match these filters.</p> : <div className="table-scroll"><table>
       <thead><tr><th>Node</th><th>State</th><th>Created</th><th>Duration</th><th>Started by</th><th>Run</th></tr></thead>

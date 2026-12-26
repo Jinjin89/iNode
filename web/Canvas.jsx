@@ -6,8 +6,8 @@ import { call, op } from './client';
 import { Duration, Value } from './Value';
 import { Icon } from './Icon';
 import { NewSecretDialog } from './Secrets';
-import { candidates, describe, exposedOutputName, firstMissingRequiredInput, problemTarget, referenceTarget } from './model';
-import { addBoundaryCard, boundaryCards, deleteBoundaryPort, filterPlugins, INPUT_TYPE_PRESETS, isBoxPort, lastFinishedStep, movePortToCard, parseBoundaryCard, removeBoundaryCard, renameBoundaryCard, workflowOutputSources } from './model';
+import { cardDropOptions, diagnosticSecretName, layout, splice, upstreamScope, describe, exposedOutputName, firstMissingRequiredInput, problemTarget, referenceTarget } from './model';
+import { addBoundaryCard, boundaryCards, deleteBoundaryPort, filterPlugins, INPUT_TYPE_PRESETS, isBoxPort, lastFinishedStep, movePortToCard, parseBoundaryCard, removeOrPromoteBoundaryCard, renameBoundaryCard, workflowOutputSources } from './model';
 
 export function useReply(operation, args, receive, fail, interval = 0) {
   useEffect(() => {
@@ -31,16 +31,17 @@ export function useProposal(workflow, onEdit, scope = '(inline)', revision = '')
   useEffect(() => () => { connecting.current++; }, []);
   useEffect(() => { if (!onEdit) { connecting.current++; setNotice(null); } }, [onEdit]);
   useEffect(() => { if (notice && !notice.checking) { const timer = setTimeout(() => setNotice(null), 6000); return () => clearTimeout(timer); } }, [notice]);
-  const propose = async (build, rescue) => {
+  const propose = async (build, rescue, probing = false) => {
+    const valid = [];
     if (!latest.current.onEdit) return;
     const attempt = ++connecting.current, before = latest.current.workflow, startRevision = latest.current.revision, tries = [].concat(build(before));
     const edit = next => latest.current.onEdit(current => ({ ...next, view: next.view === before.view ? current.view : next.view }));
     let next, reason;
-    const show = (message, checking = false) => setNotice({ path: !rescue && next?.path && handle(next.socket || next.path), message, checking });
+    const show = (message, checking = false) => setNotice({ path: !probing && !rescue && next?.path && handle(next.socket || next.path), message, checking });
     const stale = () => {
       const current = latest.current;
       if (attempt !== connecting.current || !current.onEdit) return true;
-      const sameView = next?.workflow.view === before.view || JSON.stringify(before.view) === JSON.stringify(current.workflow.view);
+      const sameView = (!probing && next?.workflow.view === before.view) || JSON.stringify(before.view) === JSON.stringify(current.workflow.view);
       if (sameView && content(before) === content(current.workflow) && current.revision === startRevision) return false;
       show(latest.current.revision !== startRevision ? 'The project changed; try again.' : 'The workflow changed; try again.');
       return true;
@@ -50,17 +51,25 @@ export function useProposal(workflow, onEdit, scope = '(inline)', revision = '')
       try {
         for await (const report of call(op.check, JSON.parse(content(next.workflow)))) {
           if (stale()) return;
-          const problem = connectionProblem(report, next.path, scope);
-          if (problem) { reason ??= problem.message; show(problem.message); }
+          const problem = (next.paths || [next.path]).map(path => connectionProblem(report, path, scope)).find(Boolean);
+          if (problem) {
+            reason ??= problem.message;
+            if (!probing) show(problem.message);
+          } else if (probing) valid.push(next);
           else { setNotice(null); edit(next.workflow); return true; }
+          break;
         }
       } catch (error) { if (attempt === connecting.current) show(error.message); return; }
       if (stale()) return;
     }
     if (stale()) return;
+    if (probing) { setNotice(null); return { valid, firstReason: reason }; }
     if (rescue) { const { workflow, message } = rescue(reason, tries[0]); edit(workflow); setNotice({ message }); return false; }
   };
-  return [notice, propose, message => setNotice({ message }), () => { connecting.current++; setNotice(null); }];
+  const tell = (message, kind = 'problem') => setNotice({ message, kind });
+  const cancel = () => { connecting.current++; setNotice(null); };
+  const probe = tries => propose(() => tries, undefined, true);
+  return [notice, propose, tell, cancel, probe];
 }
 
 export const press = action => { document.activeElement?.blur(); requestAnimationFrame(action); };
@@ -91,7 +100,10 @@ export function Dialog({ label, onClose, className, closedby, children }) {
 
 export function DiagnosticAction({ message, onSecrets, onPlugins }) {
   const target = message ? diagnosticAction(message) : undefined;
-  if (target === 'Secrets' && onSecrets) return <button type="button" className="quiet diagnostic-action" onClick={onSecrets}>Open Secrets</button>;
+  if (target === 'Secrets' && onSecrets) {
+    const name = diagnosticSecretName(message);
+    return <button type="button" className="quiet diagnostic-action" onClick={() => name ? onSecrets(name) : onSecrets()}>Open Secrets</button>;
+  }
   if (target === 'Plugins' && onPlugins) return <button type="button" className="quiet diagnostic-action" onClick={onPlugins}>Open Plugins</button>;
   return null;
 }
@@ -107,13 +119,14 @@ function InlineEditor({ workflow, onEdit, catalog, onOpen, onSave, onUse, onMana
           onFocus={() => { visit.current = {}; }} onChange={event => { const doc = event.target.value; onEdit(current => set(current, ['doc'], doc || undefined), visit.current); }} />
         {onSave && <button type="button" onClick={() => onSave(() => latest.current, async name => { const accepted = await onUse(name); open(false); return accepted; })}>Save as</button>}
         <button type="button" title={tip('close', 'Back')} onClick={() => open(false)}>Back</button></div>
-      {children}<Canvas workflow={workflow} workflowName={workflowName} catalog={catalog} onEdit={onEdit} onOpen={onOpen} onSave={onSave} revision={revision} drafts={drafts} onDraftChange={onDraftChange} draftPrefix={draftPrefix} onManageSecrets={onManageSecrets && (() => { open(false); onManageSecrets(); })} onOpenPlugins={onOpenPlugins && (() => { open(false); onOpenPlugins(); })} onCatalogChanged={onCatalogChanged} availablePlugins={availablePlugins} onAddPlugin={onAddPlugin} trail={[...trail, label]} />
+      {children}<Canvas workflow={workflow} workflowName={workflowName} catalog={catalog} onEdit={onEdit} onOpen={onOpen} onSave={onSave} revision={revision} drafts={drafts} onDraftChange={onDraftChange} draftPrefix={draftPrefix} onManageSecrets={onManageSecrets && ((...args) => { open(false); onManageSecrets(...args); })} onOpenPlugins={onOpenPlugins && (() => { open(false); onOpenPlugins(); })} onCatalogChanged={onCatalogChanged} availablePlugins={availablePlugins} onAddPlugin={onAddPlugin} trail={[...trail, label]} />
     </Dialog>}
   </>;
 }
 
 const nodeMime = 'application/x-inode-node';
 const finishDraft = 'Finish or clear active edits first';
+const outsideCanvas = target => target?.closest?.('#run-inputs') || target?.closest?.('.drop-picker');
 
 function listHasDraft(drafts, path, prefix, except) {
   if (!drafts || !path.length) return false;
@@ -305,21 +318,23 @@ export function Field({ label, port = {}, value, onChange, catalog = [], path = 
   const structured = shape === 'object' && port.fields && (shownValue === undefined || shownValue !== null && typeof shownValue === 'object' && !Array.isArray(shownValue))
     || shape === 'list' && kind(port.item) !== 'any' && port.item && (shownValue === undefined || Array.isArray(shownValue));
   const controlKind = box(port) ? 'box' : structured ? 'structured' : shape === 'secret' ? 'secret' : json ? 'json' : shape === 'bool' ? 'bool' : shape === 'number' ? 'number' : shape === 'file' ? 'file' : 'text';
-  const [draft, setDraft] = useState('');
-  const [error, setError] = useState('');
-  const [editing, setEditing] = useState(false);
-  const editingRef = useRef(false);
+  const draftId = onDraftChange && path.length ? (draftPrefix ? draftPrefix + ':' : '') + handle(path) : '';
+  const saved = !closed && draftId && drafts?.[draftId];
+  const existing = saved && saved.shape === shape && saved.controlKind === controlKind ? saved : null;
+  const [draft, setDraft] = useState(existing?.text ?? '');
+  const [error, setError] = useState(existing?.error || '');
+  const [editing, setEditing] = useState(!!existing);
+  const editingRef = useRef(!!existing);
   const draftShapeRef = useRef(shape);
   const draftControlRef = useRef(controlKind);
-  const activeDraftRef = useRef('');
-  const hadDraftRef = useRef(false);
-  const draftTextRef = useRef('');
-  const draftErrorRef = useRef('');
+  const activeDraftRef = useRef(existing ? draftId : '');
+  const hadDraftRef = useRef(!!existing);
+  const draftTextRef = useRef(draft);
+  const draftErrorRef = useRef(error);
   const draftPathRef = useRef(path);
   draftPathRef.current = path;
   const onDraftChangeRef = useRef(onDraftChange);
   onDraftChangeRef.current = onDraftChange;
-  const draftId = onDraftChange && path.length ? (draftPrefix ? draftPrefix + ':' : '') + handle(path) : '';
   const rootPath = draftPrefix ? parseHandle(draftPrefix.split('/')[0]) : path;
   const rootStep = rootPath[0] === 'steps' ? String(rootPath[1]) : '';
   const rootInput = rootPath[0] === 'inputs' ? String(rootPath[1]) : '';
@@ -334,11 +349,16 @@ export function Field({ label, port = {}, value, onChange, catalog = [], path = 
   const text = shown === undefined || shape === 'file' && fileValue(shown) ? '' : json ? JSON.stringify(shown, null, 2) : String(shown);
   const receiveSecrets = useCallback(list => setSecrets(list), [revision]);
   useReply(shape === 'secret' && onChange && !closed && op['secret list'], [], receiveSecrets, setError);
-  useEffect(() => () => {
-    if (editingRef.current && activeDraftRef.current) {
-      onDraftChangeRef.current?.(activeDraftRef.current, prev => prev ? { ...prev, detached: true } : null);
+  useEffect(() => {
+    if (existing) {
+      control.current?.setCustomValidity(existing.error || '');
+      if (existing.detached) onDraftChange(draftId, prev => prev ? { ...prev, detached: false } : null);
     }
-    editingRef.current = false;
+    return () => {
+      if (editingRef.current && activeDraftRef.current) {
+        onDraftChangeRef.current?.(activeDraftRef.current, prev => prev ? { ...prev, detached: true } : null);
+      }
+    };
   }, []);
   useEffect(() => {
     if (hadDraftRef.current && activeDraftRef.current && drafts && !Object.hasOwn(drafts, activeDraftRef.current)) {
@@ -531,7 +551,7 @@ export function Field({ label, port = {}, value, onChange, catalog = [], path = 
       {[...new Set([...(shown ? [shown] : []), ...secrets])].map(name => <option key={name}>{name}</option>)}
     </select><div className="secret-actions">
       {onChange && <button type="button" className="quiet" onClick={() => setNewSecret(true)}>+ New secret…</button>}
-      {onManageSecrets && <button type="button" className="quiet manage-secrets" onClick={onManageSecrets}>Manage secrets</button>}
+      {onManageSecrets && <button type="button" className="quiet manage-secrets" onClick={() => onManageSecrets()}>Manage secrets</button>}
     </div>
     {newSecret && <NewSecretDialog existingNames={secrets} onClose={() => setNewSecret(false)} onCreated={name => {
       setSecrets(names => names.includes(name) ? names : [...names, name]); pickSecret(name);
@@ -581,30 +601,20 @@ function OutputPicker({ value, unwired, onChange, sources, path, socket, fieldPr
   return <Field {...fieldProps} label="Value" port="any" path={path} socket={socket} value={value} onChange={onChange} />;
 }
 
-function BoundaryPorts({ id, data, open, inspector, fieldProps, click, target, source, at, connectHere }) {
+function BoundaryPorts({ id, data, open, inspector, fieldProps, click, target, source, at, connectHere, addPort, cards }) {
   const { kind, cardId, primary, ports, workflow, workflowDefinition, workflowName, catalog, report, record, edit, fresh, choose, onManageSecrets, onOpenPlugins } = data;
   const input = kind === 'inputs', title = input ? 'Inputs' : 'Outputs';
-  const cards = open ? boundaryCards(workflow, kind) : [];
   const sources = open && !input ? workflowOutputSources(workflow, catalog, report) : [];
   const create = (names = []) => {
     const { card } = addBoundaryCard(workflow, kind, undefined, names);
     if (choose({ ids: [card.nodeId], field: 'title' })) edit(current => addBoundaryCard(current, kind, undefined, names).workflow);
   };
-  const addPort = () => {
-    const key = unique(workflow[kind], 'value');
-    if (!choose({ ids: [id], field: ['port-name', key] })) return;
-    if (!input) data.markUnwired(key, true);
-    edit(current => {
-      const next = set(current, [kind, key], input ? 'text' : '');
-      return primary ? next : movePortToCard(next, kind, key, cardId);
-    });
-  };
   return <div className={inspector ? 'inspector-section' : input ? undefined : 'outputs'}>
     {open && <div className="card-controls nodrag">
       <button type="button" onClick={() => create()}>+ New {title} card</button>
-      {!primary && <button type="button" onClick={() => {
-        if (choose({ ids: [handle([kind])] })) edit(current => removeBoundaryCard(current, kind, cardId));
-      }}>{Object.keys(ports).length ? 'Merge into ' + title : 'Remove card'}</button>}
+      {!primary && <button type="button" onClick={event => { event.stopPropagation(); data.remove(); }}>
+        {Object.keys(ports).length ? 'Move to ' + (cards[0]?.title || title) : 'Remove card'}
+      </button>}
     </div>}
     {Object.entries(ports).flatMap(([key, port]) => {
       const path = input ? ['inputs', key, 'default'] : ['outputs', key];
@@ -710,6 +720,22 @@ function Step({ id, data, width, height, inspector = false, children }) {
   const issues = step ? at() : Object.keys(ports).flatMap(key => at(kind === 'inputs' ? key : 'outputs.' + key));
   const ordered = step?.after?.length || Object.values(workflow.steps || {}).some(other => other.after?.includes(name));
   const title = step ? name : data.title;
+  const cards = open && !step ? boundaryCards(workflow, kind) : [];
+  const count = step ? 0 : Object.keys(ports).length;
+  const emptyBoundary = !step && !open && !count;
+  const canRemoveCard = open && !step && (!data.primary || !count && cards.length > 1);
+  const removeTitle = !canRemoveCard ? '' : data.primary ? 'Promote ' + cards[1].title
+    : count ? 'Move ' + count + (count === 1 ? ' port' : ' ports') + ' to ' + cards[0].title : 'Remove empty card';
+  const addLabel = kind === 'inputs' ? 'Add input' : 'Add output';
+  const addPort = () => {
+    const key = unique(workflow[kind], 'value');
+    if (!choose({ ids: [id], field: ['port-name', key] })) return;
+    if (kind === 'outputs') data.markUnwired(key, true);
+    edit(current => {
+      const next = set(current, [kind, key], kind === 'inputs' ? 'text' : '');
+      return data.primary ? next : movePortToCard(next, kind, key, data.cardId);
+    });
+  };
   const shownRecord = record || stepResult;
   const problem = shownRecord?.error || at('use').map(problem => problem.message).join('\n');
   const toggleLabel = data.open ? 'Collapse on canvas' : 'Expand on canvas';
@@ -718,21 +744,28 @@ function Step({ id, data, width, height, inspector = false, children }) {
   const Container = inspector ? 'aside' : 'article';
   const Section = inspector ? 'section' : 'div';
   return <Container ref={card} inert={inspector && data.runInputsOpen || undefined} tabIndex={-1} title={problem || undefined} data-id={inspector ? id : undefined} data-after={!!ordered} data-state={shownRecord?.state}
-    className={inspector ? 'inspector editor-inspector' : 'step ' + (open ? 'open ' : 'closed ') + (step && shownRecord?.state || '') + (issues.length ? ' has-problem' : '')}>
+    className={inspector ? 'inspector editor-inspector' : 'step ' + (open ? 'open ' : 'closed ') + (step && shownRecord?.state || '') + (issues.length ? ' has-problem' : '') + (emptyBoundary ? ' empty-boundary' : '') + (data.inRunScope ? ' in-run-scope' : '')}>
     <header className={inspector ? 'inspector-head' : undefined}>
       {step && (inspector || focus === 'name') ?
         <Named label="Step name" name={name} names={Object.keys(workflow.steps)} onChange={edit && fresh && (next => {
-          if (next !== name && choose({ ids: [handle(['steps', next])] })) edit(current => rename(current, 'steps', { [name]: next }, report));
+          if (next !== name) data.renameStep(name, next);
           else if (!inspector) choose({ ids: [id] });
         })} /> : open && !step ?
         <Named label="Card title" name={title} onChange={next => { if (next !== title) edit(current => renameBoundaryCard(current, kind, data.cardId, next)); }} />
         : <strong title={problem || (edit && step ? tip('rename', name + ' · double-click to rename') : title)} onDoubleClick={() => edit && step && choose({ ids: [id], field: 'name' })}>{title}</strong>}
-      {open && step && onRunPart && <button type="button" className={(inspector ? 'primary' : 'quiet') + ' nodrag run-part'} disabled={runningPart} title="Run workflow up to this step" onClick={event => { event.stopPropagation(); const invoker = event.currentTarget; press(() => invoker ? onRunPart(name, invoker) : onRunPart(name)); }}>Run to here</button>}
-      {edit && active && <button type="button" className="quiet nodrag expand-card" title={toggleLabel} aria-label={toggleLabel} aria-pressed={data.open}
+      {emptyBoundary && edit && <button type="button" className="quiet nodrag add-boundary-port" aria-label={addLabel} title={addLabel}
+        onClick={event => { event.stopPropagation(); addPort(); }}>+</button>}
+      {open && step && onRunPart && <button type="button" className={(inspector ? 'primary' : 'quiet') + ' nodrag run-part'} disabled={runningPart} title={data.runPartTitle || 'Run workflow up to this step'}
+        onMouseEnter={() => data.onRunHover(name)} onMouseLeave={() => data.onRunHover('')} onFocus={() => data.onRunHover(name)} onBlur={() => data.onRunHover('')}
+        onClick={event => { event.stopPropagation(); data.onRunHover(''); const invoker = event.currentTarget; press(() => invoker ? onRunPart(name, invoker) : onRunPart(name)); }}>Run to here</button>}
+      {edit && (active || data.open) && <button type="button" className="quiet nodrag expand-card" title={toggleLabel} aria-label={toggleLabel} aria-pressed={data.open}
         onClick={event => { event.stopPropagation(); toggle(); }}>{inspector ? toggleLabel : data.open ? '↙' : '↗'}</button>}
-      {open && step && <button type="button" className="quiet nodrag" aria-label="Delete step" title={tip('delete', 'Delete step')} onClick={remove}><Icon name="delete" /></button>}
+      {open && (step || canRemoveCard) && <button type="button" className="quiet nodrag" aria-label={step ? 'Delete step' : 'Remove ' + title + ' card'}
+        title={step ? tip('delete', 'Delete step') : removeTitle} onClick={event => { event.stopPropagation(); remove(); }}><Icon name="delete" /></button>}
       {inspector && <button type="button" className="quiet close" aria-label="Close" title={tip('close', 'Close')} onClick={() => choose({})}><Icon name="close" /></button>}
       {step && shownRecord && !inspector && <span className="step-status"><span className={'state ' + shownRecord.state}>{shownRecord.state}</span>{record && <Duration record={shownRecord} />}</span>}
+      {inspector && data.scopePreview && <small className="run-scope-hint">{data.scopePreview.steps.size} {data.scopePreview.steps.size === 1 ? 'step' : 'steps'}
+        {data.scopePreview.inputs.length ? ' · ' + data.scopePreview.inputs.length + (data.scopePreview.inputs.length === 1 ? ' input' : ' inputs') : ''}</small>}
     </header>
     <div className={inspector ? undefined : 'step-body'}>
     {step ? <>
@@ -776,7 +809,7 @@ function Step({ id, data, width, height, inspector = false, children }) {
           </div>;
         }))}
       </Section>
-    </> : <>{inspector && children}<BoundaryPorts {...{ id, data, open, inspector, fieldProps, click, target, source, at, connectHere }} /></>}
+    </> : <>{inspector && children}<BoundaryPorts {...{ id, data, open, inspector, fieldProps, click, target, source, at, connectHere, addPort, cards }} /></>}
     </div>
   </Container>;
 }
@@ -880,11 +913,12 @@ export function Canvas(props) {
   return <ReactFlowProvider><CanvasView {...props} /></ReactFlowProvider>;
 }
 
-function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, availablePlugins = [], onAddPlugin, onInspect, onRunNode, readOnlyMode, stepRun, onDismissStepRun, onOpenRun, onRunPart, runningPart, onManageSecrets, onOpenPlugins, onCatalogChanged, revision = '', drafts, onDraftChange, draftPrefix = '', onFrom, onCall, onOpen, onSave, opening, onCheck, onUse, pendingSource, onConnected, runInputsOpen = false, canvasCovered = false, focusRequest = null, scope = '(inline)', trail = ['Workflow'] }) {
+function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, availablePlugins = [], onAddPlugin, onInspect, onRunNode, readOnlyMode, stepRun, livePickRef, editorSelectionRef, onDismissStepRun, onOpenRun, openRunDisabled = false, onRetryFollow, onStopLiveRun, stoppingLiveRun, onTriggerFromRun, onRunPart, runningPart, runPartTitle, onManageSecrets, onOpenPlugins, onCatalogChanged, revision = '', drafts, onDraftChange, draftPrefix = '', onFrom, onCall, onOpen, onSave, opening, onCheck, onUse, pendingSource, onConnected, runInputsOpen = false, canvasCovered = false, focusRequest = null, scope = '(inline)', trail = ['Workflow'] }) {
   if (record || readOnlyMode === 'plugin') onEdit = undefined;
-  const [selected, setSelected] = useState({ ids: [] });
-  const select = choice => setSelected(previous => ({ ...choice, focusKey: (previous.focusKey ?? 0) + 1 }));
-  const lastEditorSelectionRef = useRef([]), userPickedInRunRef = useRef(false), previousRun = useRef(record?.id);
+  const localEditorSelRef = useRef([]), localLivePickRef = useRef({ runId: '', picked: false });
+  const lastEditorSelectionRef = editorSelectionRef || localEditorSelRef;
+  const manualLivePickRef = livePickRef || localLivePickRef;
+  const userPickedInRunRef = useRef(false), previousRun = useRef(record?.id);
   const [unwiredOutputs, setUnwiredOutputs] = useState(outputDrafts.get(workflow.outputs) ?? new Set());
   const markUnwired = (name, unwired) => setUnwiredOutputs(previous => {
     const next = new Set(previous);
@@ -903,16 +937,24 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
   useLayoutEffect(() => {
     if (workflow.outputs) outputDrafts.set(workflow.outputs, unwiredOutputs);
   }, [workflow.outputs, unwiredOutputs]);
-  const [catalogOpen, setCatalogOpen] = useState(true), [expandedCardId, setExpandedCardId] = useState('');
+  const [catalogOpen, setCatalogOpen] = useState(true), [pinnedCardIds, setPinnedCardIds] = useState(new Set());
+  const [runHoverStep, setRunHoverStep] = useState('');
   const dragSocket = useRef(null);
   const selecting = useStore(state => state.userSelectionActive);
-  const selectedId = !selecting && selected.ids.length === 1 ? selected.ids[0] : undefined;
-  useEffect(() => { setExpandedCardId(''); }, [selectedId]);
-  const toggle = () => setExpandedCardId(previous => previous === selectedId ? '' : selectedId);
+  const toggle = id => setPinnedCardIds(previous => {
+    const next = new Set(previous);
+    if (!next.delete(id)) next.add(id);
+    return next;
+  });
+  const remapPins = changes => setPinnedCardIds(previous => {
+    const next = new Set(previous);
+    for (const [from, to] of changes) if (next.delete(from) && to) next.add(to);
+    return next;
+  });
+  const [spliceHoverEdge, setSpliceHoverEdge] = useState(null), [dropPicker, setDropPicker] = useState(null);
   const [fitRequest, requestFit] = useState(0), [popup, setPopup] = useState(null), [extracting, setExtracting] = useState(null);
-  const [notice, propose, tell, cancel] = useProposal(workflow, onEdit, scope, revision);
+  const [notice, propose, tell, cancel, probe] = useProposal(workflow, onEdit, scope, revision);
   const canvas = useRef(null), frame = useRef(null), drag = useRef({}), latest = useRef({ workflow, onEdit });
-  latest.current = { workflow, onEdit };
   const flow = useReactFlow();
   const [checked, setChecked] = useState({ document: null, revision: '', report: emptyReport });
   const [error, setError] = useState('');
@@ -923,6 +965,7 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
   useReply(op.check, [definition], receive, fail);
   const report = checked.report;
   const fresh = checked.document === key && checked.revision === revision;
+  latest.current = { workflow, onEdit, revision, report, fresh, key };
   const id = useId();
   const records = record?.workflow ? record.steps || {} : record ? { node: record } : {};
   const width = useStore(state => state.width);
@@ -931,15 +974,30 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
   const height = useStore(state => state.height);
   const radius = useStore(state => Math.round(24 / state.transform[2]));
   const derived = graph(workflow, catalog, record, report, scope, width);
+  const validIds = ids => ids.filter(id => derived.nodes.some(node => node.id === id) || derived.edges.some(edge => edge.id === id));
+  const [selected, setSelected] = useState(() => ({ ids: !record && !readOnlyMode ? validIds(lastEditorSelectionRef.current) : [] }));
+  const select = choice => setSelected(previous => ({ ...choice, focusKey: (previous.focusKey ?? 0) + 1 }));
+  const selectedId = !selecting && selected.ids.length === 1 ? selected.ids[0] : undefined;
+  if (onEdit && pinnedCardIds.size) {
+    const bounds = Object.fromEntries(derived.nodes.map(node => [node.id,
+      pinnedCardIds.has(node.id) ? { ...sizes[node.id], width: cardGeometry.open } : node.measured]));
+    const { positions } = layout(derived.nodes.map(node => node.id), derived.edges, workflow.view?.positions, bounds, width);
+    for (const node of derived.nodes) node.position = positions[node.id];
+  }
   const ensureVisible = useCallback(element => {
     const shift = reveal(element.getBoundingClientRect(), canvas.current.querySelector('.drawing').getBoundingClientRect());
     if (shift.x || shift.y) { const view = flow.getViewport(); flow.setViewport({ ...view, x: view.x + shift.x, y: view.y + shift.y }); }
   }, [flow]);
   const choose = choice => {
-    document.activeElement?.blur();
+    const staying = choice.ids?.length === 1 && document.activeElement?.closest?.('.react-flow__node')?.getAttribute('data-id') === choice.ids[0];
+    if (!staying) document.activeElement?.blur();
     const invalid = canvas.current.querySelector(':is(.step, .editor-inspector) :invalid:not([data-unwired])');
-    if (invalid) { invalid.reportValidity(); return false; }
+    if (invalid) {
+      if (staying) document.activeElement.blur();
+      invalid.reportValidity(); return false;
+    }
     if (record) userPickedInRunRef.current = true;
+    else if (stepRunOpen) manualLivePickRef.current.picked = true;
     select({ ids: [], ...choice }); return true;
   };
   useLayoutEffect(() => {
@@ -956,8 +1014,7 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
       const candidateIds = userPickedInRunRef.current ? selected.ids : lastEditorSelectionRef.current;
       previousRun.current = record?.id;
       userPickedInRunRef.current = false;
-      const ids = returning ? candidateIds.filter(id => derived.nodes.some(node => node.id === id) || derived.edges.some(edge => edge.id === id)) : [];
-      select({ ids });
+      select({ ids: returning ? validIds(candidateIds) : [] });
     } else if (!record && !readOnlyMode) lastEditorSelectionRef.current = selected.ids;
   }, [record?.id, readOnlyMode, selected.ids]);
   const failed = Object.keys(records).find(name => records[name].state === 'failed');
@@ -993,24 +1050,77 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
   const child = records[name];
   const boundary = selectedId && parseBoundaryCard(selectedId);
   const edge = derived.edges.find(edge => edge.id === selectedId);
-  const remove = () => {
-    if (!onEdit || (!edge && !names.length)) return false;
-    if (edge && selection[0] === 'outputs' && selection.length === 2) markUnwired(selection[1], true);
-    onEdit(current => {
-      if (!edge) return names.reduce((next, name) => set(next, ['steps', name], undefined), current);
-      return set(current, selection, selection[0] === 'outputs' && selection.length === 2 ? '' : undefined);
-    });
-    select({ ids: [] });
+  const renameStep = (from, to) => {
+    const nextId = handle(['steps', to]);
+    if (!choose({ ids: [nextId] })) return;
+    remapPins([[handle(['steps', from]), nextId]]);
+    onEdit(current => rename(current, 'steps', { [from]: to }, report));
+  };
+  const remove = (ids = selected.ids) => {
+    if (!onEdit) return false;
+    if (edge && ids.includes(edge.id)) {
+      const output = selection[0] === 'outputs' && selection.length === 2;
+      if (output) markUnwired(selection[1], true);
+      onEdit(current => set(current, selection, output ? '' : undefined));
+      select({ ids: [] });
+      return;
+    }
+    const cards = ids.map(id => [id, parseBoundaryCard(id)]).filter(([, card]) => card)
+      .sort(([, a], [, b]) => Number(a.primary) - Number(b.primary));
+    const changes = [], messages = [];
+    let next = workflow, nextId;
+    for (const id of ids) {
+      const path = parseHandle(id), name = path[1];
+      if (path.length !== 2 || path[0] !== 'steps' || !next.steps?.[name]) continue;
+      next = set(next, ['steps', name], undefined);
+      changes.push([id]);
+    }
+    for (const [id, card] of cards) {
+      const result = removeOrPromoteBoundaryCard(next, card.kind, card.cardId);
+      if (!result) continue;
+      next = result.workflow;
+      nextId = result.nextNodeId;
+      changes.push([id]);
+      if (result.promotedFrom) changes.push([result.promotedFrom, nextId]);
+      if (result.movedCount) messages.push('Moved ' + result.movedCount + (result.movedCount === 1 ? ' port' : ' ports') + ' to ' + result.targetTitle + '.');
+    }
+    if (!changes.length) {
+      if (cards.length) tell('Delete ports individually in the inspector.', 'info');
+      return false;
+    }
+    onEdit(() => next);
+    remapPins(changes);
+    setRunHoverStep('');
+    select({ ids: ids.length === 1 && nextId ? [nextId] : [] });
+    if (messages.length) tell(messages.join(' ') + ' Press Undo to restore.', 'info');
   };
   const grouping = !!onEdit && names.length >= 1 && fresh && !notice?.checking;
   const stepRecords = !record && stepRun?.record?.workflow ? stepRun.record.steps || {} : {};
   const failedStepRun = Object.keys(stepRecords).find(key => stepRecords[key]?.state === 'failed');
-  const inspectedName = !record && stepRun ? (stepRecords[name] ? name : stepRun.record?.state === 'failed' && failedStepRun ? failedStepRun : stepRun.step && stepRecords[stepRun.step] ? stepRun.step : '') : '';
+  const live = !record && stepRun?.record;
+  const liveRunning = live?.state === 'running' || live?.state === 'waiting' || (!live && !stepRun?.error && !!stepRun?.id);
+  const fullDone = !stepRun?.step && live?.state === 'done';
+  const showOutputs = fullDone && !step && !!(Object.keys(live.workflow?.outputs || {}).length || Object.keys(live.outputs || {}).length);
+  const inspectedName = stepRecords[name] ? name
+    : live?.state === 'failed' && failedStepRun ? failedStepRun
+    : stepRun?.step && stepRecords[stepRun.step] ? stepRun.step
+    : fullDone && !step && !showOutputs ? lastFinishedStep(live) : '';
   const inspected = inspectedName ? stepRecords[inspectedName] : null;
   const stepRunStale = !!stepRun && stepRun.snapshot !== key;
   const stepRunTime = stepRun?.record && (stepRun.record.finished || stepRun.record.started || stepRun.record.created);
   const stepRunTimeLabel = stepRun?.record?.finished ? 'Finished ' : stepRun?.record?.started ? 'Started ' : stepRun?.record?.created ? 'Created ' : '';
-  const stepRunOpen = !record && !!stepRun && (!!inspected || !!stepRun.error || stepRun.record?.state === 'running' || stepRun.record?.state === 'waiting' || stepRun.record?.state === 'failed');
+  const stepRunOpen = !record && !!stepRun && !!(live || stepRun.error || stepRun.id);
+  useEffect(() => {
+    if (!stepRun?.id) return;
+    if (manualLivePickRef.current.runId !== stepRun.id) manualLivePickRef.current = { runId: stepRun.id, picked: false };
+    if (document.activeElement?.closest?.('input, textarea, select, [contenteditable]')) return;
+    const current = manualLivePickRef.current;
+    if (failedStepRun && !current.picked && !current.revealed && workflow.steps?.[failedStepRun]) {
+      current.revealed = true;
+      select({ ids: [handle(['steps', failedStepRun])] });
+    }
+  }, [stepRun?.id, failedStepRun]);
+  useEffect(() => { setRunHoverStep(''); }, [runningPart, stepRunOpen, stepRun?.id, record?.id]);
   const previousResult = useRef(null);
   useEffect(() => {
     const opened = stepRunOpen && (!previousResult.current || previousResult.current.id !== stepRun.id);
@@ -1021,13 +1131,37 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
       heading.closest('.inspector').scrollTop = 0;
       if (document.activeElement === document.body) heading.focus({ preventScroll: true });
     }
-    const element = canvas.current.querySelector('.step.open') || canvas.current.querySelector('.react-flow__node.selected');
+    const element = canvas.current.querySelector('.react-flow__node.selected');
     if (element) ensureVisible(element);
   }, [stepRunOpen, stepRun?.id, ensureVisible]);
   const pointer = useRef(null), active = useSyncExternalStore(watch, owner) === (canvas.current?.closest('dialog') ?? null), panning = useKeyPress(active ? 'Space' : null);
-  const open = (client, from) => {
+  const dropPanel = useRef(null), dropPointer = useRef(null);
+  const prevRunInputsOpen = useRef(runInputsOpen);
+  useLayoutEffect(() => {
+    if (prevRunInputsOpen.current !== runInputsOpen) cancel();
+    prevRunInputsOpen.current = runInputsOpen;
+  }, [runInputsOpen]);
+  useEffect(() => { setDropPicker(null); }, [workflow, revision, record, runInputsOpen]);
+  useEffect(() => {
+    if (!dropPicker) return;
+    const panel = dropPanel.current;
+    panel.focus({ preventScroll: true });
+    dropPointer.current = null;
+    const down = event => { if (!panel.contains(event.target)) setDropPicker(null); };
+    document.addEventListener('pointerdown', down, true);
+    return () => document.removeEventListener('pointerdown', down, true);
+  }, [dropPicker?.options]);
+  useEffect(() => {
+    dropPanel.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
+  }, [dropPicker?.index]);
+  const dataEdge = edgeId => edgeId && report.references.find(ref => handle(ref.path) === edgeId);
+  const open = (client, from, spliceEdgeId) => {
+    if (spliceEdgeId && !fresh) return tell('Wait for checking to finish before splicing.');
+    const ref = dataEdge(spliceEdgeId);
+    const spliceTarget = ref && { from: ref.from, path: ref.path, revision, doc: key };
     const box = canvas.current.querySelector('.drawing').getBoundingClientRect();
-    cancel(); setPopup({ at: flow.screenToFlowPosition(client ?? { x: box.left + box.width / 2, y: box.top + box.height / 2 }), from });
+    cancel(); setDropPicker(null);
+    setPopup({ at: flow.screenToFlowPosition(client ?? { x: box.left + box.width / 2, y: box.top + box.height / 2 }), from, spliceEdgeId, spliceTarget });
   };
   const closePopup = () => setPopup(null);
   const dismissPopup = () => { cancel(); closePopup(); canvas.current.querySelector('.react-flow').focus(); };
@@ -1045,24 +1179,70 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
       path, currentValue: value, newCardPosition, cardId: '', boxInputs: resolveBoxInputs(catalog, report), targetPort,
     }), path };
   });
-  const dropOnCard = (from, targetId) => {
+  const dropOnCard = async (from, targetId, client) => {
     if (!targetId || !derived.nodes.some(node => node.id === targetId)) return;
     if (targetId === from.nodeId) return tell('Connect to another step or Outputs card.');
     const card = parseBoundaryCard(targetId);
     if (card?.kind === 'inputs') return tell('Outputs cannot connect into Inputs.');
     if (card?.kind === 'outputs') return exposePort(from, undefined, card.cardId);
     const [kind, name] = parseHandle(targetId);
-    const step = kind === 'steps' && workflow.steps?.[name];
-    if (!step) return;
-    const options = candidates(name, describe(step.use, catalog), from)
-      .filter(choice => choice.target[2] === 'after' || step.in?.[choice.port] === undefined);
-    if (!options.length) return tell('No empty inputs on this step.');
-    return propose(current => options.map(({ source, target, wrapList }) => ({
-      workflow: connectAt(current, source, target, undefined, wrapList), path: target,
-    })));
+    if (kind !== 'steps') return;
+    if (!fresh || !latest.current.fresh || latest.current.key !== key || latest.current.revision !== revision) {
+      tell('Wait for checking to finish before connecting.'); return;
+    }
+    const options = cardDropOptions(workflow, from.path, name, catalog, report);
+    if (!options.length) return tell('No open inputs on this step.');
+    const result = await probe(options.map(option => ({ ...option, path: option.target })));
+    if (!result) return;
+    if (!result.valid.length) return tell(result.firstReason || 'This output does not fit any open input on ' + name + '.');
+    if (result.valid.length === 1) return propose(() => result.valid[0]);
+    const box = canvas.current.querySelector('.drawing').getBoundingClientRect();
+    setDropPicker({ at: { x: client.x - box.left, y: client.y - box.top }, source: from.path, options: result.valid, index: 0 });
+  };
+  const pickPort = option => {
+    setDropPicker(null);
+    return propose(() => option);
+  };
+  const dismissPicker = () => {
+    setDropPicker(null);
+    canvas.current.querySelector('.react-flow')?.focus();
+  };
+  const portKey = event => {
+    const { options, index } = dropPicker;
+    if (event.key === 'Tab') { setDropPicker(null); return; }
+    if (!['ArrowDown', 'ArrowUp', 'Enter', 'Escape'].includes(event.key)) return;
+    event.stopPropagation(); event.preventDefault();
+    if (event.key === 'Escape') dismissPicker();
+    else if (event.key === 'Enter') {
+      if (!(event.ctrlKey || event.metaKey || event.shiftKey || event.altKey)) return pickPort(options[index]);
+    } else setDropPicker({ ...dropPicker, index: (index + (event.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length });
+  };
+  const edgeAt = target => {
+    const hit = target.closest?.('.react-flow__edge');
+    const id = hit?.getAttribute('data-id') || hit?.getAttribute('data-testid')?.replace(/^rf__edge-/, '');
+    return dataEdge(id) && derived.edges.some(edge => edge.id === id) ? id : null;
+  };
+  const spliceEdge = async (edgeId, use, position, target) => {
+    const current = latest.current;
+    if (!fresh || !current.fresh) { tell('Wait for checking to finish before splicing.'); return false; }
+    const ref = current.report.references.find(ref => handle(ref.path) === edgeId);
+    if (!ref || current.revision !== (target?.revision ?? revision) || current.key !== (target?.doc ?? key) ||
+      target && (handle(target.from) !== handle(ref.from) || handle(target.path) !== handle(ref.path))) {
+      tell('This connection changed. Select it again to splice.'); return false;
+    }
+    const spliced = splice(current.workflow, edgeId, use, position, catalog, current.report);
+    if (!spliced) { tell('Only data connections can be spliced.'); return false; }
+    if (!spliced.tries.length) { tell(use + ' has no matching inputs and outputs to splice here.'); return false; }
+    if (!await propose(() => spliced.tries)) return false;
+    select(newStepSelection(spliced.name, use));
+    return true;
   };
   const pick = async (use, isBox, candidate) => {
-    const { at, from } = popup;
+    const { at, from, spliceEdgeId } = popup;
+    if (spliceEdgeId) {
+      if (await spliceEdge(spliceEdgeId, use, at, popup.spliceTarget)) closePopup();
+      return;
+    }
     if (from && !exists(from)) { dismissPopup(); return; }
     if (!from) { if (addStep(use, at)) closePopup(); return; }
     if (isBox) {
@@ -1083,8 +1263,10 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
   };
   useShortcuts({
     close: (event, typed) => {
+      if (notice?.checking) { cancel(); return; }
       if (runInputsOpen) return false;
-      if (typed) event.target.blur();
+      if (dropPicker) dismissPicker();
+      else if (typed) event.target.blur();
       else if (pendingSource) cancelPending();
       else if (selected.ids.length) choose({});
       else return false;
@@ -1094,19 +1276,22 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
         const panel = event.target?.closest?.('.inspector');
         if (panel && panel.scrollHeight > panel.clientHeight) return false;
       }
-      const next = neighbour(derived.nodes.filter(node => node.data.kind === 'step'), selectedId, event.key);
+      const next = !selectedId && derived.nodes.find(node => node.data.kind === 'step')?.id || neighbour(derived.nodes, selectedId, event.key);
       if (next) choose({ ids: [next] }); else return false;
     },
-    delete: remove,
+    delete: () => remove(),
     catalog: () => { if (onOpen || onEdit) setCatalogOpen(open => !open); else return false; },
     all: () => choose({ ids: Object.keys(workflow.steps || {}).map(id => handle(['steps', id])) }),
     rename: () => { if (onEdit && name) choose({ ids: [selectedId], field: 'name' }); else return false; },
     group: () => { if (grouping) makeNode(); else return false; },
-    find: () => { if (onEdit) open(pointer.current); else return false; },
+    find: () => {
+      if (!onEdit) return false;
+      open(pointer.current, undefined, dataEdge(edge?.id) ? edge.id : undefined);
+    },
     zoomIn: () => flow.zoomIn(), zoomOut: () => flow.zoomOut(),
     fit: () => requestFit(value => value + 1),
-    fitSelected: () => { const picked = derived.nodes.filter(node => selected.ids.includes(node.id)); if (picked.length) flow.setViewport(fitted(picked, width, height)); else return false; },
-  }, event => active && !canvasCovered && !event.target?.closest?.('#run-inputs'));
+    fitSelected: () => { const picked = nodes.filter(node => selected.ids.includes(node.id)); if (picked.length) flow.setViewport(fitted(picked, width, height)); else return false; },
+  }, event => active && !canvasCovered && !outsideCanvas(event.target));
   useEffect(() => {
     const view = canvas.current.querySelector('.drawing');
     const wheel = event => {
@@ -1124,7 +1309,7 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
   }, [flow]);
   useEffect(() => {
     const clip = event => {
-      if (canvasCovered || event.target?.closest?.('#run-inputs') || document.activeElement?.closest?.('#run-inputs')) return;
+      if (canvasCovered || outsideCanvas(event.target) || outsideCanvas(document.activeElement)) return;
       if (!active || event.target.closest('input, textarea, select, [contenteditable]')) return;
       if (event.type === 'copy' && typeof window !== 'undefined' && window.getSelection?.()?.toString()) return;
       if (event.type === 'paste') {
@@ -1135,7 +1320,7 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
       } else {
         if (!names.length || !fresh || event.type === 'cut' && !onEdit) return;
         event.clipboardData.setData('text/plain', copy(workflow, names, report, Object.fromEntries(derived.nodes.map(node => [node.id, node.position]))));
-        if (event.type === 'cut') remove();
+        if (event.type === 'cut') remove(names.map(name => handle(['steps', name])));
       }
       event.preventDefault();
     };
@@ -1226,16 +1411,21 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
     ...previous,
     [field]: previous[field].includes(label) ? previous[field].filter(item => item !== label) : [...previous[field], label],
   }));
+  const scopePreview = runHoverStep && fresh && workflow.steps?.[runHoverStep] ? upstreamScope(workflow, runHoverStep, report) : null;
   const nodes = derived.nodes.map(node => {
-    const active = node.id === selectedId, open = !!onEdit && active && expandedCardId === node.id;
-    return { ...node, measured: sizes[node.id] || node.measured,
+    const active = node.id === selectedId, open = !!onEdit && pinnedCardIds.has(node.id);
+    return { ...node, measured: (open && sizes[node.id]) || node.measured,
       style: open ? { ...node.style, width: cardGeometry.open, height: 'auto' } : node.style, selected: selected.ids.includes(node.id),
       data: { ...node.data, stepResult: node.data.kind === 'step' ? stepRecords[node.data.name] : undefined,
         workflow, catalog, edit: onEdit, report, scope, onOpen, onSave, onManageSecrets, onOpenPlugins, onCatalogChanged, revision, drafts, onDraftChange, draftPrefix,
-        onRunPart, runningPart, trail, notice, propose, pendingSource, wire, fresh, availablePlugins, onAddPlugin, workflowDefinition: definition, workflowName, dragSocket, exposePort,
-        active, open, toggle, unwiredOutputs, markUnwired, runInputsOpen, onJumpReference, jumpToOutput, focusKey: active ? selected.focusKey : undefined, focus: active ? selected.field : undefined, choose, remove, ensureVisible },
+        onRunPart, runningPart, runPartTitle, trail, notice, propose, pendingSource, wire, fresh, availablePlugins, onAddPlugin, workflowDefinition: definition, workflowName, dragSocket, exposePort,
+        inRunScope: scopePreview?.nodeIds.has(node.id), onRunHover: setRunHoverStep, scopePreview: node.data.name === runHoverStep ? scopePreview : null,
+        active, open, toggle: () => toggle(node.id), unwiredOutputs, markUnwired, runInputsOpen, onJumpReference, jumpToOutput, focusKey: active ? selected.focusKey : undefined, focus: active ? selected.field : undefined, choose, renameStep, remove: () => remove([node.id]), ensureVisible },
     };
   });
+  const edges = derived.edges.map(edge => ({ ...edge, selected: edge.id === selectedId,
+    className: (edge.className || '') + (scopePreview?.edgeIds.has(edge.id) ? ' in-run-scope' : '') + (edge.id === spliceHoverEdge ? ' splice-target' : ''),
+  }));
   const selectedNode = nodes.find(node => node.id === selectedId);
   const selectedCard = boundary && selectedNode?.data;
   const closeInspector = <button type="button" className="quiet close" title={tip('close', 'Close')} onClick={() => choose({})}><Icon name="close" />Close</button>;
@@ -1245,7 +1435,7 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
   const Result = selectedNode || edge ? 'section' : 'aside';
   const result = stepRunOpen && <Result inert={Result === 'aside' && runInputsOpen || undefined} className={selectedNode || edge ? 'inspector-section step-result' : 'inspector step-result'}>
     <div className="step-result-head">
-      <h3 tabIndex={-1}>{selectedNode && 'Step Result · '}{inspectedName || stepRun.step || 'Step Result'}</h3>
+      <h3 tabIndex={-1}>{showOutputs ? 'Run outputs' : <>{selectedNode && 'Step Result · '}{inspectedName || stepRun.step || 'Step Result'}</>}</h3>
       {onDismissStepRun && <button type="button" className="quiet close" title="Dismiss" onClick={onDismissStepRun}><Icon name="close" />Dismiss</button>}
     </div>
     <div className="step-result-meta">
@@ -1254,16 +1444,26 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
       {stepRunStale && <span className="stale-badge">From earlier run</span>}
     </div>
     {(stepRun.id || stepRunTime) && <small>{stepRun.id && 'Run ' + stepRun.id}{stepRun.id && stepRunTime && ' · '}{stepRunTime && stepRunTimeLabel + new Date(stepRunTime).toLocaleString()}</small>}
+    {stepRun.followError && <p className="problem">{stepRun.followError} {onRetryFollow && <button type="button" onClick={onRetryFollow}>Retry</button>}</p>}
     {resultError && <p className="problem">{resultError}<DiagnosticAction message={resultError} onSecrets={onManageSecrets} onPlugins={onOpenPlugins} /></p>}
-    {inspected ? <>
+    {showOutputs ? <Value value={live.outputs} port={{ fields: workflowDescription(report)?.outputs }} /> : inspected ? <>
       <h4>Returned</h4><Value value={inspected.outputs ?? undefined} port={{ fields: resultNode?.outputs }} path={[inspectedName]} onUse={onUse} />
       <details className="step-result-received"><summary>Received</summary><Value value={inspected.inputs ?? undefined} port={{ fields: resultNode?.inputs }} /></details>
-    </> : !stepRun.error && <small>{stepRun.step ? 'Running up to ' + stepRun.step + '…' : 'Select a step that ran to inspect its result.'}</small>}
+      {stepRun.id && onOpenRun && Object.entries(inspected.steps || {}).map(([key, call]) =>
+        <button type="button" className="call" key={key} disabled={openRunDisabled} onClick={() => onOpenRun(stepRun.id, [inspectedName, key])}>
+          {inspected.workflow ? key : 'Call ' + key} · {call.node} · <span className={'state ' + call.state}>{call.state}</span> · <Duration record={call} />
+        </button>)}
+    </> : !stepRun.error && <small>{stepRun.step && ['running', 'waiting'].includes(resultState) ? 'Running up to ' + stepRun.step + '…' : 'Select a step that ran to inspect its result.'}</small>}
     <div className="row step-result-actions">
-      {stepRun.id && onOpenRun && <button type="button" onClick={() => onOpenRun(stepRun.id)}>Open full run</button>}
+      {liveRunning && onStopLiveRun &&
+        <button type="button" disabled={stoppingLiveRun} onClick={onStopLiveRun}>{stoppingLiveRun ? 'Stopping…' : 'Stop run'}</button>}
+      {stepRun.id && onOpenRun && <button type="button" disabled={openRunDisabled} onClick={() => onOpenRun(stepRun.id)}>Open full run</button>}
+      {fullDone && !live.unsaved && workflowName && onTriggerFromRun &&
+        <button type="button" className="quiet" onClick={() => onTriggerFromRun(workflowName, live.inputs || {})}>Run without you…</button>}
     </div>
   </Result>;
 
+  const noticePath = notice?.path && parseHandle(notice.path);
   return <div className="canvas-layout" inert={canvasCovered || undefined} ref={canvas} style={cardStyle} data-editable={onEdit ? '' : undefined}>
     {(onOpen || onEdit) && (catalogOpen ?
       <NodeList catalog={catalog} onAdd={onEdit && addStep} onOpen={onOpen} opening={opening} onInspect={onInspect} onRunNode={onRunNode}
@@ -1271,12 +1471,28 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
       : <div className="catalog-collapsed"><button type="button" className="catalog-toggle" title={tip('catalog', 'Show nodes')} onClick={() => setCatalogOpen(true)}>Nodes</button></div>)}
     <div className="canvas-main">
     {!record && error && <p className="notice problem">{error}</p>}
-    {notice && (!notice.path || !notice.checking && !expandedCardId && parseHandle(notice.path).length > 4) && <p className="notice problem" role="alert">{notice.message}</p>}
+    {notice && !notice.checking && (!noticePath || noticePath.length > 4 && !pinnedCardIds.has(handle(noticePath.slice(0, 2)))) &&
+      <p className={'notice ' + (notice.kind || 'problem')} role={notice.kind === 'info' ? 'status' : 'alert'}>{notice.message}</p>}
     {pendingSource && <div className="notice use-value">Use <code>={pendingSource.join('.')}</code> · Choose an input to connect.<button title={tip('close', 'Cancel')} type="button" onClick={cancelPending}>Cancel</button></div>}
     <div className="canvas" data-pending-source={pendingSource ? '' : undefined}>
-      <div className="drawing" onPointerMove={event => { pointer.current = { x: event.clientX, y: event.clientY }; }} onPointerLeave={() => { pointer.current = null; }} onDragOver={event => { if (onEdit && event.dataTransfer.types.includes(nodeMime)) { event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; } }}
-        onDrop={event => { const name = event.dataTransfer.getData(nodeMime); if (onEdit && name) { event.preventDefault(); addStep(name, flow.screenToFlowPosition({ x: event.clientX, y: event.clientY })); } }}>
-        <ReactFlow id={id} tabIndex={-1} nodes={nodes} edges={derived.edges.map(edge => ({ ...edge, selected: edge.id === selectedId }))} nodeTypes={nodeTypes} minZoom={minZoom} maxZoom={maxZoom} className={panning ? 'panning' : undefined} zoomOnDoubleClick={false} selectNodesOnDrag={false} ariaLabelConfig={{ 'controls.zoomIn.ariaLabel': tip('zoomIn', 'Zoom In'), 'controls.zoomOut.ariaLabel': tip('zoomOut', 'Zoom Out') }}
+      <div className="drawing" onPointerMove={event => { pointer.current = { x: event.clientX, y: event.clientY }; }} onPointerLeave={() => { pointer.current = null; }}
+        onDragOver={event => {
+          if (!onEdit || !event.dataTransfer.types.includes(nodeMime)) return;
+          event.preventDefault(); event.dataTransfer.dropEffect = 'copy';
+          setSpliceHoverEdge(edgeAt(event.target));
+        }}
+        onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget)) setSpliceHoverEdge(null); }}
+        onDrop={event => {
+          setSpliceHoverEdge(null);
+          const name = event.dataTransfer.getData(nodeMime);
+          if (!onEdit || !name) return;
+          event.preventDefault();
+          const position = flow.screenToFlowPosition({ x: event.clientX, y: event.clientY });
+          const target = edgeAt(event.target);
+          if (target) return spliceEdge(target, name, position);
+          addStep(name, position);
+        }}>
+        <ReactFlow id={id} tabIndex={-1} nodes={nodes} edges={edges} nodeTypes={nodeTypes} minZoom={minZoom} maxZoom={maxZoom} className={panning ? 'panning' : undefined} zoomOnDoubleClick={false} selectNodesOnDrag={false} ariaLabelConfig={{ 'controls.zoomIn.ariaLabel': tip('zoomIn', 'Zoom In'), 'controls.zoomOut.ariaLabel': tip('zoomOut', 'Zoom Out') }}
           nodesDraggable={!!onEdit && !notice?.checking && !panning} nodesConnectable={!!onEdit} deleteKeyCode={null} connectOnClick multiSelectionKeyCode={active ? 'Shift' : null} selectionKeyCode={active ? 'Shift' : null} panActivationKeyCode={active ? 'Space' : null} disableKeyboardA11y
           onNodeDragStart={() => { drag.current = {}; }} onSelectionDragStart={() => { drag.current = {}; }}
           onNodeClick={(event, node) => { if (!event.shiftKey && node.id !== selectedId && !event.target.closest('.react-flow__handle')) choose({ ids: [node.id] }); }} onPaneClick={() => choose({})}
@@ -1296,10 +1512,10 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
             const from = { ...field, type: fromHandle.type, path: parseHandle(fromHandle.id), nodeId: fromHandle.nodeId, id: fromHandle.id };
             if (!onEdit || !active || toHandle || !/^(pointer|mouse|touch)(up|end)$/.test(event.type) || !hit || !canvas.current.contains(hit) || !exists(from)) return;
             if (hit.matches('.react-flow__pane')) open({ x, y }, from);
-            else if (from.type === 'source' && !hit.closest('.react-flow__handle')) return dropOnCard(from, hit.closest('.react-flow__node')?.getAttribute('data-id'));
+            else if (from.type === 'source' && !hit.closest('.react-flow__handle')) return dropOnCard(from, hit.closest('.react-flow__node')?.getAttribute('data-id'), { x, y });
           }}
           onEdgeClick={(_, edge) => { if (onEdit) choose({ ids: [edge.id] }); }}>
-          <Fit key={fitRequest} ready={fitRequest > 0 || fresh || !!error} nodes={derived.nodes} width={width} height={height} /><Background gap={22} size={1} />
+          <Fit key={fitRequest} ready={fitRequest > 0 || fresh || !!error} nodes={nodes} width={width} height={height} /><Background gap={22} size={1} />
           <Controls orientation="horizontal" showInteractive={false} showFitView={false}>
             <ControlButton className="react-flow__controls-fitview layout" title={tip('fit', 'Fit View')} aria-label="Fit View" onClick={() => requestFit(value => value + 1)}>Fit</ControlButton>
             {onEdit && <ControlButton className="layout" title="Tidy layout" disabled={!Object.keys(workflow.view?.positions || {}).length} onClick={() => { if (!choose({})) return; onEdit(current => set(current, ['view', 'positions'], undefined)); requestFit(value => value + 1); }}>Tidy</ControlButton>}
@@ -1308,6 +1524,20 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
         </ReactFlow>
         {onEdit && !Object.keys(workflow.steps || {}).length && <div className="empty-canvas">{catalogOpen ? 'Click a node on the left or drag it onto the canvas to add a step, or press /.' : 'Press / to add a step or open Nodes.'}</div>}
       </div>
+      {onEdit && dropPicker && <div ref={dropPanel} className="drop-picker" role="listbox" tabIndex={-1}
+        aria-label={'Connect =' + dropPicker.source.join('.') + ' to'} aria-activedescendant={id + '-port-' + dropPicker.index}
+        style={{ ...place(dropPicker.at, { x: 0, y: 0, zoom: 1 }, width, height), overflowY: 'auto' }} onKeyDown={portKey}
+        onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setDropPicker(null); }}>
+        {dropPicker.options.map((option, index) => <button key={handle(option.target)} type="button" role="option" tabIndex={-1}
+          id={id + '-port-' + index} aria-selected={dropPicker.index === index} onClick={() => pickPort(option)}
+          onPointerMove={event => {
+            if (dropPointer.current?.x === event.clientX && dropPointer.current?.y === event.clientY) return;
+            dropPointer.current = { x: event.clientX, y: event.clientY };
+            if (index !== dropPicker.index) setDropPicker({ ...dropPicker, index });
+          }}>
+          <span>{option.label}</span><small>{option.type}</small>
+        </button>)}
+      </div>}
       {onEdit && popup && <QuickAdd {...popup} catalog={catalog} definition={definition} workflowName={workflowName} revision={revision} busy={!!notice?.checking} active={active}
         availablePlugins={availablePlugins} onAddPlugin={onAddPlugin} onChoose={pick} onClose={dismissPopup}
         onExpose={at => { if (exists(popup.from)) exposePort(popup.from, at); closePopup(); }} />}
@@ -1316,7 +1546,7 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, avai
         <header className="inspector-head"><h3>Connection</h3>{closeInspector}</header>
         <section className="inspector-section">
           <p><code>{(report.references.find(ref => handle(ref.path) === edge.id)?.from || parseHandle(edge.sourceHandle)).join('.')}</code> → <code>{selection.slice(selection[0] === 'steps' ? 1 : 0).join('.')}</code></p>
-          <button type="button" title={tip('delete', 'Delete connection')} onClick={remove}>Delete connection</button>
+          <button type="button" title={tip('delete', 'Delete connection')} onClick={() => remove()}>Delete connection</button>
         </section>{result}
       </aside>}
       {!selectedNode && !edge && result}

@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Dialog, useReply } from './Canvas';
 import { call, op } from './client';
 
@@ -45,12 +45,20 @@ export function NewSecretDialog({ existingNames = [], onCreated, onClose }) {
   </form></Dialog>;
 }
 
-export function Secrets({ perform, pending, ask, fail, revision = '' }) {
+export function Secrets({ perform, pending, ask, fail, revision = '', presetName = '', presetId = 0 }) {
   const [names, setNames] = useState([]);
   const [name, setName] = useState('');
   const [value, setValue] = useState('');
   const latest = useRef({ name, value });
   latest.current = { name, value };
+  const lastPreset = useRef(0), valueRef = useRef(null);
+  useEffect(() => {
+    if (!presetId || presetId === lastPreset.current || !presetName) return;
+    lastPreset.current = presetId;
+    setName(presetName);
+    setValue('');
+    valueRef.current?.focus?.();
+  }, [presetId, presetName]);
   const receiveNames = useCallback(list => setNames(list), [revision]);
   useReply(op['secret list'], [], receiveNames, fail);
   const change = (operation, ...args) => perform(async () => {
@@ -68,7 +76,7 @@ export function Secrets({ perform, pending, ask, fail, revision = '' }) {
     }}>
       <header className="form-heading"><h2>Store a secret</h2><button className="primary" disabled={pending.includes('secret:' + name)} type="submit">{pending.includes('secret:' + name) ? 'Storing…' : names.includes(name) ? 'Replace secret' : 'Store secret'}</button></header><div className="row">
         <label>Name<input aria-label="Secret name" required value={name} onChange={event => setName(event.target.value)} /></label>
-        <label>Value<input aria-label="Secret value" type="password" autoComplete="new-password" value={value} onChange={event => setValue(event.target.value)} /></label>
+        <label>Value<input ref={valueRef} aria-label="Secret value" type="password" autoComplete="new-password" value={value} onChange={event => setValue(event.target.value)} /></label>
       </div>
     </form>
     {names.length > 0 && <div className="table-scroll"><table>

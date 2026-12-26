@@ -46,13 +46,13 @@ You'll see `HI` under **Returned** without leaving the canvas.
 - Drag a line from the first step's `text` output to the second row's dot.
 - Add a second `text.upper` (press `/` to search for it).
 - Connect `text.join`'s output to the last step's `text` input.
-- Press **Run** to see a read-only record of the whole workflow.
-- Click any step to see **Received** and **Returned**.
+- Press **Run** to run the whole workflow on the canvas.
+- The last step’s result appears under **Returned**. Choose **Open full run** anytime for the read-only record.
 
 The last step returns `HELLO HI`.
 
 **4. Make your own node.**
-- Press **Back to editing** and select the first step.
+- Select the first step in the editor.
 - In the editor, choose **Ask for this when run** beside `text`. The value you typed, `hi`, becomes the default.
 - Select **Inputs** and click **Clear** beside **Default** so `map` can supply a different word each time.
 - Select the last step. In the editor, choose **Give this back** beside its `text` output.
@@ -74,17 +74,13 @@ Find `welcome` under **Your workflows**. As a workflow grows, you can group its 
 - Press **Run**.
 
 The result has two greetings, one per word.
-- Click `map`.
-- Click **Call 1** to look inside one call.
+- Select `map`. In its results, click **Call 1** to open the recorded run at the first call.
 
 **6. Pass on part of a result.**
 You can give back just one item instead of the whole list.
-- Click `many_welcomes` in the run bar to return to the whole run.
-- Click `map`.
-- Open `result` under **Returned**.
-- Point at its first item.
-- Choose **Use this**.
-- Back in the editor, click the dot beside `result` on the Outputs card.
+- Click **Back to editing** and select `map`.
+- Under **Returned**, open `result` and choose **Use this** beside the first item.
+- Click the dot beside `result` on the Outputs card.
 - Press **Run**.
 
 The workflow now gives back only the first greeting.

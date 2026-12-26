@@ -116,6 +116,12 @@ nav { display: flex; gap: var(--space-2); }
 .work-stage { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
 .toolbar { display: flex; align-items: center; flex-wrap: nowrap; min-height: 44px; gap: var(--space-2); padding: var(--space-2) var(--space-4); background: var(--surface); border-bottom: 1px solid var(--border); }
 .toolbar > button { padding: 5px 10px; flex-shrink: 0; }
+.toolbar > .toolbar-inputs { padding: var(--space-1) var(--space-2); border-radius: var(--radius-dialog); background: var(--surface-hover); font-size: var(--text-sm); }
+.toolbar-inputs[aria-expanded=true] { background: var(--accent-soft); color: var(--accent-solid); }
+.toolbar:has(.live-run-bar), .toolbar.run-bar { flex-wrap: wrap; }
+.live-run-bar { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--space-1); }
+.live-run-bar button, .live-run-bar .live-status { padding: var(--space-1) var(--space-2); font-size: var(--text-sm); }
+.live-run-bar .duration { margin-right: var(--space-1); }
 .toolbar > .toolbar-problems { padding: var(--space-1) var(--space-2); border-radius: var(--radius-dialog); color: var(--danger); background: var(--danger-soft); font-size: var(--text-sm); font-weight: 550; }
 .toolbar > strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .toolbar-description { flex: 1 1 180px; max-width: 420px; border-color: transparent; background: transparent; padding: var(--space-1) var(--space-2); color: var(--muted); font-size: var(--text-sm); }
@@ -155,6 +161,10 @@ nav { display: flex; gap: var(--space-2); }
 .quick [role=option] { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); padding: var(--space-2) var(--space-3); border-radius: var(--radius); cursor: pointer; }
 .quick [role=option] small { flex-basis: 100%; }
 .quick [role=option][aria-selected=true] { background: var(--accent-soft); }
+/* Override the fixed quick-menu width that place() supplies inline. */
+.drop-picker { position: absolute; z-index: 25; width: max-content !important; min-width: 200px; max-width: 300px; padding: var(--space-1); border: 1px solid var(--border); border-radius: var(--radius-card); background: var(--surface); box-shadow: var(--shadow-float); display: flex; flex-direction: column; gap: 2px; }
+.drop-picker button[role=option] { width: 100%; align-items: baseline; justify-content: space-between; padding: var(--space-1) var(--space-2); border: 0; text-align: left; font-size: var(--text-sm); overflow-wrap: anywhere; }
+.drop-picker button[role=option][aria-selected=true] { background: var(--accent-soft); }
 .quick [role=option] strong, .quick [role=option] small { display: block; font-size: var(--text-sm); overflow-wrap: anywhere; }
 .empty-canvas { position: absolute; top: 24px; left: 24px; right: 24px; max-width: 400px; z-index: 2; padding: var(--space-4) var(--space-5); border: 1px solid var(--border); border-radius: var(--radius-card); background: var(--surface); pointer-events: none; }
 .inspector { animation: enter var(--settle) var(--ease); flex: 0 0 340px; padding: var(--space-5) var(--space-4); border-left: 1px solid var(--border); background: var(--surface); overflow: auto; }
@@ -191,6 +201,7 @@ nav { display: flex; gap: var(--space-2); }
 .step:hover { border-color: var(--border-strong); box-shadow: var(--shadow-float); }
 .react-flow__node.selected .step { outline: 2px solid var(--accent); outline-offset: 1px; border-color: var(--accent); box-shadow: var(--shadow-float); }
 .step.running { animation: breathe var(--pulse) ease-in-out infinite alternate; border-color: var(--warning); box-shadow: var(--running), var(--shadow-card); }
+.step.in-run-scope { box-shadow: 0 0 0 2px var(--accent-soft), 0 0 0 4px var(--accent); }
 .step-status { display: flex; align-items: center; gap: var(--space-2); }
 .duration { color: var(--muted); font-size: var(--text-sm); white-space: nowrap; }
 .state.running::before { content: ''; display: inline-block; width: 6px; height: 6px; border-radius: var(--radius-round); margin-right: var(--space-1); background: currentColor; animation: pulse var(--pulse) ease-in-out infinite alternate; }
@@ -205,12 +216,13 @@ nav { display: flex; gap: var(--space-2); }
 .node-doc { font-size: var(--text-sm); color: var(--muted); margin: var(--space-2) 0; }
 .port { position: relative; padding: var(--space-2) var(--space-3); font-size: var(--text-sm); }
 .port > label, .port > span { display: block; font-weight: 550; margin-bottom: var(--space-1); }
-/* Layout uses the closed footprint even while the selected node grows. */
+/* Closed cards fill the dimensions calculated by layout. */
 .step.closed { height: 100%; }
 .step.closed > header { height: var(--card-header); }
 .step.closed > header button { padding: 1px var(--space-1); font-size: var(--text-sm); color: var(--muted); }
 .step.closed > header input { flex: 1; padding: 2px var(--space-1); font-weight: 650; }
-.step.closed > header:has(+ .step-body > :only-child:empty) { border-radius: var(--radius-card); border-bottom: 0; background: var(--surface-soft); }
+.step.empty-boundary > header { border-radius: var(--radius-card); border-bottom: 0; background: var(--surface-soft); }
+.step.closed > header .add-boundary-port { padding: 1px var(--space-2); font-weight: 650; color: var(--accent-solid); }
 .step.closed .port { height: var(--card-row); display: flex; align-items: center; gap: var(--space-2); padding: 0 var(--card-padding); }
 .step.closed .port > :is(label, span):not(.value-preview) { max-width: 48%; margin: 0; flex: 0 0 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .step.closed .output > span { order: 2; }
@@ -220,6 +232,7 @@ nav { display: flex; gap: var(--space-2); }
 .sub-port > .react-flow__handle { width: 12px; height: 12px; right: -6px; }
 .step.open > header > strong { flex: 1; min-width: 0; }
 .step.open > header > button.run-part { flex: 0 0 auto; padding: 2px 6px; font-size: var(--text-sm); white-space: nowrap; }
+.run-scope-hint { order: 10; color: var(--muted); font-size: 12px; width: 100%; }
 .secret-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-1); }
 .secret-actions button.quiet { padding: 2px var(--space-1); font-size: var(--text-sm); color: var(--accent-solid); }
 .secret-actions button.manage-secrets { color: var(--muted); }
@@ -232,7 +245,7 @@ nav { display: flex; gap: var(--space-2); }
 .step-result-head h3 { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .step-result-meta { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); margin-bottom: var(--space-1); }
 .stale-badge { padding: 2px var(--space-2); border-radius: var(--radius-sm); background: var(--warning-soft); color: var(--warning); font-size: var(--text-sm); }
-.step-result-actions { margin-top: var(--space-4); }
+.step-result-actions { margin-top: var(--space-4); flex-wrap: wrap; }
 .extract-dialog { overflow-wrap: anywhere; }
 .extract-section { margin: var(--space-4) 0; }
 .extract-section h4 { margin: 0 0 var(--space-2); font-size: var(--text-sm); color: var(--muted); }
@@ -346,13 +359,15 @@ button.connect-pending { color: var(--accent-solid); background: var(--accent-so
 .react-flow__node.selected :is(.after-target, .after-source) .react-flow__handle,
 .react-flow:has(.connectingfrom, .clickconnecting) :is(.after-target, .after-source) .react-flow__handle { opacity: 1; pointer-events: all; }
 .react-flow__edge-path { stroke: var(--type-color, var(--type-any)); stroke-width: 2; }
-.react-flow__edge.settled:not(.running) .react-flow__edge-path { stroke-width: 2.5; }
+.react-flow__edge.settled:not(.running, .in-run-scope, .splice-target) .react-flow__edge-path { stroke-width: 2.5; }
 .react-flow__edge.after .react-flow__edge-path { stroke: var(--muted); stroke-dasharray: 7 5; }
 .react-flow__edge.bad .react-flow__edge-path { stroke: var(--danger); stroke-width: 3; stroke-dasharray: 9 3 2 3; }
 .react-flow__edge.unchecked .react-flow__edge-path { stroke-dasharray: 3 3; }
 .react-flow__edge.selected .react-flow__edge-path { stroke: var(--accent); stroke-width: 3; }
 .react-flow__edge.running .react-flow__edge-path { stroke: var(--accent); animation: flow var(--flow) linear infinite; }
 .react-flow__edge.running:not(.unchecked):not(.after) .react-flow__edge-path { stroke-dasharray: 6 6; }
+.react-flow__edge.in-run-scope .react-flow__edge-path { stroke: var(--accent); stroke-width: 3; }
+.react-flow__edge.splice-target .react-flow__edge-path { stroke: var(--accent); stroke-width: 4; stroke-dasharray: 6 4; }
 [data-type=text] { --type-color: var(--type-text); }
 [data-type=number] { --type-color: var(--type-number); }
 [data-type=bool] { --type-color: var(--type-bool); }
@@ -397,8 +412,10 @@ button.connect-pending { color: var(--accent-solid); background: var(--accent-so
 .report summary { cursor: pointer; color: var(--success); }
 .report.has-problem summary { color: var(--danger); }
 .notice { padding: var(--space-3) var(--space-6); background: var(--danger-soft); display: flex; justify-content: space-between; align-items: center; }
-.draft-warning { overflow-wrap: anywhere; }
-.draft-warning button { flex-shrink: 0; }
+.notice.info { background: var(--surface-soft); border-bottom: 1px solid var(--border); color: var(--ink); }
+.draft-warning { overflow-wrap: anywhere; flex-wrap: wrap; gap: var(--space-2); }
+.draft-warning .row { flex-wrap: wrap; margin-left: auto; }
+.draft-warning .row button { margin-left: 0; }
 .notice.disk-change { background: var(--warning-soft); color: var(--ink); border-bottom: 1px solid var(--border); }
 .notice button { margin-left: var(--space-4); }
 .diagnostic-action { padding: 0 var(--space-2); margin-left: var(--space-2); font-size: var(--text-sm); color: var(--accent-solid); text-decoration: underline; }
