@@ -15,7 +15,7 @@ export type FitCandidate = {
 };
 export type FitsResult = { kind: 'box' | 'value' | 'after' | 'output'; expected?: string; box?: BoxSlotInfo; candidates: FitCandidate[] };
 export const INPUT_TYPE_PRESETS = ['text', 'number', 'bool', 'secret', 'file', 'list of text', 'list of number', 'list of object', 'object', 'any'] as const;
-export type Description = { name?: string; doc?: string; trigger?: boolean; inputs?: Record<string, Port>; outputs?: Record<string, Port>; workflow?: Workflow; version?: string };
+export type Description = { name?: string; doc?: string; trigger?: boolean; inputs?: Record<string, Port>; outputs?: Record<string, Port>; workflow?: Workflow; version?: string; problem?: string };
 export type Source = { run: string; step: string; inputs: Record<string, string[]> };
 export type Run = { id?: string; node: string; step?: string; unsaved?: boolean; trigger?: string; source?: Source; created?: string; started?: string; finished?: string; state: string; inputs: Values | null; outputs: Values | null; steps?: Record<string, Run>; workflow?: Workflow; error?: string };
 export type RunGroup = { key: string; label: string; runs: Run[]; collapsed?: boolean; latestState?: string };
@@ -1120,7 +1120,7 @@ export function diagnosticAction(message: string): 'Secrets' | 'Plugins' | undef
 
 export function groups(catalog: Description[], search: string): [string, Description[]][] {
   const hasBoxInput = (node: Description) => Object.values(node.inputs || {}).some(isBoxPort);
-  const groupOf = (node: Description) => node.name!.includes('.') ? node.name!.split('.')[0] : node.workflow ? 'Your workflows' : hasBoxInput(node) ? 'Flow control' : 'Other nodes';
+  const groupOf = (node: Description) => node.workflow || node.version ? 'Your workflows' : node.name!.includes('.') ? node.name!.split('.')[0] : hasBoxInput(node) ? 'Flow control' : 'Other nodes';
   const groupRank = (name: string) => name === 'Your workflows' ? 0 : name === 'Flow control' ? 1 : 2;
   const groupOrder = (a: string, b: string) => a === b ? 0 : groupRank(a) - groupRank(b) || a.localeCompare(b);
   const query = search.trim().toLowerCase();

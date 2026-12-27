@@ -92,7 +92,7 @@ func (p *Project) triggerPlan(name string, flow *Workflow) (*plan, Values, error
 func (b *backend) openProject() (*Project, error) {
 	p, err := openProject(b.dir, b.host)
 	if err == nil {
-		p.mu, p.publish = &b.mu, b.publish
+		p.publish = b.publish
 	}
 	return p, err
 }
@@ -131,15 +131,17 @@ func (b *backend) openTriggers(p *Project, runs []Record) error {
 	if err := readYAML(filepath.Join(b.dir, ".inode", "triggers.json"), &s.on); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	p.mu, p.publish = &b.mu, b.publish
+	p.publish = b.publish
 	for i := range runs {
 		if runs[i].State != "corrupt" && runs[i].Created.After(s.last) {
 			s.last = runs[i].Created
 		}
 		if runs[i].pending() {
-			// A waiting event must not retain the entire startup history.
-			pending := runs[i]
-			b.publish(&pending)
+			frame, err := json.MarshalIndent(&runs[i], "", "  ")
+			if err != nil {
+				return err
+			}
+			b.publish(runSummary(&runs[i]), frame)
 		}
 	}
 	rows, err := p.triggerDefinitions()
@@ -277,7 +279,7 @@ func (s *triggerService) nextEvent(name string) (*Record, <-chan struct{}) {
 	defer b.mu.Unlock()
 	var record *Record
 	for _, run := range b.active {
-		r := run.record
+		r := run.summary
 		if r.Trigger != name {
 			continue
 		}
@@ -285,18 +287,41 @@ func (s *triggerService) nextEvent(name string) (*Record, <-chan struct{}) {
 			return nil, run.changed
 		}
 		if record == nil || r.Created.Before(record.Created) {
-			record = r
+			record = &r
 		}
 	}
 	return record, nil
 }
 
 // startPending must be called while holding b.catalog.RLock() and s.mu.Lock() in that order.
-func (s *triggerService) startPending(record *Record) error {
+func (s *triggerService) startPending(summary *Record) error {
 	b := s.backend
 	p, err := b.openProject()
 	if err != nil {
 		return err
+	}
+	record, err := p.ShowRun(summary.ID)
+	if err != nil {
+		var classified kindError
+		missing := errors.Is(err, os.ErrNotExist)
+		if !missing && !(errors.As(err, &classified) && classified.kind == "corrupt") {
+			return err
+		}
+		// The queue lock still protects this head. Wake its followers and let
+		// the loop select the next event without disabling the trigger.
+		b.mu.Lock()
+		close(b.active[summary.ID].changed)
+		delete(b.active, summary.ID)
+		if missing {
+			delete(b.runs, summary.ID)
+		} else if b.runs != nil {
+			b.runs[summary.ID] = Record{ID: summary.ID, Created: summary.Created, State: "corrupt", Error: err.Error()}
+		}
+		b.mu.Unlock()
+		return nil
+	}
+	if !record.pending() || record.Trigger != summary.Trigger {
+		return fmt.Errorf("queued run %q changed on disk", summary.ID)
 	}
 	e, err := p.begin(record)
 	if err == nil {
@@ -514,20 +539,27 @@ func (s *triggerService) clear(p *Project, name string, syncDir func(string) err
 	var err error
 	removed := false
 	b.mu.Lock()
+	var pending []string
 	for id, active := range b.active {
-		if active.record.Trigger == name && active.record.pending() {
-			if removeErr := os.Remove(p.runFile(id)); removeErr == nil {
-				removed = true
-			} else if !os.IsNotExist(removeErr) {
-				err = removeErr
-				break
-			}
-			delete(b.active, id)
-			delete(b.runs, id)
-			close(active.changed)
+		if active.summary.Trigger == name && active.summary.pending() {
+			pending = append(pending, id)
 		}
 	}
 	b.mu.Unlock()
+	// The trigger lock excludes dispatch and stop while we unlink queued events.
+	for _, id := range pending {
+		if removeErr := os.Remove(p.runFile(id)); removeErr == nil {
+			removed = true
+		} else if !os.IsNotExist(removeErr) {
+			err = removeErr
+			break
+		}
+		b.mu.Lock()
+		close(b.active[id].changed)
+		delete(b.active, id)
+		delete(b.runs, id)
+		b.mu.Unlock()
+	}
 	if removed {
 		err = errors.Join(err, syncDir(filepath.Join(p.dir, ".inode", "runs")))
 	}

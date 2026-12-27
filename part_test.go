@@ -1007,11 +1007,11 @@ func TestSaveGuardsAndOptionalRejection(t *testing.T) {
 	for _, node := range p.Nodes() {
 		byName[node.Name] = node
 	}
-	// K1: malformed YAML, unknown field, and duplicate expose neither Workflow nor Version and cannot be overwritten.
+	// Only readable malformed root workflows expose a repair version. All require protection against blind replacement.
 	for _, name := range []string{"broken", "unknown_field", "dup"} {
 		node := byName[name]
-		if node.Workflow != nil || node.Version != "" {
-			t.Fatalf("%s exposed editable workflow/version: %+v", name, node)
+		if node.Workflow != nil || node.Problem == "" || (node.Version == "") != (name == "dup") {
+			t.Fatalf("%s has incorrect repair metadata: %+v", name, node)
 		}
 		path := filepath.Join(p.dir, name+".flow")
 		before, _ := os.ReadFile(path)

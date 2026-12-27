@@ -145,7 +145,7 @@ func TestTriggerAdmissionSyncError(t *testing.T) {
 	p := project(t, nil)
 	b := &backend{active: map[string]*activeRun{}, runs: map[string]Record{}}
 	b.triggers = &triggerService{backend: b}
-	p.mu, p.publish = &b.mu, b.publish
+	p.publish = b.publish
 	flow := triggerFlow("schedule.every", Values{"interval": 60.0}, "text.upper", Values{"text": "=event.time"})
 	plan, tree, err := p.triggerPlan("clock", &flow)
 	if err != nil {
@@ -196,7 +196,7 @@ func TestTriggerLaunchSyncError(t *testing.T) {
 		b := &backend{dir: p.dir, ctx: t.Context(), active: map[string]*activeRun{}, runs: map[string]Record{}}
 		s := &triggerService{backend: b}
 		b.triggers = s
-		p.mu, p.publish = &b.mu, b.publish
+		p.publish = b.publish
 		flow := triggerFlow("schedule.every", Values{"interval": 60.0}, "text.upper", Values{"text": "=event.time"})
 		plan, tree, err := p.triggerPlan("clock", &flow)
 		if err != nil {
@@ -208,6 +208,10 @@ func TestTriggerLaunchSyncError(t *testing.T) {
 			}
 		}
 		first, _ := s.nextEvent("clock")
+		first, err = p.ShowRun(first.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
 		e, err := p.begin(first)
 		if err != nil {
 			t.Fatal(err)
@@ -215,8 +219,8 @@ func TestTriggerLaunchSyncError(t *testing.T) {
 		dir := filepath.Dir(p.runFile(first.ID))
 		if failCleanup {
 			// Deny the terminal write only after the running snapshot is visible.
-			p.publish = func(r *Record) {
-				b.publish(r)
+			p.publish = func(r Record, frame json.RawMessage) {
+				b.publish(r, frame)
 				if r.State == "running" {
 					if err := os.Chmod(dir, 0500); err != nil {
 						t.Fatal(err)
@@ -257,7 +261,7 @@ func TestTriggerLaunchSyncError(t *testing.T) {
 			t.Fatalf("stored launch (cleanup failure %v): %+v, %v", failCleanup, stored, err)
 		}
 		next, _ := s.nextEvent("clock")
-		if next == nil || next.Inputs["text"] != "second" {
+		if next == nil || next.ID == first.ID {
 			t.Fatalf("next event blocked: %+v", next)
 		}
 		b.catalog.RLock()
@@ -286,7 +290,8 @@ func TestTriggerClearAfterUnlink(t *testing.T) {
 	syncErr := errors.New("sync failed")
 	// The first clear unlinks the file. The second finds it already gone.
 	for _, want := range []error{syncErr, nil} {
-		b.publish(run)
+		frame, _ := json.Marshal(run)
+		b.publish(runSummary(run), frame)
 		changed := b.active[run.ID].changed
 		err := b.triggers.clear(p, "clock", func(string) error { return syncErr })
 		if !errors.Is(err, want) || len(b.active) != 0 || len(b.runs) != 0 {
@@ -304,7 +309,7 @@ func TestTriggerClearWhileFollowing(t *testing.T) {
 	p := project(t, nil)
 	b := &backend{active: map[string]*activeRun{}}
 	b.triggers = &triggerService{backend: b}
-	p.mu, p.publish = &b.mu, b.publish
+	p.publish = b.publish
 	run := &Record{ID: "queued", Trigger: "clock", State: "waiting"}
 	e := execution{project: p, root: run}
 	if err := e.update(run, nil, true, func() {}); err != nil {
@@ -926,7 +931,7 @@ func TestTriggerCancelDuringCatalogContention(t *testing.T) {
 	b.host = &pluginHost{ctx: bCtx, processes: map[string]*pluginProcess{}}
 	defer b.host.close()
 	b.triggers = &triggerService{backend: b, on: map[string]bool{}, active: map[string]*triggerActivation{}}
-	p.mu, p.publish = &b.mu, b.publish
+	p.publish = b.publish
 
 	record := newRun(Definition{Name: "job"}, Values{}, "job")
 	record.Trigger = "t1"
@@ -999,4 +1004,66 @@ func TestTriggerCancelDuringCatalogContention(t *testing.T) {
 	actCancel2()
 	<-loopDone
 	b.wg.Wait()
+}
+
+func TestTriggerDamagedQueueHead(t *testing.T) {
+	for _, damage := range []string{"missing", "corrupt"} {
+		t.Run(damage, func(t *testing.T) {
+			p := project(t, nil)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			b := &backend{dir: p.dir, ctx: ctx, active: map[string]*activeRun{}, runs: map[string]Record{}}
+			entry := &triggerActivation{cancel: cancel}
+			s := &triggerService{backend: b, active: map[string]*triggerActivation{"clock": entry}}
+			b.triggers = s
+			p.publish = b.publish
+			prior := &Record{ID: "prior", Trigger: "clock", State: "running", Started: time.Now().UTC()}
+			e := execution{project: p, root: prior}
+			if err := e.update(prior, nil, false, func() {}); err != nil {
+				t.Fatal(err)
+			}
+			for i, id := range []string{"first", "second"} {
+				r := &Record{ID: id, Trigger: "clock", State: "waiting", Node: "text.upper", Inputs: Values{"text": id}, Created: prior.Started.Add(time.Duration(i+1) * time.Second)}
+				frame, err := p.saveFrame(r, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				b.publish(runSummary(r), frame)
+			}
+			changed := b.active["first"].changed
+			done := make(chan error, 1)
+			go func() { done <- s.loop(ctx, entry, "clock", nil) }()
+			if damage == "missing" {
+				if err := os.Remove(p.runFile("first")); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(p.runFile("first"), []byte("{"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.update(prior, nil, false, func() { prior.State = "done"; prior.Finished = time.Now().UTC() }); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.followRun(ctx, p, "second", func(any) error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			cancel()
+			if err := <-done; err != context.Canceled {
+				t.Fatalf("activation ended: %v", err)
+			}
+			b.wg.Wait()
+			select {
+			case <-changed:
+			default:
+				t.Fatal("head follower did not wake")
+			}
+			second, err := p.ShowRun("second")
+			if err != nil || second.State != "done" || second.Outputs["text"] != "SECOND" {
+				t.Fatalf("second event: %+v, %v", second, err)
+			}
+			first, exists := b.runs["first"]
+			if b.active["first"] != nil || exists != (damage == "corrupt") || exists && (first.State != "corrupt" || first.Error == "") {
+				t.Fatalf("damaged head: %+v", first)
+			}
+		})
+	}
 }

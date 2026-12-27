@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -80,19 +81,21 @@ func (f *runFailure) Error() string { return fmt.Sprintf("step %q: %s", f.step, 
 func (f *runFailure) Unwrap() error { return f.err }
 
 type execution struct {
+	mu      sync.Mutex
 	project *Project
 	root    *Record
 	step    Step
 }
 
 func (e *execution) update(record *Record, err error, durable bool, change func()) error {
-	e.project.mu.Lock()
-	defer e.project.mu.Unlock()
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	change()
 	if err != nil {
 		record.fail(err)
 	}
-	if saveErr := e.project.save(e.root, durable); saveErr != nil {
+	frame, saveErr := e.project.saveFrame(e.root, durable)
+	if saveErr != nil {
 		if !fileReplaced(saveErr) {
 			record.fail(saveErr)
 			// The initial save can fail before a run file has ever existed.
@@ -101,11 +104,13 @@ func (e *execution) update(record *Record, err error, durable bool, change func(
 					return saveErr
 				}
 			}
+			// Followers still need a terminal failure if the last write failed.
+			frame, _ = json.MarshalIndent(e.root, "", "  ")
 		}
 		err = saveErr
 	}
 	if e.project.publish != nil {
-		e.project.publish(e.root)
+		e.project.publish(runSummary(e.root), frame)
 	}
 	return err
 }
@@ -405,15 +410,20 @@ func (node Step) arguments(tree Values, location string) (Values, error) {
 }
 
 func (p *Project) save(record *Record, durable bool) error {
+	_, err := p.saveFrame(record, durable)
+	return err
+}
+
+func (p *Project) saveFrame(record *Record, durable bool) (json.RawMessage, error) {
 	dir := filepath.Join(p.dir, ".inode", "runs")
 	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
+		return nil, err
 	}
 	data, err := json.MarshalIndent(record, "", "  ")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return writeFile(p.runFile(record.ID), data, 0600, durable)
+	return data, writeFile(p.runFile(record.ID), data, 0600, durable)
 }
 
 func (p *Project) runFile(id string) string {
@@ -464,6 +474,13 @@ func (p *Project) ShowRun(id string) (*Record, error) {
 }
 
 func (r *Record) validateRecord(id string, path valuePath) error {
+	for _, stamp := range []time.Time{r.Created, r.Started, r.Finished} {
+		if !stamp.IsZero() {
+			if _, err := stamp.MarshalJSON(); err != nil {
+				return fmt.Errorf("run file %q has an invalid timestamp at %q: %w", id, cmp.Or(path.String(), "root"), err)
+			}
+		}
+	}
 	switch r.State {
 	case "waiting", "running":
 		if !r.Finished.IsZero() {

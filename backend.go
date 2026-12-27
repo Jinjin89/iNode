@@ -36,7 +36,8 @@ type backend struct {
 
 type activeRun struct {
 	cancel  context.CancelFunc
-	record  *Record
+	summary Record
+	frame   json.RawMessage
 	changed chan struct{}
 }
 
@@ -497,7 +498,7 @@ func (b *backend) stopRun(p *Project, id string) error {
 		return err
 	}
 	if record.pending() {
-		return b.stopPending(record, p.save)
+		return b.stopPending(record, p.saveFrame)
 	}
 	b.mu.Lock()
 	run := b.active[id]
@@ -510,27 +511,27 @@ func (b *backend) stopRun(p *Project, id string) error {
 
 // The trigger lock excludes dispatch. Only publish a stop that reached disk,
 // even if syncing the directory after rename failed.
-func (b *backend) stopPending(record *Record, save func(*Record, bool) error) error {
+func (b *backend) stopPending(record *Record, save func(*Record, bool) (json.RawMessage, error)) error {
 	record.fail(context.Canceled)
 	record.Finished = time.Now().UTC()
-	err := save(record, true)
+	frame, err := save(record, true)
 	if fileReplaced(err) {
-		b.mu.Lock()
-		b.publish(record)
-		b.mu.Unlock()
+		b.publish(runSummary(record), frame)
 	}
 	return err
 }
 
-func (b *backend) publish(r *Record) {
+func (b *backend) publish(r Record, frame json.RawMessage) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if b.runs != nil {
-		b.runs[r.ID] = runSummary(r)
+		b.runs[r.ID] = r
 	}
 	if b.active[r.ID] == nil && r.inProgress() {
 		b.active[r.ID] = &activeRun{changed: make(chan struct{})}
 	}
 	if run := b.active[r.ID]; run != nil {
-		run.record = r
+		run.summary, run.frame = r, frame
 		close(run.changed)
 		run.changed = make(chan struct{})
 		if !r.inProgress() {
@@ -550,12 +551,10 @@ func (b *backend) followRun(ctx context.Context, p *Project, id string, send fun
 			seen = run
 			changed = run.changed
 		}
-		if seen != nil && (changed != nil || !seen.record.inProgress()) {
+		if seen != nil && (changed != nil || !seen.summary.inProgress()) {
 			// Keep a published final frame even after removal. Clearing a queue
 			// leaves the record waiting, so check the file in that case.
-			var data json.RawMessage
-			data, err = json.Marshal(seen.record)
-			value = data
+			value = seen.frame
 			b.mu.Unlock()
 		} else {
 			b.mu.Unlock()

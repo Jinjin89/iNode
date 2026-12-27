@@ -8,7 +8,7 @@ import { Canvas, DiagnosticAction, Dialog, Field, NodeList, hasUnwiredOutputs, u
 import { NewSecretDialog } from './Secrets';
 import { Value } from './Value';
 import { call } from './client';
-import { boundaryCardNodeId, boundaryCards, cardGeometry, content, emptyReport, handle } from './model';
+import { boundaryCardNodeId, boundaryCards, cardGeometry, content, emptyReport, handle, set } from './model';
 
 const getInternalNode = vi.hoisted(() => vi.fn());
 const setViewport = vi.hoisted(() => vi.fn());
@@ -344,6 +344,28 @@ it('counts and collapses catalog groups, then opens matches for Enter', () => {
   expect(group().props.open).toBe(true);
   search().onKeyDown(enter);
   expect(add).toHaveBeenCalledExactlyOnceWith('http.post');
+});
+
+it.each(['v1', undefined])('shows broken node diagnostics and blocks use (version %s)', version => {
+  const broken = { name: 'bad', workflow: {}, problem: 'bad.flow: invalid syntax', version };
+  const add = vi.fn();
+  const render = mount(<NodeList catalog={[broken, { name: 'ready' }]} onAdd={add} onRunNode={vi.fn()} onOpen={vi.fn()} onInspect={vi.fn()} />);
+  const entry = byClass(render(), 'is-broken');
+  expect(renderToStaticMarkup(entry)).toContain('Broken');
+  expect(byClass(entry, 'node-add').props).toMatchObject({ disabled: true, draggable: false, onClick: undefined, onDragStart: undefined });
+  for (const label of ['Run', 'Open', 'Inspect']) expect(button(entry, label)).toBeUndefined();
+  entry.props.onFocus({ currentTarget: {} });
+  const detail = renderToStaticMarkup(byClass(render(), 'node-detail'));
+  expect(detail).toContain(broken.problem);
+  expect(detail.includes('replace the broken file')).toBe(!!version);
+  render.runEffects(deps => deps?.[0] === 'show');
+  expect(call).not.toHaveBeenCalled();
+  const search = () => find(render(), el => el.type === 'input').props;
+  const enter = { key: 'Enter', preventDefault() {} };
+  search().onKeyDown(enter);
+  search().onChange({ target: { value: 'bad' } });
+  search().onKeyDown(enter);
+  expect(add).toHaveBeenCalledExactlyOnceWith('ready');
 });
 
 it('clamps catalog details to the sidebar and clears errors between rows and on scroll', async () => {
@@ -916,6 +938,71 @@ it('interprets references only in authored previews and skips unused closed fiel
   expect(toJSON).not.toHaveBeenCalled();
 });
 
+it('reuses an accepted wire report and forwards it to the editor until the revision changes', async () => {
+  let current = workflow;
+  const onCheck = vi.fn();
+  const render = select(handle(['steps', 'read']), { onEdit: update => { current = update(current); }, revision: 'one', onCheck });
+  const path = ['outputs', 'answer'], from = ['read', 'body'];
+  const report = { ...emptyReport, references: [{ path, from }] };
+  call.mockImplementation(async function* () { yield report; });
+  await drawing(render()).onConnect({ sourceHandle: handle(from), targetHandle: handle(path) });
+  expect(current.outputs.answer).toBe('=read.body');
+  expect(onCheck).toHaveBeenCalledExactlyOnceWith({ document: content(current), revision: 'one', report });
+  expect(drawing(render({ workflow: current })).nodes[0].data.fresh).toBe(true);
+  render.runEffects(deps => deps?.[0] === 'check');
+  expect(call).toHaveBeenCalledOnce();
+  render({ workflow: current, revision: 'two' });
+  render.runEffects(deps => deps?.[0] === 'check');
+  expect(call).toHaveBeenCalledTimes(2);
+});
+
+it('does not publish a probe or a rejected proposal report for a rescue edit', async () => {
+  const onEdit = vi.fn(), accepted = vi.fn();
+  const render = mount({ type: () => useProposal(workflow, onEdit, '(inline)', 'one', {}, '', accepted) });
+  const [, propose, , , probe] = render();
+  const trial = { workflow: { ...workflow, doc: 'Trial' } };
+  call.mockImplementationOnce(async function* () { yield emptyReport; })
+    .mockImplementationOnce(async function* () { yield { ...emptyReport, problems: [{ message: 'Invalid connection' }] }; });
+  await probe([trial]);
+  expect(onEdit).not.toHaveBeenCalled();
+  await propose(() => trial, message => ({ workflow, message }));
+  expect(onEdit).toHaveBeenCalledOnce();
+  expect(accepted).not.toHaveBeenCalled();
+});
+
+it.each(['note blur', 'description blur', 'submit', 'timer', 'structural'])('coalesces doc-only checks and sends the full latest workflow on %s', async mode => {
+  vi.useFakeTimers();
+  try {
+    const flushRef = { current: null };
+    const render = select(handle(['steps', 'read']), { onEdit: vi.fn(), flushRef });
+    let cleanup;
+    const draw = (current, checkNow = false) => {
+      cleanup?.();
+      const tree = render({ workflow: current, checkNow });
+      [cleanup] = render.runEffects(deps => deps?.[0]?.structure !== undefined);
+      render.runEffects(deps => deps?.[0] === 'check');
+      return tree;
+    };
+    call.mockImplementation(async function* () { yield emptyReport; });
+    draw(workflow);
+    await vi.advanceTimersByTimeAsync(0);
+    const path = mode === 'note blur' ? ['steps', 'read', 'doc'] : ['doc'];
+    draw(set(workflow, path, 'a'));
+    vi.advanceTimersByTime(170);
+    let current = set(workflow, path, 'ab');
+    const tree = draw(current);
+    vi.advanceTimersByTime(200);
+    expect(call).toHaveBeenCalledOnce();
+    if (mode === 'timer') vi.advanceTimersByTime(50);
+    if (mode === 'description blur') flushRef.current();
+    if (mode === 'note blur') byClass(mount(inspector(tree))(), 'step-note-input').props.onBlur();
+    if (mode === 'structural') current = set(current, ['steps', 'read', 'in', 'doc'], 'data');
+    draw(current, mode === 'submit');
+    expect(call).toHaveBeenCalledTimes(2);
+    expect(call).toHaveBeenLastCalledWith('check', JSON.parse(content(current)));
+  } finally { vi.useRealTimers(); }
+});
+
 it('groups note edits by focus and restores the node hint when the note is cleared', () => {
   const edit = vi.fn(), render = select(handle(['steps', 'read']), { onEdit: edit });
   const step = inspector(render()), note = byClass(mount(step)(), 'step-note-input');
@@ -1474,6 +1561,8 @@ it('probes all unfilled ports on a card drop, commits a single match and offers 
   await onto(handle(['inputs']));
   expect(byClass(render(), 'notice').props.children).toBe('Outputs cannot connect into Inputs.');
   expect(edit).toHaveBeenCalledTimes(2);
+  // The next drop starts from the original flow, without either accepted edit.
+  await check(render);
   call.mockImplementation(async function* (_, trial) {
     const port = Object.keys(trial.steps.send.in).find(key => key !== 'keep');
     yield accepts(['steps', 'send', 'in', port]);
@@ -1756,6 +1845,20 @@ it('keeps step results in a single editor and filters recorded values to the sel
   const details = renderToStaticMarkup(find(plugin, el => el.type === 'aside'));
   expect(details).toMatch(/Read a page.*Outputs.*body/);
   expect(details).not.toContain('Delete step');
+});
+
+it.each(['failed', 'interrupted'])('jumps to the first %s call without moving calls out of order', state => {
+  const onCall = vi.fn();
+  const steps = {
+    first: { node: 'format', state: 'done' },
+    middle: { node: 'format', state },
+    last: { node: 'format', state: 'failed' },
+  };
+  const record = { workflow, steps: { read: { state: 'failed', steps } } };
+  const tree = byClass(select(handle(['steps', 'read']), { record, onCall })(), 'inspector');
+  expect(renderToStaticMarkup(tree)).toMatch(/Jump to failed call.*Call first.*Call middle.*Call last/);
+  button(tree, 'Jump to failed call').props.onClick();
+  expect(onCall).toHaveBeenCalledExactlyOnceWith(['read', 'middle']);
 });
 
 it('puts recorded returns first, opening received values only for failures without output', () => {

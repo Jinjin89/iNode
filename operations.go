@@ -42,17 +42,23 @@ var Operations = map[string]operation{
 	"plugins inspect": {call: (*Project).InspectPlugin},
 	"search":          {call: (*backend).search, early: true},
 	"watch":           {call: (*backend).watch},
-	"secret create":   {call: (*Project).CreateSecret, write: true},
-	"secret set":      {call: (*Project).SetSecret, write: true},
-	"secret list":     {call: (*Project).SecretNames, noCatalog: true},
-	"secret remove":   {call: (*Project).RemoveSecret, write: true},
-	"stop":            {call: (*backend).stop, early: true},
-	"trigger add":     {call: (*backend).addTrigger, write: true},
-	"trigger list":    {call: (*backend).triggerList, noCatalog: true},
-	"trigger on":      {call: func(b *backend, p *Project, name string) error { return b.setTrigger(p, name, true) }},
-	"trigger off":     {call: func(b *backend, p *Project, name string) error { return b.setTrigger(p, name, false) }, noCatalog: true},
-	"trigger clear":   {call: (*backend).clearTrigger, noCatalog: true},
-	"trigger remove":  {call: (*backend).removeTrigger, write: true, noCatalog: true},
+	"secret create": {call: func(b *backend, p *Project, name, value string) error {
+		return b.secretChanged(name, p.CreateSecret(name, value))
+	}, write: true, noCatalog: true},
+	"secret set": {call: func(b *backend, p *Project, name, value string) error {
+		return b.secretChanged(name, p.SetSecret(name, value))
+	}, write: true, noCatalog: true},
+	"secret list": {call: (*Project).SecretNames, noCatalog: true},
+	"secret remove": {call: func(b *backend, p *Project, name string) error {
+		return b.secretChanged(name, p.RemoveSecret(name))
+	}, write: true, noCatalog: true},
+	"stop":           {call: (*backend).stop, early: true},
+	"trigger add":    {call: (*backend).addTrigger, write: true},
+	"trigger list":   {call: (*backend).triggerList, noCatalog: true},
+	"trigger on":     {call: func(b *backend, p *Project, name string) error { return b.setTrigger(p, name, true) }},
+	"trigger off":    {call: func(b *backend, p *Project, name string) error { return b.setTrigger(p, name, false) }, noCatalog: true},
+	"trigger clear":  {call: (*backend).clearTrigger, noCatalog: true},
+	"trigger remove": {call: (*backend).removeTrigger, write: true, noCatalog: true},
 }
 
 type parameters struct {
@@ -114,7 +120,7 @@ func (p parameters) invoke(name string, args []json.RawMessage) error {
 			var project *Project
 			var err error
 			if op.noCatalog {
-				project = &Project{dir: p.backend.dir, mu: &p.backend.mu, publish: p.backend.publish}
+				project = &Project{dir: p.backend.dir, publish: p.backend.publish}
 			} else if op.write {
 				project, err = p.backend.openProject()
 			} else {

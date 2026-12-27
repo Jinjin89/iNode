@@ -3,7 +3,9 @@ package inode
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -53,6 +55,12 @@ for line in sys.stdin:
     if len(reverse)==2:
      for item in reversed(reverse): reply(item,outputs={'text':item['inputs']['value']})
      Path('order').write_text(','.join(item['inputs']['value'] for item in reversed(reverse)))
+   elif mode=='length': reply(m,outputs={'text':str(len(key))})
+   elif mode=='release':
+    def release(m):
+     while not Path('release').exists(): time.sleep(.005)
+     reply(m,outputs={'text':'finished'})
+    threading.Thread(target=release,args=(m,)).start()
    elif mode=='launch': reply(m,outputs={'text':key+'|'+os.environ.get('INODE_UNBOUND','absent')})
    elif mode=='error': reply(m,error='key '+key)
    elif mode in ('crash','garbage'):
@@ -388,11 +396,241 @@ func TestProcessPluginLiteralArgumentsAndMissingSecret(t *testing.T) {
 		t.Fatal("started without its secret")
 	}
 	request(t, client, "secret set", "missing", "launch-private-key")
-	request(t, client, "add", "fake")
+	request(t, client, "nodes")
 	if row := processRows(t, client)[0]; row.State != "running" {
 		t.Fatalf("literal launch: %+v", row)
 	}
 	if _, err := os.Stat(filepath.Join(p.pluginDir("fake"), "marker")); !os.IsNotExist(err) {
 		t.Fatal("argument invoked a shell")
+	}
+}
+
+func TestPluginSecretRotationAndCancelledDispatch(t *testing.T) {
+	p := fileProject(t, map[string]string{
+		"fake/plugin":  "name: fake\nversion: '1'\ndoc: Test plugin\nprocess: [python3, fake.py]\nenv: {API_KEY: launch}",
+		"fake/fake.py": fakePlugin,
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	host := &pluginHost{ctx: ctx, processes: map[string]*pluginProcess{}}
+	defer host.close()
+	defer cancel()
+	p.host = host
+	if err := p.Add(ctx, "fake", io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	b := &backend{host: host, dir: p.dir}
+	change := func(op string, args ...string) {
+		t.Helper()
+		var raw []json.RawMessage
+		for _, arg := range args {
+			value, _ := json.Marshal(arg)
+			raw = append(raw, value)
+		}
+		if err := (parameters{ctx: ctx, backend: b}).invoke("secret "+op, raw); err != nil {
+			t.Fatal(err)
+		}
+		host.mu.Lock()
+		defer host.mu.Unlock()
+		if host.processes["fake"] != nil {
+			t.Fatalf("%s did not evict process", op)
+		}
+	}
+	if p.plugins[0].State != "unavailable" {
+		t.Fatal(p.plugins)
+	}
+	change("create", "launch", "first")
+	if err := p.load(); err != nil {
+		t.Fatal(err)
+	}
+	old := host.processes["fake"]
+	node := p.nodes["fake.probe"]
+	probe := func(ctx context.Context, mode string) (Values, error) {
+		return node.run(ctx, Values{"mode": mode}, nil)
+	}
+	root := p.pluginDir("fake")
+	lines := func(n int) bool {
+		data, _ := os.ReadFile(filepath.Join(root, "dirs"))
+		return strings.Count(string(data), "\n") == n
+	}
+	finished := make(chan error, 1)
+	go func() {
+		got, err := probe(ctx, "release")
+		if err == nil && got["text"] != "finished" {
+			err = fmt.Errorf("wrong reply: %v", got)
+		}
+		finished <- err
+	}()
+	waitProcess(t, func() bool { return lines(1) })
+	stopped, stop := context.WithCancel(ctx)
+	stop()
+	dir := t.TempDir()
+	if _, err := old.call(stopped, Values{"method": "run", "dir": dir}); err != context.Canceled {
+		t.Fatalf("pre-dispatch cancellation: %v", err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatal("cancelled work folder retained")
+	}
+	if got, err := probe(ctx, "length"); err != nil || got["text"] != "5" || !lines(2) {
+		t.Fatalf("sibling: %v %v", got, err)
+	}
+	held, stopHeld := context.WithCancel(ctx)
+	defer stopHeld()
+	cancelled := make(chan error, 1)
+	go func() { _, err := probe(held, "hold"); cancelled <- err }()
+	waitProcess(t, func() bool { return lines(3) })
+	change("set", "launch", "second")
+	if _, err := probe(ctx, "length"); err == nil || !lines(3) {
+		t.Fatalf("stale plan: %v", err)
+	}
+	fresh, err := b.project()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := fresh.nodes["fake.probe"].run(ctx, Values{"mode": "length"}, nil); err != nil || got["text"] != "6" {
+		t.Fatalf("new env: %v %v", got, err)
+	}
+	stopHeld()
+	if err := <-cancelled; err != context.Canceled {
+		t.Fatal(err)
+	}
+	waitProcess(t, func() bool { _, err := os.Stat(filepath.Join(root, "cancelled")); return err == nil })
+	writeFiles(t, root, map[string]string{"release": "ok"})
+	if err := <-finished; err != nil {
+		t.Fatal(err)
+	}
+	waitProcess(t, func() bool {
+		select {
+		case <-old.done:
+			return true
+		default:
+			return false
+		}
+	})
+	change("remove", "launch")
+	if err := fresh.load(); err != nil || fresh.plugins[0].State != "unavailable" {
+		t.Fatalf("removed secret: %v %v", fresh.plugins, err)
+	}
+}
+
+func TestPluginSecretChangeDuringStartup(t *testing.T) {
+	// Hold the old instance before describe. Retirement must not wait here
+	// or remove the replacement after the old instance becomes ready.
+	old := &pluginProcess{name: "fake", ready: make(chan struct{}), envSecrets: map[string]bool{"key": true}}
+	host := &pluginHost{ctx: t.Context(), processes: map[string]*pluginProcess{"fake": old}}
+	old.host = host
+	host.secretChanged("other")
+	if host.generation != 0 || host.processes["fake"] != old {
+		t.Fatal("unrelated rotation changed the host")
+	}
+	host.secretChanged("key")
+	if host.generation != 1 || host.processes["fake"] != nil {
+		t.Fatal("starting process still visible")
+	}
+	replacement := &pluginProcess{ready: make(chan struct{})}
+	close(replacement.ready)
+	host.mu.Lock()
+	host.processes["fake"] = replacement
+	host.mu.Unlock()
+	old.err = fmt.Errorf("missing secret")
+	close(old.ready)
+	host.close()
+	if host.processes["fake"] != replacement {
+		t.Fatal("retired the replacement")
+	}
+}
+
+func TestPluginSecretDirectorySyncFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		runPermissionProbe(t)
+		return
+	}
+	p := fileProject(t, map[string]string{
+		"fake/plugin":  "name: fake\nversion: '1'\ndoc: Test plugin\nprocess: [python3, fake.py]\nenv: {API_KEY: launch}",
+		"fake/fake.py": fakePlugin,
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	host := &pluginHost{ctx: ctx, processes: map[string]*pluginProcess{}}
+	defer host.close()
+	defer cancel()
+	p.host = host
+	if err := p.Add(ctx, "fake", io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if p.plugins[0].State != "unavailable" {
+		t.Fatal(p.plugins)
+	}
+	b := &backend{dir: p.dir, host: host}
+	dir := filepath.Join(p.dir, ".inode", "secrets")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0700)
+	for _, op := range []string{"secret create", "secret remove"} {
+		args := []json.RawMessage{json.RawMessage(`"launch"`)}
+		if op == "secret create" {
+			args = append(args, json.RawMessage(`"value"`))
+		}
+		old := host.processes["fake"]
+		if err := os.Chmod(dir, 0300); err != nil {
+			t.Fatal(err)
+		}
+		err := (parameters{ctx: ctx, backend: b}).invoke(op, args)
+		if chmodErr := os.Chmod(dir, 0700); chmodErr != nil {
+			t.Fatal(chmodErr)
+		}
+		var syncErr dirSyncError
+		if !errors.As(err, &syncErr) || !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("%s: %v", op, err)
+		}
+		if host.processes["fake"] != nil {
+			t.Fatalf("%s did not evict process", op)
+		}
+		select {
+		case <-old.done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("retired process still running")
+		}
+		if err := p.load(); err != nil {
+			t.Fatal(err)
+		}
+		want := "running"
+		if op == "secret remove" {
+			want = "unavailable"
+		}
+		if p.plugins[0].State != want {
+			t.Fatalf("%s: %v", op, p.plugins)
+		}
+	}
+}
+
+type dispatchBarrier struct {
+	context.Context
+	entered, release chan struct{}
+}
+
+func (c *dispatchBarrier) Err() error {
+	if c.entered != nil {
+		close(c.entered)
+		c.entered = nil
+		<-c.release
+	}
+	return c.Context.Err()
+}
+
+func TestPluginSecretEvictionBeforeRegistration(t *testing.T) {
+	host := &pluginHost{ctx: t.Context(), processes: map[string]*pluginProcess{}}
+	old := &pluginProcess{host: host, name: "fake", ready: make(chan struct{}), envSecrets: map[string]bool{"launch": true}, pending: map[string]chan pluginReply{}}
+	host.processes["fake"] = old
+	defer host.close()
+	defer close(old.ready)
+	entered := make(chan struct{})
+	ctx := &dispatchBarrier{t.Context(), entered, make(chan struct{})}
+	result := make(chan error, 1)
+	go func() { _, err := old.call(ctx, Values{"method": "run"}); result <- err }()
+	<-entered // Holds the writer lock immediately before admission.
+	host.secretChanged("launch")
+	close(ctx.release)
+	if err := <-result; err == nil || !old.retiring || old.sequence != 0 || len(old.pending) != 0 {
+		t.Fatalf("admission after eviction: %v, id %d", err, old.sequence)
 	}
 }

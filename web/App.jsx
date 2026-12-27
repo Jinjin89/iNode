@@ -100,7 +100,6 @@ export function App() {
   const [runFilters, setRunFilters] = useState({ node: '', state: '', trigger: '' });
   const [installLog, setInstallLog] = useState('');
   const [pluginDraft, setPluginDraft] = useState(null);
-  const [pluginChanges, setPluginChanges] = useState({});
   const [runInputs, setRunInputs] = useState({});
   const previousInputs = useRef({ key: opened.key, inputs: workflow.inputs });
   const [enterInputs, setEnterInputs] = useState(false);
@@ -116,7 +115,7 @@ export function App() {
   const [returnTo, setReturnTo] = useState(null);
   const [pendingSource, setPendingSource] = useState(null);
   const [preview, setPreview] = useState(null);
-  const [returnRun, setReturnRun] = useState('');
+  const [returnRun, setReturnRun] = useState(null);
   const [error, setError] = useState('');
   const [pending, setPending] = useState([]);
   const [confirmation, setConfirmation] = useState(null);
@@ -149,7 +148,7 @@ export function App() {
   const [stepRunHidden, setStepRunHidden] = useState(false);
   const [followRetry, setFollowRetry] = useState(0);
   const focusSeq = useRef(0), lastHandledRunFocusRef = useRef(0), focusReqSeq = useRef(0);
-  const latest = useRef({ workflow, opened, report: emptyReport, drafts: {}, runInputs: {}, runDisabled: false }), saveButton = useRef(null), runButton = useRef(null), descriptionVisit = useRef({}), runSeq = useRef(0), docId = useRef(0), navSeq = useRef(0), catalogSeq = useRef(0), latestCatalog = useRef([]), catalogRetry = useRef(null), saveInFlight = useRef(false), mounted = useRef(true);
+  const latest = useRef({ workflow, opened, report: emptyReport, drafts: {}, runInputs: {}, runDisabled: false }), saveButton = useRef(null), runButton = useRef(null), descriptionVisit = useRef({}), flushCheck = useRef(null), runSeq = useRef(0), docId = useRef(0), navSeq = useRef(0), catalogSeq = useRef(0), latestCatalog = useRef([]), catalogRetry = useRef(null), saveInFlight = useRef(false), mounted = useRef(true);
   const report = checked.report;
   const diskKey = item => item ? item.name + ':' + item.kind + ':' + item.version : '';
   const hasDiskConflict = !!diskChange && diskChange.name === opened.name;
@@ -171,6 +170,10 @@ export function App() {
   const backLabel = runMissing || returnTo?.kind === 'runs' ? 'Back to Runs' : returnTo?.kind === 'when' ? 'Back to When' : 'Back to editing';
   const trail = record ? runTrail(record, runPath) : [];
   const shown = trail.at(-1)?.run;
+  const innerEntry = trail.slice(1).findLast(({ run }) => run?.workflow && run.node && run.node !== '(inline)'
+    && catalog.some(node => node.name === run.node && node.version && !node.problem));
+  const innerTarget = innerEntry?.run;
+  const enclosingStep = record?.finished && runPath.length && Object.hasOwn(record.workflow?.steps || {}, runPath[0]) ? runPath[0] : null;
   const emptyOutputs = shown?.state === 'done' && !!shown.workflow && !Object.keys(shown.workflow.outputs || {}).length && !Object.keys(shown.outputs || {}).length;
   const viewed = shown ? runWorkflow(shown, catalog) : workflow;
   const inputNode = standaloneNode || workflow;
@@ -376,7 +379,7 @@ export function App() {
     const target = problemTarget(report.problems[0], workflow, '(inline)');
     setFocusRequest({ id: ++focusReqSeq.current, ...(target || { showReport: true }) });
   };
-  const replace = (node, back = '', focusStep) => {
+  const replace = (node, back = null, focusStep) => {
     invalidateLaunch();
     closePreview();
     editorSelectionRef.current = [];
@@ -393,7 +396,7 @@ export function App() {
     setDiskChange(null); setDismissedDiskVersion('');
     setRunId(''); setRecord(null); setStepRun(null); setInspectedNode(null); setReturnTo(null); closeInputs(); setScreen('Canvas'); setRunInputs({}); setRunError(''); setPendingSource(null); setReturnRun(back);
   };
-  const confirmReplace = (loaded, { back = '', focusStep, startNav, startDoc, startCatalog, startKey = null, requireDiskChange = false }) => {
+  const confirmReplace = (loaded, { back, focusStep, startNav, startDoc, startCatalog, startKey = null, requireDiskChange = false }) => {
     leave(async () => {
       if (navSeq.current !== startNav || docId.current !== startDoc) return;
       if (startKey !== null && latest.current.opened.key !== startKey) return;
@@ -417,8 +420,8 @@ export function App() {
       if (docId.current === startDoc && latestCatalog.current !== startCatalog) reconcileOpen(latestCatalog.current);
     });
   };
-  const validWorkflowNode = (node, name) => !!node && node.name === name && !!node.workflow && !!node.version;
-  const open = async (name, back = '', focusStep) => {
+  const validWorkflowNode = (node, name) => !!node && !node.problem && node.name === name && !!node.workflow && !!node.version;
+  const open = async (name, back, focusStep) => {
     const startNav = ++navSeq.current, startDoc = docId.current, startCatalog = latestCatalog.current;
     try {
       for await (const node of call(op.show, name)) {
@@ -584,7 +587,7 @@ export function App() {
   const receiveAvailable = useCallback(entries => setAvailablePlugins(entries || []), [revision, catalog]);
   const searchFailed = useCallback(message => { if (message) setError(message); }, []);
   useReply(op.search, [''], receiveAvailable, searchFailed);
-  const installPlugin = pluginChangeHandler({ perform, setLog: setInstallLog, setChanged: setPluginChanges, onCatalogChanged: refreshCatalog });
+  const installPlugin = pluginChangeHandler({ perform, setLog: setInstallLog, onCatalogChanged: refreshCatalog });
   const addPluginFromCanvas = source => inspectSourceWith({
     source, perform, ask, canConfirm, setDraft: setPluginDraft, setSourceError: setError,
     install: (value, plugin) => installPlugin(op.add, value, plugin),
@@ -623,14 +626,14 @@ export function App() {
     setStepRun(previous => previous && { ...previous, followError: '' });
     setFollowRetry(count => count + 1);
   };
-  const write = name => {
+  const write = (name, repairVersion = '') => {
     const pendingNaming = latest.current.naming;
     const snapshot = pendingNaming?.workflow || latest.current.workflow, basedOn = latest.current.opened, isSaveAs = !!pendingNaming;
     saveInFlight.current = true;
     return perform(async () => {
       try {
         let saved;
-        for await (const node of call(op.save, name, isSaveAs ? '' : basedOn.version, snapshot)) saved = node;
+        for await (const node of call(op.save, name, isSaveAs ? repairVersion : basedOn.version, snapshot)) saved = node;
         if (pendingNaming?.replace) await pendingNaming.replace(saved.name);
         else if (latest.current.opened.key === basedOn.key) {
           latest.current.opened = { ...latest.current.opened, name: saved.name, version: saved.version, workflow: snapshot };
@@ -645,6 +648,15 @@ export function App() {
         refreshCatalog(true);
       }
     }, 'save');
+  };
+  const saveNamed = event => {
+    event.preventDefault();
+    if (saveInFlight.current) return;
+    const cleanName = name.trim().replace(/\.flow$/, '');
+    const broken = catalog.find(node => node.name === cleanName && node.problem && node.version);
+    if (!broken) return write(name.trim());
+    ask('Replace broken workflow?', <><p className="problem">{broken.problem}</p>
+      <p>Saving will replace the contents of {cleanName}.flow with this workflow.</p></>, 'Replace workflow', () => write(name.trim(), broken.version));
   };
   const saveAs = (getWorkflow = () => latest.current.workflow, replace) => {
     if (!(screen === 'Canvas' && inspectedNode) && !valid()) return;
@@ -869,12 +881,17 @@ export function App() {
     previewSeq.current++;
     setPreview(null);
   };
+  const changeRunPath = path => {
+    if (preview && previewLocked()) return;
+    closePreview();
+    setRunPath(path);
+  };
   const dismissPreview = () => { if (!previewLocked()) closePreview(); };
   const showRun = (id, editor = null, origin = null, initialPath = [], seedRecord = null) => {
     const active = document.activeElement;
     focusBack.current = latest.current.enterInputs && (!active || active === document.body || !!active.closest?.('#run-inputs'));
     navSeq.current++; invalidateLaunch();
-    closePreview(); setReturnRun(''); setPendingSource(null); setRunPath(initialPath);
+    closePreview(); setReturnRun(null); setPendingSource(null); setRunPath(initialPath);
     setFromEditor(editor === latest.current.opened.key); setReturnTo(origin);
     closeInputs(); setInspectedNode(null); setFocusRequest(null);
     setFollowFailure(null);
@@ -891,10 +908,15 @@ export function App() {
     showRun(id, fromEditor ? opened.key : null, fromEditor ? { ...returnTo, launched } : returnTo);
   };
   const openInEditor = () => {
-    if (pending.includes('open') || !record?.workflow) return;
-    const step = runPath[0] || Object.keys(record.steps || {}).find(key => record.steps[key]?.state === 'failed');
-    if (!record.unsaved && catalog.some(node => node.name === record.node && node.version)) return perform(() => open(record.node, record.id, step), 'open');
-    leave(() => replace({ name: '', version: '', workflow: record.workflow }, record.id, step));
+    const target = innerTarget || record;
+    if (pending.includes('open') || !target?.workflow) return;
+    const back = { id: record.id, sameWorkflow: !innerEntry };
+    const step = trail.at(-1)?.path[innerEntry?.path.length ?? 0]
+      || Object.keys(target.steps || {}).find(key => ['failed', 'interrupted'].includes(target.steps[key]?.state));
+    if (innerTarget || !record.unsaved && catalog.some(node => node.name === record.node && node.version && !node.problem)) {
+      return perform(() => open(target.node, back, step), 'open');
+    }
+    leave(() => replace({ name: '', version: '', workflow: record.workflow }, back, step));
   };
   const backToEditing = () => {
     if (backDisabled) return;
@@ -932,7 +954,7 @@ export function App() {
   const missingPreviewSource = useCallback(id => {
     setPreview(current => current?.source?.run === id && !current.missingSource ? { ...current, missingSource: true } : current);
   }, []);
-  const from = (step, start = false) => {
+  const from = (step, start = false, repeatAll = runPath.length > 0) => {
     const sourceRunId = record?.id;
     if (latest.current.againPending || !sourceRunId || latest.current.runId !== sourceRunId) return;
     if (start && (previewLocked() || preview?.missingSource || preview?.source?.run !== sourceRunId || latest.current.preview !== preview)) return;
@@ -943,7 +965,7 @@ export function App() {
         for await (const value of call(op['runs from'], sourceRunId, step, start)) {
           if (stale()) return;
           if (start) openSource(value, true);
-          else if (value?.source?.run === sourceRunId) setPreview(value);
+          else if (value?.source?.run === sourceRunId) setPreview({ ...value, repeatAll });
           else closePreview();
           return;
         }
@@ -960,7 +982,7 @@ export function App() {
     if (!valid() || saveInFlight.current) return;
     const seq = previewSeq.current;
     const saved = await write(opened.name);
-    if (saved && previewSeq.current === seq && latest.current.runId === runId && latest.current.opened.key === opened.key && !dirty()) await from(preview.source.step);
+    if (saved && previewSeq.current === seq && latest.current.runId === runId && latest.current.opened.key === opened.key && !dirty()) await from(preview.source.step, false, preview.repeatAll);
   };
   useEffect(() => {
     const warn = event => { if (dirty()) { event.preventDefault(); event.returnValue = ''; } };
@@ -1020,7 +1042,7 @@ export function App() {
       else if (error) setError('');
       else if (guide) setGuide(false);
       else if (screen === 'Canvas' && inspectedNode) closeInspection();
-      else if (screen === 'Canvas' && runId) { if (runPath.length) setRunPath(runPath.slice(0, -1)); else backToEditing(); }
+      else if (screen === 'Canvas' && runId) { if (runPath.length) changeRunPath(runPath.slice(0, -1)); else backToEditing(); }
       else return false;
     },
     screen: event => { if (owner()) return false; navigate(screens[Number(event.code.slice(-1)) - 1]); },
@@ -1095,7 +1117,7 @@ export function App() {
               const label = i === 0 && record?.step ? record.node + ' · ' + record.step : entry.label;
               return <span key={i}>
                 {i > 0 && <span aria-hidden="true">›</span>}{i === trail.length - 1 ? <strong aria-current="page">{label}</strong>
-                  : <button className="quiet" onClick={() => setRunPath(entry.path)}>{label}</button>}
+                  : <button className="quiet" onClick={() => changeRunPath(entry.path)}>{label}</button>}
               </span>;
             })}</nav> : runMissing ? <strong className="removed-tag">Removed</strong> : <strong>{runFailure ? 'Cannot open run' : 'Opening run…'}</strong>}
             {runPath.length > 0 && shown && <strong>{shown.step ? shown.node + ' · ' + shown.step : shown.node}</strong>}
@@ -1103,10 +1125,11 @@ export function App() {
           {shown && <span className={'state ' + shown.state}>{shown.state}</span>}
           {shown && <Duration record={shown} />}
           <button ref={backToEditingRef} className="primary" title={tip('close', backLabel)} disabled={backDisabled} onClick={backToEditing}>{backLabel}</button>
-          {(returnTo?.kind === 'runs' || returnTo?.kind === 'when') && record?.workflow &&
-            <button type="button" disabled={pending.includes('open')} onClick={openInEditor}>Open in editor</button>}
+          {(returnTo?.kind === 'runs' || returnTo?.kind === 'when' || (innerTarget && innerTarget.node !== opened.name)) && (record?.workflow || innerTarget) &&
+            <button type="button" disabled={pending.includes('open')} onClick={openInEditor}>{innerTarget ? `Open ${innerTarget.node} in editor` : 'Open in editor'}</button>}
+          {enclosingStep && <button type="button" disabled={previewPending || againPending || !!preview} onClick={() => from(enclosingStep)}>{`Run from ${enclosingStep}`}</button>}
           {!runPath.length && <>
-          {record?.state === 'done' && !record.step && !record.unsaved && catalog.some(node => node.name === record.node && node.version) &&
+          {record?.state === 'done' && !record.step && !record.unsaved && catalog.some(node => node.name === record.node && node.version && !node.problem) &&
             <button type="button" onClick={() => openTriggerFromRun(record.node, record.inputs || {})}>Run without you…</button>}
           {record && record.state !== 'running' && record.state !== 'waiting' && <button disabled={againPending || previewPending || !!preview}
             onClick={runAgain}>{againPending ? 'Starting…' : 'Run again'}</button>}
@@ -1126,9 +1149,10 @@ export function App() {
           <button className="quiet" onClick={() => leave(() => replace({ name: '', version: '', workflow: empty }))}>New</button>
           <button aria-label="Undo" title={tip('undo')} disabled={!edits.past.length} onClick={() => dispatch({ type: 'undo' })}><Icon name="undo" /></button>
           <button aria-label="Redo" title={tip('redo')} disabled={!edits.future.length} onClick={() => dispatch({ type: 'redo' })}><Icon name="redo" /></button>
-          {returnRun && <button disabled={unsaved || startingRun} title={unsaved ? 'Save changes first' : undefined} onClick={() => openFullRun(returnRun)}>Back to run</button>}
+          {returnRun && <button disabled={unsaved || startingRun} title={unsaved ? 'Save changes first' : undefined}
+            onClick={() => returnRun.sameWorkflow ? openFullRun(returnRun.id) : showRun(returnRun.id, null, { kind: 'editor' })}>Back to run</button>}
           <strong>{opened.name || 'New workflow'}</strong>
-          <input className="toolbar-description" aria-label="Workflow description" placeholder="Add a description…" value={workflow.doc || ''} onFocus={() => { descriptionVisit.current = {}; }}
+          <input className="toolbar-description" aria-label="Workflow description" placeholder="Add a description…" value={workflow.doc || ''} onFocus={() => { descriptionVisit.current = {}; }} onBlur={() => flushCheck.current?.()}
             onChange={event => { const value = event.target.value; setWorkflow(current => set(current, ['doc'], value), descriptionVisit.current); }} />
           <span className="save-state">{unsaved ? 'Unsaved' : opened.version ? 'Saved' : 'Not saved'}</span>
           {stepRun && <div className="live-run-bar">
@@ -1191,9 +1215,9 @@ export function App() {
               onRunPart={runId ? undefined : runTo} runningPart={launchLocked} runPartTitle={liveActive ? runReason : undefined}
               revision={revision} drafts={runId ? undefined : drafts} onDraftChange={runId ? undefined : updateDraft} onManageSecrets={openSecrets} onOpenPlugins={() => navigate('Plugins')} onCatalogChanged={refreshCatalog}
               trail={[opened.name || 'New workflow']} onFrom={!runPath.length && record?.workflow && record.finished && !previewPending && !againPending ? from : undefined}
-              onCall={record && (path => setRunPath([...runPath, ...path]))}
+              onCall={record && (path => changeRunPath([...runPath, ...path]))}
               onUse={!runId ? path => setPendingSource(path) : !runPath.length && fromEditor && record?.finished ? useValue : undefined} pendingSource={!runId && pendingSource} onConnected={() => setPendingSource(null)}
-              {...catalogActions} onSave={saveAs} onCheck={setChecked} focusRequest={focusRequest} />}
+              {...catalogActions} onSave={saveAs} onCheck={setChecked} flushRef={flushCheck} checkNow={!!runRequest || !!naming || pending.includes('save')} focusRequest={focusRequest} />}
           {shown && <details key={(shown.id || '') + ':' + emptyOutputs} className="report run-outputs" open={!emptyOutputs}>
             <summary>{emptyOutputs ? 'Run outputs · None declared (showing last step)' : 'Run outputs'}</summary>
             {emptyOutputs
@@ -1243,11 +1267,14 @@ export function App() {
         preset={whenPreset} onPresetApplied={() => setWhenPreset(null)} showRun={id => showRun(id, null, { kind: 'when' })}
         showRuns={name => { setRunFilters({ node: '', state: '', trigger: name }); setScreen('Runs'); }} revision={revision} /> : screen === 'Secrets' ?
       <Secrets presetName={secretPreset?.name} presetId={secretPreset?.id} perform={perform} pending={pending} ask={ask} fail={setError} revision={revision} /> :
-      <Plugins sources={help.sources} catalog={catalog} onCatalogChanged={refreshCatalog} revision={revision} perform={perform} pending={pending} ask={ask} canConfirm={canConfirm} fail={setError} log={installLog} setLog={setInstallLog} changed={pluginChanges} setChanged={setPluginChanges} draft={pluginDraft} setDraft={setPluginDraft} showSecrets={openSecrets} />}
+      <Plugins sources={help.sources} catalog={catalog} onCatalogChanged={refreshCatalog} revision={revision} perform={perform} pending={pending} ask={ask} canConfirm={canConfirm} fail={setError} log={installLog} setLog={setInstallLog} draft={pluginDraft} setDraft={setPluginDraft} showSecrets={openSecrets} />}
     {guide && <Guide text={help.tutorial} onClose={() => setGuide(false)} />}</div>
     {pluginDraft && screen !== 'Plugins' && screen !== 'Secrets' && <PluginInspection draft={pluginDraft} setDraft={setPluginDraft} change={installPlugin} pending={pending} showSecrets={openSecrets} revision={revision} />}
     {preview && <Dialog className="box-editor" label="Run from here preview" onClose={dismissPreview}>
         <div className="toolbar"><strong>Run from here</strong><button disabled={previewPending || preview.missingSource || pending.includes('save') || !record || preview.source?.run !== record.id} onClick={() => from(preview.source.step, true)}>Start run</button><button title={tip('close', 'Back')} disabled={previewPending} onClick={dismissPreview}>Back</button></div>
+        {preview.repeatAll && <div className="notice disk-change" role="status">
+          <span>Running from “{preview.source.step}” repeats every call in that step, including any effects on external systems.</span>
+        </div>}
         {previewUnsaved && <div className="notice disk-change" role="status">
           <span>Runs the saved workflow “{opened.name}”. Unsaved edits are not included.</span>
           <button type="button" disabled={pending.includes('save') || previewPending} onClick={saveAndRefreshPreview}>Save first</button>
@@ -1259,7 +1286,7 @@ export function App() {
     {keys && <Dialog className="run-inputs shortcuts" label="Shortcuts" closedby="any" onClose={() => setKeys(false)}>
       <Shortcuts />
     </Dialog>}
-    {naming && <Dialog className="run-inputs" label="Save workflow" onClose={() => { if (!pending.includes('save')) setNaming(null); }}><form onSubmit={event => { event.preventDefault(); write(name); }}>
+    {naming && <Dialog className="run-inputs" label="Save workflow" onClose={() => { if (!pending.includes('save')) setNaming(null); }}><form onSubmit={saveNamed}>
       <h2>Save workflow</h2><label>Name<input aria-label="Workflow name" autoFocus required disabled={pending.includes('save')} value={name} onChange={event => setName(event.target.value)} /></label>
       {error && <p className="problem" role="alert">{error}</p>}
       <div className="row"><button type="button" title={tip('close', 'Cancel')} disabled={pending.includes('save')} onClick={() => setNaming(null)}>Cancel</button><button className="primary" type="submit" disabled={pending.includes('save')}>{pending.includes('save') ? 'Saving…' : 'Save'}</button></div>

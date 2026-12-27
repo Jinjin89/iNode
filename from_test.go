@@ -334,7 +334,7 @@ outputs: {value: =c.value}`})
 	past, _ := p.ShowRun(run.ID)
 	current, _, report := p.prepare(Definition{Name: "x"}, past.Inputs)
 	before, _ := json.Marshal([]any{past, current})
-	preview, err := buildFrom(past, current, report, "b", p.nodes)
+	preview, err := p.buildFrom(past, current, report, "b")
 	after, _ := json.Marshal([]any{past, current})
 	if err != nil || string(before) != string(after) {
 		t.Fatalf("builder changed its arguments: %v", err)
@@ -466,5 +466,218 @@ func TestRunFromNestedProgramDefaultBoundary(t *testing.T) {
 	p.nodes["text.upper"] = node
 	if _, err := p.From(run, "b"); err != nil {
 		t.Fatalf("a nested program's default is outside the snapshot comparison: %v", err)
+	}
+}
+
+func TestRunFromNestedWorkflowDefaults(t *testing.T) {
+	for _, test := range []struct {
+		name, before, after, supplied string
+		allow                         bool
+	}{
+		{"omitted", "text, default: hi", "text, default: bye", "", false},
+		{"ambiguous", "text, default: hi", "text, default: bye", ", in: {v: hi}", false},
+		{"explicit", "text, default: hi", "text, default: bye", ", in: {v: other}", true},
+		{"doc", "text, default: hi", "text, default: hi", "", true},
+		{"box", "node() gives text, default: one", "node() gives text, default: two", "", false},
+		{"same box", "node() gives text, default: one", "node() gives text, default: {use: one}", "", true},
+		{"added", "", "text, default: hi", "", false},
+		{"removed", "text, default: hi", "", "", false},
+		{"file", "file, default: one.flow", "file, default: two.flow", "", false},
+		{"same file", "file, default: one.flow", "file, default: one.flow", "", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			inner := func(port string) string {
+				input := ""
+				if port != "" {
+					input = "inputs: {v: {type: " + port + "}}\n"
+				}
+				return input + "steps: {}\noutputs: {text: ok}"
+			}
+			p := project(t, map[string]string{
+				"one": "steps: {}\noutputs: {text: one}", "two": "steps: {}\noutputs: {text: two}",
+				"inner":  inner(test.before),
+				"middle": "steps: {one: {use: inner" + test.supplied + "}}\noutputs: {text: =one.text}",
+				"outer":  "steps: {a: {use: middle}, b: {use: text.upper, in: {text: =a.text}}}\noutputs: {text: =b.text}",
+			})
+			run, err := p.Start(t.Context(), "outer", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			run, err = p.ShowRun(run.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFiles(t, p.dir, map[string]string{"inner.flow": "doc: Updated\n" + inner(test.after)})
+			_, err = reload(t, p).From(run, "b")
+			if (err == nil) != test.allow || err != nil && !strings.Contains(err.Error(), "upstream nested workflow changed") {
+				t.Fatalf("reuse allowed %v, got %v", test.allow, err)
+			}
+		})
+	}
+}
+
+func TestRunFromNestedInlineDefaults(t *testing.T) {
+	for name, step := range map[string]string{
+		"step": "{use: {inputs: {v: {type: text, default: hi}}, steps: {}, outputs: {result: =inputs.v}}}",
+		"box":  "{use: retry, in: {times: 1, do: {use: {inputs: {v: {type: text, default: hi}}, steps: {}, outputs: {text: =inputs.v}}}}}",
+	} {
+		t.Run(name, func(t *testing.T) {
+			middle := "steps: {a: " + step + "}\noutputs: {result: =a.result}"
+			p := project(t, map[string]string{"middle": middle, "outer": "steps: {a: {use: middle}, finish: {use: text.upper, in: {text: =a.result}}}\noutputs: {result: =finish.text}"})
+			r, err := p.Start(t.Context(), "outer", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFiles(t, p.dir, map[string]string{"middle.flow": strings.Replace(middle, "default: hi", "default: bye", 1)})
+			p = reload(t, p)
+			r, err = p.ShowRun(r.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := p.From(r, "finish"); err == nil || !strings.Contains(err.Error(), "upstream nested workflow changed") {
+				t.Fatalf("stale reuse: %v", err)
+			}
+		})
+	}
+}
+
+func TestRunFromFileFingerprints(t *testing.T) {
+	const inner = "inputs: {item: text, v: {type: file, default: input.txt}}\nsteps: {}\noutputs: {result: =inputs.v}"
+	const callable = "inputs: {v: {type: file, default: input.txt}}\nsteps: {}\noutputs: {text: ok}"
+	const defaultBox = "inputs: {fn: {type: node() gives text, default: inner}}\n"
+	const save = "{use: file.save, in: {file: input.txt, path: out.txt}}"
+	const docs = "inputs: {docs: list of file}\nsteps: {}\noutputs: {result: ok}"
+	const object = "inputs: {doc: 'object{source: file}'}\nsteps: {}\noutputs: {result: ok}"
+	const echo = "doc: Echo a file\ninputs: {source: {type: file, default: input.txt}}\noutputs: {source: file}\nno_outside_effect: true\nrun: cat"
+	middle := func(step, output string) string {
+		return "steps: {m: " + step + "}\noutputs: {result: =m." + output + "}"
+	}
+	retry := func(box string) string {
+		return "{use: retry, in: {times: 1, do: " + box + "}}"
+	}
+	for _, test := range []struct{ name, supplier, body, child string }{
+		{"direct", "{use: inner, in: {item: x}}", "", inner},
+		{"inline default", "{use: {inputs: {v: {type: file, default: input.txt}}, steps: {}, outputs: {result: =inputs.v}}}", "", ""},
+		{"nested", "", middle("{use: inner, in: {item: x}}", "result"), inner},
+		{"explicit", "", middle("{use: inner, in: {item: x, v: input.txt}}", "result"), inner},
+		{"box", "", middle("{use: map, in: {over: [x], do: inner}}", "result"), inner},
+		{"box with suffix", "", middle("{use: map, in: {over: [x], do: inner.flow}}", "result"), inner},
+		{"unused box", "", middle("{use: map, in: {over: [], do: inner}}", "result"), inner},
+		{"box default", "", defaultBox + middle("{use: choose, in: {if: true, then: =inputs.fn, else: =inputs.fn}}", "result"), callable},
+		{"unused box default", "", defaultBox + "steps: {}\noutputs: {result: ok}", callable},
+		{"list of default boxes", "", "inputs: {fns: {type: list of node() gives text, default: [inner]}}\nsteps: {}\noutputs: {result: ok}", callable},
+		{"save", "", middle(save, "path"), ""},
+		{"boxed save", "{use: choose, in: {if: true, then: " + save + ", else: " + save + "}}", "", ""},
+		{"program default", "", middle("{use: echo}", "source"), ""},
+		{"boxed program default", retry("echo"), "", ""},
+		{"boxed program file", retry("{use: echo, in: {source: input.txt}}"), "", ""},
+		{"list", "", middle("{use: inner, in: {docs: [input.txt]}}", "result"), docs},
+		{"mixed list", "", "inputs: {extra: {type: file, default: extra.txt}}\n" + middle("{use: inner, in: {docs: [input.txt, =inputs.extra]}}", "result"), docs},
+		{"boxed list", retry("{use: inner, in: {docs: [input.txt]}}"), "", docs},
+		{"object", "", middle("{use: inner, in: {doc: {source: input.txt}}}", "result"), object},
+		{"boxed object", retry("{use: inner, in: {doc: {source: input.txt}}}"), "", object},
+		{"escaped box", retry("{use: echo, in: {source: '==odd.txt'}}"), "", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			supplier := test.supplier
+			if supplier == "" {
+				supplier = "{use: middle}"
+			}
+			input := "input.txt"
+			if test.name == "escaped box" {
+				input = "=odd.txt"
+			}
+			files := map[string]string{
+				input: "original", "extra.txt": "extra", "nodes/echo.node": echo,
+				"outer.flow": "steps: {a: " + supplier + ", b: {use: data.value, in: {value: =a.result}}}\noutputs: {result: =b.value}",
+			}
+			if test.body != "" {
+				files["middle.flow"] = test.body
+			}
+			if test.child != "" {
+				files["inner.flow"] = test.child
+			}
+			p := fileProject(t, files)
+			run, err := p.Start(t.Context(), "outer", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			blobs := func() []string {
+				entries, err := os.ReadDir(filepath.Join(p.dir, ".inode", "files"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var names []string
+				for _, entry := range entries {
+					names = append(names, entry.Name())
+				}
+				return names
+			}
+			before := blobs()
+			if len(before) == 0 {
+				t.Fatal("no files pinned during admission")
+			}
+			for _, changed := range []bool{false, true} {
+				if changed {
+					writeFiles(t, p.dir, map[string]string{input: "modified"})
+				}
+				p = reload(t, p)
+				stored, err := p.ShowRun(run.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := p.From(stored, "b"); (err != nil) != changed {
+					t.Fatalf("changed %v: %v", changed, err)
+				}
+				if after := blobs(); !reflect.DeepEqual(before, after) {
+					t.Fatalf("preview changed blobs: %v -> %v", before, after)
+				}
+			}
+		})
+	}
+}
+
+func TestRunFromGenericStaticInputs(t *testing.T) {
+	const inner = `inputs: {v: T}
+steps:
+  one: {use: {inputs: {u: T, label: {type: text, default: hi}}, steps: {}, outputs: {result: =inputs.u}}, in: {u: =inputs.v}}
+outputs: {result: =one.result}`
+	for _, test := range []struct{ name, step, want string }{
+		{"retry capture", "{use: retry, in: {times: 1, do: {use: inner, in: {v: 1}}}}", "number"},
+		{"map", "{use: map, in: {over: [1], do: inner}}", "any"},
+		{"nested map", "{use: map, in: {over: [[1]], do: {use: map, in: {do: inner}}}}", "any"},
+		{"any reference", "{use: inner, in: {v: =inputs.v}}", "any"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p := project(t, map[string]string{
+				"inner": inner,
+				"outer": "inputs: {v: any}\nsteps: {a: " + test.step + ", b: {use: data.value, in: {value: =a.result}}}\noutputs: {value: =b.value}",
+			})
+			run, err := p.Start(t.Context(), "outer", Values{"v": 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			p = reload(t, p)
+			stored, err := p.ShowRun(run.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			call := stored.Steps["a"]
+			for call.Steps["1"] != nil {
+				call = call.Steps["1"]
+			}
+			v := call.Workflow.Inputs["v"].Type.Name
+			u := call.Workflow.Steps["one"].Use.Workflow.Inputs["u"].Type.Name
+			if v != test.want || u != test.want {
+				t.Fatalf("recorded types v=%s u=%s, want both %s", v, u, test.want)
+			}
+			if _, err := p.From(stored, "b"); err != nil {
+				t.Fatalf("unchanged generic workflow: %v", err)
+			}
+			writeFiles(t, p.dir, map[string]string{"inner.flow": strings.Replace(inner, "default: hi", "default: bye", 1)})
+			if _, err := reload(t, p).From(stored, "b"); err == nil || !strings.Contains(err.Error(), "upstream nested workflow changed") {
+				t.Fatalf("changed inline default: %v", err)
+			}
+		})
 	}
 }

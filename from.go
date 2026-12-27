@@ -31,7 +31,7 @@ func (p *Project) From(past *Record, selected string) (RunFrom, error) {
 	if current.plan == nil {
 		return RunFrom{}, Problems(report.Problems)
 	}
-	result, err := buildFrom(past, current, report, selected, p.nodes)
+	result, err := p.buildFrom(past, current, report, selected)
 	if err == nil {
 		_, _, checked := p.prepare(Definition{Workflow: result.Workflow}, result.Inputs)
 		if len(checked.Problems) > 0 {
@@ -41,7 +41,7 @@ func (p *Project) From(past *Record, selected string) (RunFrom, error) {
 	return result, err
 }
 
-func buildFrom(past *Record, current *Step, report CheckReport, selected string, catalog map[string]Node) (RunFrom, error) {
+func (p *Project) buildFrom(past *Record, current *Step, report CheckReport, selected string) (RunFrom, error) {
 	flow := current.plan.Workflow
 	where := past.Node + "/" + selected
 	if flow == nil {
@@ -99,7 +99,7 @@ func buildFrom(past *Record, current *Step, report CheckReport, selected string,
 			result.Workflow.Outputs = setPath(result.Workflow.Outputs, ref.Path[1:], "=inputs."+name).(Values)
 		}
 	}
-	if err := verifyOutside(past, current, report, result.Source.Inputs, catalog); err != nil {
+	if err := p.verifyOutside(past, current, report, result.Source.Inputs); err != nil {
 		return RunFrom{}, err
 	}
 	return result, nil
@@ -133,7 +133,8 @@ func selectPart(p *plan, selected string, problems []Problem) (map[string]Step, 
 	return steps, nil
 }
 
-func verifyOutside(past *Record, current *Step, report CheckReport, sources map[string][]string, catalog map[string]Node) error {
+func (p *Project) verifyOutside(past *Record, current *Step, report CheckReport, sources map[string][]string) error {
+	catalog := p.nodes
 	tree := recordedValues(past)
 	tree["inputs"] = current.In
 	checked := map[string]bool{"inputs": true}
@@ -156,7 +157,10 @@ func verifyOutside(past *Record, current *Step, report CheckReport, sources map[
 		if record := past.Steps[id]; record != nil {
 			before.In = record.Inputs
 		}
-		after := Step{Use: step.Use, In: values, plan: step.plan}
+		after, err := p.acceptInputsMode(step, values, fingerprintFiles)
+		if err != nil {
+			return err
+		}
 		if !same(snapshot(before, catalog, false), snapshot(after, catalog, false)) {
 			return Problem{where, "in", "upstream use or filled-in inputs changed; run the whole workflow first"}
 		}
@@ -165,7 +169,7 @@ func verifyOutside(past *Record, current *Step, report CheckReport, sources map[
 				return err
 			}
 		}
-		return savedWorkflows(past.Steps[id], where, catalog)
+		return p.savedWorkflows(past.Steps[id], where)
 	}
 	for _, input := range keys(sources) {
 		if err := visit(sources[input][0]); err != nil {
@@ -175,16 +179,46 @@ func verifyOutside(past *Record, current *Step, report CheckReport, sources map[
 	return nil
 }
 
-func savedWorkflows(record *Record, where string, catalog map[string]Node) error {
+func (p *Project) savedWorkflows(record *Record, where string) error {
 	if record.Workflow != nil && record.Node != "(inline)" {
+		changed := Problem{where, "use", "upstream nested workflow changed; run the whole workflow first"}
+		// Runtime values can be more specific than the types used to check generic inputs.
+		step, _, _ := p.prepare(Definition{Name: record.Node}, record.Workflow.Inputs.tree())
+		if step.plan == nil || step.plan.Workflow == nil || len(record.Workflow.Inputs) != len(step.plan.Inputs) {
+			return changed
+		}
+		// An input equal to the old default might have been omitted. Let
+		// acceptance fill it from the current declaration before comparing.
+		step.In = maps.Clone(record.Inputs)
+		for name, old := range record.Workflow.Inputs {
+			if _, exists := step.plan.Inputs[name]; !exists {
+				return changed
+			}
+			if value, filled := record.Inputs[name]; !filled || same(snapshotValue(value, old.Type, p.nodes), snapshotValue(old.Default, old.Type, p.nodes)) {
+				delete(step.In, name)
+			}
+		}
+		accepted, err := p.acceptInputsMode(*step, step.In, fingerprintFiles)
+		if err != nil {
+			return changed
+		}
 		before := Step{Use: Definition{Workflow: record.Workflow}}
-		after := Step{Use: Definition{Workflow: catalog[record.Node].Workflow}}
-		if !same(snapshot(before, catalog, true), snapshot(after, catalog, true)) {
-			return Problem{where, "use", "upstream nested workflow changed; run the whole workflow first"}
+		after := Step{Use: Definition{Workflow: accepted.plan.Workflow}}
+		if !same(snapshot(before, p.nodes, true), snapshot(after, p.nodes, true)) {
+			return changed
+		}
+		for name, old := range record.Workflow.Inputs {
+			if _, explicit := step.In[name]; explicit {
+				continue
+			}
+			port := accepted.plan.Inputs[name]
+			if !same(snapshotValue(old.Default, old.Type, p.nodes), snapshotValue(port.Default, port.Type, p.nodes)) {
+				return changed
+			}
 		}
 	}
 	for _, id := range keys(record.Steps) {
-		if err := savedWorkflows(record.Steps[id], where+"/"+id, catalog); err != nil {
+		if err := p.savedWorkflows(record.Steps[id], where+"/"+id); err != nil {
 			return err
 		}
 	}
@@ -216,7 +250,7 @@ func problemAt(problems []Problem, scope string) error {
 
 func snapshot(step Step, catalog map[string]Node, body bool) Step {
 	step.Doc = ""
-	ports := catalog[step.Use.Name].Inputs
+	ports := catalog[strings.TrimSuffix(step.Use.Name, ".flow")].Inputs
 	if step.plan != nil {
 		ports = step.plan.Inputs
 	}
@@ -225,27 +259,27 @@ func snapshot(step Step, catalog map[string]Node, body bool) Step {
 		flow.View, flow.Steps, flow.Inputs = nil, map[string]Step{}, maps.Clone(flow.Inputs)
 		ports = flow.Inputs
 		for name, port := range flow.Inputs {
-			port.Default = snapshotValue(port.Default, port.Type, catalog, body)
+			port.Default = snapshotValue(port.Default, port.Type, catalog)
 			flow.Inputs[name] = port
 		}
 		for id, child := range step.Use.Workflow.Steps {
-			flow.Steps[id] = snapshot(child, catalog, body)
+			flow.Steps[id] = snapshot(child, catalog, false)
 		}
 		if body {
 			flow.Doc, flow.Inputs = "", nil
 		}
 		step.Use.Workflow = &flow
 	}
-	step.In, _ = snapshotValue(step.In, typeOf(ports.tree()), catalog, body).(Values)
+	step.In, _ = snapshotValue(step.In, typeOf(ports.tree()), catalog).(Values)
 	return step
 }
 
-func snapshotValue(value any, want Type, catalog map[string]Node, body bool) any {
+func snapshotValue(value any, want Type, catalog map[string]Node) any {
 	value, _ = walk(value, want, nil, func(value any, want Type, _ valuePath) (any, error) {
 		if want.Name == "node" {
 			box, _ := nodeValue(value)
 			if node, ok := box.(*Step); ok {
-				copy := snapshot(*node, catalog, body)
+				copy := snapshot(*node, catalog, false)
 				return &copy, nil
 			}
 		}

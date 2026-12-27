@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -185,6 +184,7 @@ type Node struct {
 	NoOutsideEffect bool      `json:"no_outside_effect"`
 	Trigger         bool      `json:"trigger,omitempty"`
 	Workflow        *Workflow `json:"workflow,omitempty"`
+	Problem         string    `json:"problem,omitempty"`
 	Version         string    `json:"version,omitempty"`
 	run             func(context.Context, Values, Call) (Values, error)
 	watch           func(context.Context, Values) (watch, error)
@@ -197,8 +197,7 @@ type Project struct {
 	nodes   map[string]Node
 	plugins []Plugin
 	host    *pluginHost
-	mu      *sync.Mutex
-	publish func(*Record) // Called under mu.
+	publish func(Record, json.RawMessage)
 }
 
 func Open(dir string) (*Project, error) {
@@ -210,7 +209,7 @@ func openProject(dir string, host *pluginHost) (*Project, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &Project{dir: dir, mu: &sync.Mutex{}, host: host}
+	p := &Project{dir: dir, host: host}
 	return p, p.load()
 }
 
@@ -219,6 +218,11 @@ func (p *Project) register(name string, node Node) {
 		node = Node{problem: fmt.Errorf("node %q has more than one definition; rename one of them", name)}
 	}
 	node.Name = name
+	if node.problem != nil {
+		node.Problem = strings.ReplaceAll(node.problem.Error(), p.dir+string(filepath.Separator), "")
+	} else {
+		node.Problem = ""
+	}
 	node.Trigger = node.watch != nil
 	if node.watch != nil {
 		node.run = func(ctx context.Context, in Values, _ Call) (Values, error) {
@@ -254,16 +258,16 @@ func (p *Project) loadFlows(dir, prefix string) error {
 		path := filepath.Join(dir, entry.Name())
 		var flow Workflow
 		data, err := os.ReadFile(path)
+		ver := ""
 		if err == nil {
+			if prefix == "" {
+				ver = version(data)
+			}
 			err = decodeYAML(data, &flow)
 		}
 		if err != nil {
-			p.register(prefix+name, Node{problem: fmt.Errorf("%s: %w", path, err)})
+			p.register(prefix+name, Node{Version: ver, problem: fmt.Errorf("%s: %w", path, err)})
 			continue
-		}
-		ver := ""
-		if prefix == "" {
-			ver = version(data)
 		}
 		p.register(prefix+name, Node{Doc: flow.Doc, Inputs: flow.Inputs, Workflow: &flow, Version: ver})
 	}

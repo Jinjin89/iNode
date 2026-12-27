@@ -33,7 +33,7 @@ vi.mock('./client', () => ({
     }
     if (operation === 'nodes') mockState.nodesCalls++;
     if (operation === 'plugins inspect' && mockState.inspect) yield mockState.inspect(...args);
-    if (operation === 'add') yield 'installed';
+    if (operation === 'add') { mockState.add(...args); yield 'installed'; }
   })(),
 }));
 vi.mock('react', async () => {
@@ -60,7 +60,7 @@ import { PluginDetails, PluginInspection, Plugins, inspectSourceWith, pluginChan
 import { NewSecretDialog, Secrets } from './Secrets';
 
 function renderPlugins(props = {}) {
-  props = { sources: [], catalog: [], pending: [], changed: {}, perform: action => action(), ...props };
+  props = { sources: [], catalog: [], pending: [], perform: action => action(), ...props };
   mockState.slot = 0;
   Plugins(props);
   mockState.slot = 0;
@@ -85,6 +85,7 @@ const button = (tree, label) => findElement(tree, el => el.type === 'button' && 
 beforeEach(() => {
   mockState.dialog = null;
   mockState.effects = null;
+  mockState.add = vi.fn();
   mockState.remove = vi.fn();
   mockState.receiveNames = null;
   mockState.rows = [];
@@ -101,7 +102,7 @@ beforeEach(() => {
 });
 
 it('uses source labels supplied by the backend and reads naturally without adapters', () => {
-  const render = sources => renderToStaticMarkup(<Plugins sources={sources} pending={[]} catalog={[]} changed={{}} />);
+  const render = sources => renderToStaticMarkup(<Plugins sources={sources} pending={[]} catalog={[]} />);
   expect(render([])).toContain('Add nodes from a folder or git URL.');
   expect(render(['Example source', 'Another source'])).toContain('Add nodes from a folder or git URL, or Example source, Another source.');
 });
@@ -123,7 +124,7 @@ it('puts problems first, keeps installed permissions collapsed and confirms remo
     { name: 'down', state: 'unavailable' },
   ];
   const ask = vi.fn(), setLog = vi.fn();
-  const tree = renderPlugins({ ask, setLog, log: 'Installation complete', changed: { ok: 'version' },
+  const tree = renderPlugins({ ask, setLog, log: 'Installation complete',
     catalog: [{ name: 'ok.echo' }, { name: 'okay.other' }] });
   const html = renderToStaticMarkup(tree);
   expect(html).toMatch(/Installed.*group-count">5<.*broken.*Cannot load.*gone.*down.*>ok<.*>boot</);
@@ -132,7 +133,7 @@ it('puts problems first, keeps installed permissions collapsed and confirms remo
   expect(html).toContain('class="state failed">unavailable');
   expect(html).toContain('class="state running">starting');
   expect(html).toContain('class="state done">running');
-  expect(html).toMatch(/1 node<.*Healthy.*Changed since confirmation: version.*chip-list.*ok.echo/);
+  expect(html).toMatch(/1 node<.*Healthy.*chip-list.*ok.echo/);
   expect(html).not.toContain('okay.other');
   expect(html).toMatch(/<details class="item-details"><summary>Accesses &amp; program<\/summary><small>Source: local.*Read files.*Program: python3 run.py.*TOKEN from secret api_key/);
   expect(html).toContain('Installation complete');
@@ -223,6 +224,24 @@ it('discards an inspection that returns after Cancel', async () => {
   expect(ask).not.toHaveBeenCalled();
 });
 
+it('pins the prepared adapter input and refuses edits that have not been inspected yet', async () => {
+  const draft = { source: 'wrapper', env: { TOKEN: 'key' } };
+  const input = { ...draft, source: 'tool --serve', kind: 'command', name: 'wrapper' };
+  mockState.activeDraft = draft;
+  mockState.reply = { name: 'wrapper', revision: 'manifest:sha256:reviewed', preparation: { input } };
+  const change = pluginChangeHandler({ perform: action => action(), setLog: vi.fn() });
+  const submit = draft => {
+    mockState.slot = 0;
+    const tree = PluginInspection({ draft, pending: [], change, setDraft: vi.fn() });
+    findElement(tree, el => el.type === 'form').props.onSubmit({ preventDefault() {} });
+  };
+  submit({ ...draft, env: {} });
+  expect(mockState.add).not.toHaveBeenCalled();
+  submit(draft);
+  expect(mockState.add).toHaveBeenCalledExactlyOnceWith({ ...input, revision: mockState.reply.revision });
+  expect(input).not.toHaveProperty('revision');
+});
+
 it('renders standalone plugin details and the editable inspection dialog', () => {
   mockState.activeDraft = { source: 'api', env: { TOKEN: 'key' } };
   mockState.reply = {
@@ -255,13 +274,13 @@ it('passes { source } on Reinstall so Inspection displays merged bound and unbou
   mockState.inspect = () => inspected;
   const setDraft = vi.fn();
   const perform = action => action();
-  const tree = renderPlugins({ sources: ['OpenAPI'], catalog: [], setCatalog: () => {}, perform, pending: [], ask: () => {}, fail: () => {}, log: '', setLog: () => {}, changed: {}, setChanged: () => {}, draft: null, setDraft, showSecrets: () => {} });
+  const tree = renderPlugins({ sources: ['OpenAPI'], catalog: [], setCatalog: () => {}, perform, pending: [], ask: () => {}, fail: () => {}, log: '', setLog: () => {}, draft: null, setDraft, showSecrets: () => {} });
   await button(tree, 'Reinstall').onClick();
   expect(setDraft).toHaveBeenCalledWith({ source: 'multi' });
 
   mockState.reply = inspected;
   mockState.activeDraft = { source: 'multi' };
-  const html = renderToStaticMarkup(<Plugins sources={['OpenAPI']} catalog={[]} setCatalog={() => {}} perform={perform} pending={[]} ask={() => {}} fail={() => {}} log="" setLog={() => {}} changed={{}} setChanged={() => {}} draft={{ source: 'multi' }} setDraft={setDraft} showSecrets={() => {}} />);
+  const html = renderToStaticMarkup(<Plugins sources={['OpenAPI']} catalog={[]} setCatalog={() => {}} perform={perform} pending={[]} ask={() => {}} fail={() => {}} log="" setLog={() => {}} draft={{ source: 'multi' }} setDraft={setDraft} showSecrets={() => {}} />);
   expect(html).toContain('value="ApiKey"');
   expect(html).toContain('value="AdminKey"');
 });
@@ -282,7 +301,7 @@ it('renders available plugins from op.search, inspects starter plugins on Add, a
   mockState.inspect = () => inspected;
   const ask = vi.fn();
   const perform = action => action();
-  const tree = renderPlugins({ sources: ['OpenAPI'], catalog: [], setCatalog: () => {}, perform, pending: [], ask, fail: () => {}, log: '', setLog: () => {}, changed: {}, setChanged: () => {}, draft: null, setDraft: () => {}, showSecrets: () => {} });
+  const tree = renderPlugins({ sources: ['OpenAPI'], catalog: [], setCatalog: () => {}, perform, pending: [], ask, fail: () => {}, log: '', setLog: () => {}, draft: null, setDraft: () => {}, showSecrets: () => {} });
   expect(renderToStaticMarkup(tree)).toMatch(/helper.*Local.*Local helper.*item-meta.*helper.*>Reinstall</);
   await button(tree, 'Add').onClick();
   expect(ask).toHaveBeenCalledTimes(1);
@@ -291,7 +310,7 @@ it('renders available plugins from op.search, inspects starter plugins on Add, a
 
   mockState.reply = inspected;
   mockState.activeDraft = { source: 'starter:openai' };
-  const html = renderToStaticMarkup(<Plugins sources={['OpenAPI']} catalog={[]} setCatalog={() => {}} perform={perform} pending={[]} ask={ask} fail={() => {}} log="" setLog={() => {}} changed={{}} setChanged={() => {}} draft={{ source: 'starter:openai' }} setDraft={() => {}} showSecrets={() => {}} />);
+  const html = renderToStaticMarkup(<Plugins sources={['OpenAPI']} catalog={[]} setCatalog={() => {}} perform={perform} pending={[]} ask={ask} fail={() => {}} log="" setLog={() => {}} draft={{ source: 'starter:openai' }} setDraft={() => {}} showSecrets={() => {}} />);
   expect(html).toContain('>Available<');
   expect(html).toContain('Filter available plugins…');
   expect(html).toContain('Setup: python3 -m pip install openai');
@@ -299,27 +318,27 @@ it('renders available plugins from op.search, inspects starter plugins on Add, a
 
 it('routes catalog updates after plugin install through onCatalogChanged instead of calling op.nodes directly', async () => {
   mockState.search = [{ name: 'openai', doc: 'OpenAI starter nodes', source: 'starter:openai', origin: 'starter', installed: false }];
-  const inspected = { name: 'openai', version: '2', source: 'starter:openai', doc: 'OpenAI', accesses: [] };
+  const inspected = { name: 'openai', revision: 'sha256:reviewed', version: '2', source: 'starter:openai', doc: 'OpenAI', accesses: [] };
   mockState.inspect = () => inspected;
   const onCatalogChanged = vi.fn(async () => {});
   const ask = vi.fn();
   const perform = action => action();
-  const tree = renderPlugins({ sources: [], catalog: [], onCatalogChanged, perform, pending: [], ask, fail: () => {}, log: '', setLog: () => {}, changed: {}, setChanged: () => {}, draft: null, setDraft: () => {}, showSecrets: () => {} });
+  const tree = renderPlugins({ sources: [], catalog: [], onCatalogChanged, perform, pending: [], ask, fail: () => {}, log: '', setLog: () => {}, draft: null, setDraft: () => {}, showSecrets: () => {} });
   await button(tree, 'Add').onClick();
   const confirmAction = ask.mock.calls[0][3];
   await confirmAction();
+  expect(mockState.add).toHaveBeenCalledExactlyOnceWith({ source: 'starter:openai', kind: 'plugin', revision: inspected.revision });
   expect(onCatalogChanged).toHaveBeenCalledWith(true);
   expect(mockState.nodesCalls).toBe(0);
 });
 
-it('refreshes plugin rows after removal without comparing an install confirmation', async () => {
-  const onRows = vi.fn(), setChanged = vi.fn(), onCatalogChanged = vi.fn();
+it('refreshes plugin rows after removal', async () => {
+  const onRows = vi.fn(), onCatalogChanged = vi.fn();
   const perform = vi.fn(action => action());
-  const change = pluginChangeHandler({ perform, setChanged, onCatalogChanged, onRows });
+  const change = pluginChangeHandler({ perform, onCatalogChanged, onRows });
   await change('remove', 'api');
   expect(perform).toHaveBeenCalledWith(expect.any(Function), 'plugin:api');
   expect(onRows).toHaveBeenCalledWith([]);
-  expect(setChanged).not.toHaveBeenCalled();
   expect(onCatalogChanged).toHaveBeenCalledExactlyOnceWith(true);
 });
 
@@ -327,7 +346,7 @@ it('retains the install log and refreshes the catalog even when reloading plugin
   mockState.reloadError = new Error('Cannot reload plugins');
   let log = 'previous\n';
   const onCatalogChanged = vi.fn();
-  const change = pluginChangeHandler({ perform: action => action(), setLog: update => { log = update(log); }, onCatalogChanged });
+  const change = pluginChangeHandler({ perform: action => action(), setLog: update => { log = update(log); }, onRows: vi.fn(), onCatalogChanged });
   await expect(change('add', 'api', { name: 'api' })).rejects.toThrow('Cannot reload plugins');
   expect(log).toBe('previous\ninstalled');
   expect(onCatalogChanged).toHaveBeenCalledExactlyOnceWith(true);
@@ -345,7 +364,7 @@ it('threads revision into Inspection secret Field so CLI secret additions refres
     },
   };
   mockState.activeDraft = { source: 'starter:openai', env: { API_KEY: '' } };
-  const tree = renderPlugins({ sources: [], catalog: [], onCatalogChanged: () => {}, revision: 'rev-42', perform: fn => fn(), pending: [], ask: () => {}, fail: () => {}, log: '', setLog: () => {}, changed: {}, setChanged: () => {}, draft: mockState.activeDraft, setDraft: () => {}, showSecrets: () => {} });
+  const tree = renderPlugins({ sources: [], catalog: [], onCatalogChanged: () => {}, revision: 'rev-42', perform: fn => fn(), pending: [], ask: () => {}, fail: () => {}, log: '', setLog: () => {}, draft: mockState.activeDraft, setDraft: () => {}, showSecrets: () => {} });
   const inspection = findElement(tree, el => el.type === PluginInspection);
   expect(inspection).toBeTruthy();
   expect(inspection.props.revision).toBe('rev-42');
@@ -515,7 +534,7 @@ it('confirms secret removal by name, disables busy actions and reloads names', a
 
 it('keeps the newest plugin confirmation and ignores late confirmations, drafts and errors', async () => {
   const old = [Promise.withResolvers(), Promise.withResolvers(), Promise.withResolvers()];
-  const plugin = { name: 'new', source: 'new' };
+  const plugin = { name: 'new', source: 'new', revision: 'git:reviewed' };
   mockState.inspect = source => source === 'new' ? plugin : old[source].promise;
   const perform = vi.fn(action => action()), ask = vi.fn(), install = vi.fn(), setDraft = vi.fn(), setSourceError = vi.fn();
   const inspect = source => inspectSourceWith({ source, perform, ask, setDraft, setSourceError, install });
@@ -524,7 +543,7 @@ it('keeps the newest plugin confirmation and ignores late confirmations, drafts 
   const keys = perform.mock.calls.map(([, key]) => key);
   expect(new Set(keys).size).toBe(4);
   expect(keys.every(key => key.startsWith('plugin inspect:'))).toBe(true);
-  const html = renderToStaticMarkup(<Plugins sources={[]} pending={keys.slice(0, 1)} catalog={[]} changed={{}} />);
+  const html = renderToStaticMarkup(<Plugins sources={[]} pending={keys.slice(0, 1)} catalog={[]} />);
   expect(html).toMatch(/disabled=""[^>]*>\+ Add plugin/);
   old[0].resolve({ name: 'old', source: 'old' });
   old[1].resolve({ preparation: { editable: [{}], input: { source: 'old' } } });
@@ -534,7 +553,7 @@ it('keeps the newest plugin confirmation and ignores late confirmations, drafts 
   expect(setDraft).not.toHaveBeenCalled();
   expect(ask).toHaveBeenCalledOnce();
   ask.mock.calls[0][3]();
-  expect(install).toHaveBeenCalledExactlyOnceWith('new', plugin);
+  expect(install).toHaveBeenCalledExactlyOnceWith({ source: 'new', kind: 'plugin', revision: plugin.revision }, plugin);
 });
 
 it.each([false, true])('drops plugin inspection if another confirmation is open (editable %s)', async editable => {

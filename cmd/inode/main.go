@@ -208,7 +208,15 @@ func command(ctx context.Context, args []string, out, diagnostic io.Writer) erro
 	}
 	err = client.Call(ctx, operation, arguments, func(data json.RawMessage) error {
 		columns := map[string][]func(any) any{
-			"nodes":        {field("name"), field("doc")},
+			"nodes": {cleanField("name"), func(row any) any {
+				if problem := cleanField("problem")(row); problem != "" {
+					if version := cleanField("version")(row); version != "" {
+						return fmt.Sprintf("%s (version %s)", problem, version)
+					}
+					return problem
+				}
+				return cleanField("doc")(row)
+			}},
 			"runs":         {field("id"), runNode, field("state"), startedBy},
 			"plugins":      {cleanField("name"), cleanField("version"), field("state"), cleanField("source"), cleanField("error")},
 			"search":       {cleanField("name"), cleanField("origin"), searchInstalled, cleanField("source"), cleanField("doc")},
@@ -335,19 +343,23 @@ func confirmPlugin(ctx context.Context, client *inode.Client, source any, out, d
 		} else if shownSource == "" {
 			shownSource = plugin.Source
 		}
+		if plugin.Error != "" {
+			return nil, fmt.Errorf("%s", plugin.Error)
+		}
+		pinned := inode.Values{"source": shownSource, "kind": "plugin"}
+		if prepared != nil {
+			pinned = maps.Clone(prepared.Input)
+		}
+		pinned["revision"] = plugin.Revision
 		if !stdinIsTerminal() {
 			inspectCmd := inode.CommandText([]any{"inode", "plugins", "inspect", shownSource})
-			if prepared == nil {
-				explicit, _ := json.Marshal(inode.Values{"source": shownSource, "kind": "plugin"})
-				addCmd := inode.CommandText([]any{"inode", "add", string(explicit)})
-				return nil, fmt.Errorf("confirm %s on a terminal, or after reviewing `%s` run `%s`",
-					inode.SanitizeTerminal(shownSource), inode.SanitizeTerminal(inspectCmd), inode.SanitizeTerminal(addCmd))
+			if plugin.Revision == "" {
+				return nil, fmt.Errorf("confirm %s on a terminal, or review `%s` and inspect the completed answers before adding", inode.SanitizeTerminal(shownSource), inode.SanitizeTerminal(inspectCmd))
 			}
-			if plugin.Error != "" {
-				return nil, fmt.Errorf("%s", plugin.Error)
-			}
-			return nil, fmt.Errorf("confirm %s on a terminal, or after reviewing `%s` pass the reviewed JSON answers object to `inode add '<json>'`",
-				inode.SanitizeTerminal(shownSource), inode.SanitizeTerminal(inspectCmd))
+			explicit, _ := json.Marshal(pinned)
+			addCmd := inode.CommandText([]any{"inode", "add", string(explicit)})
+			return nil, fmt.Errorf("confirm %s on a terminal, or after reviewing `%s` run `%s`",
+				inode.SanitizeTerminal(shownSource), inode.SanitizeTerminal(inspectCmd), inode.SanitizeTerminal(addCmd))
 		}
 		if prepared == nil {
 			fmt.Fprintf(out, "%s\t%s\n", inode.SanitizeTerminal(plugin.Name), inode.SanitizeTerminal(plugin.Version))
@@ -378,10 +390,7 @@ func confirmPlugin(ctx context.Context, client *inode.Client, source any, out, d
 				fmt.Fprintln(diagnostic, "not installed")
 				return nil, readErr
 			}
-			break
-		}
-		if plugin.Error != "" {
-			return nil, fmt.Errorf("%s", plugin.Error)
+			return pinned, nil
 		}
 		fields := slices.DeleteFunc(slices.Clone(prepared.Editable), func(field inode.Editable) bool { return answered[field.Name] })
 		if len(fields) == 0 {
@@ -397,7 +406,7 @@ func confirmPlugin(ctx context.Context, client *inode.Client, source any, out, d
 				fmt.Fprintln(diagnostic, "not installed")
 				return nil, readErr
 			}
-			break
+			return pinned, nil
 		}
 		request := maps.Clone(prepared.Input)
 		for _, field := range fields {
@@ -450,7 +459,6 @@ func confirmPlugin(ctx context.Context, client *inode.Client, source any, out, d
 		}
 		source = request
 	}
-	return source, nil
 }
 
 func field(name string) func(any) any {

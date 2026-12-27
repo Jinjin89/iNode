@@ -48,9 +48,7 @@ func writeStream(path string, data io.Reader, mode os.FileMode, durable bool) er
 		err = os.Rename(file.Name(), path)
 	}
 	if err == nil && durable {
-		if err := syncDirectory(filepath.Dir(path)); err != nil {
-			return dirSyncError{err}
-		}
+		return syncReplacement(filepath.Dir(path))
 	}
 	return err
 }
@@ -123,6 +121,7 @@ type fileMode uint8
 
 const (
 	checkFiles fileMode = iota
+	fingerprintFiles
 	takeFiles
 	returnedFiles
 )
@@ -150,6 +149,11 @@ func (p *Project) localFile(name string, mode fileMode) (any, error) {
 		if mode == checkFiles {
 			return name, nil
 		}
+		if mode == fingerprintFiles {
+			hash := sha256.New()
+			size, err := io.Copy(hash, file)
+			return fileRef{"sha256:" + hex.EncodeToString(hash.Sum(nil)), filepath.Base(name), size}, err
+		}
 		return p.storeFile(file, name)
 	case os.IsNotExist(err):
 		return nil, fmt.Errorf("file %q was not found at %s; enter the path of an existing file", name, path)
@@ -163,8 +167,8 @@ func (p *Project) localFile(name string, mode fileMode) (any, error) {
 // The one file-value normalizer. Checking opens files but never reads/copies bytes.
 func (p *Project) files(value any, want Type, mode fileMode, at ...string) (any, error) {
 	return walk(value, want, valuePath(at), func(value any, want Type, path valuePath) (any, error) {
-		if node, ok := value.(*Step); ok && mode == takeFiles {
-			accepted, err := p.acceptInputs(*node, node.In)
+		if node, ok := value.(*Step); ok && (mode == takeFiles || mode == fingerprintFiles) {
+			accepted, err := p.acceptInputsMode(*node, node.In, mode)
 			return &accepted, captureError(err, path)
 		}
 		if !fileLike(value) && want.Name != "file" {
@@ -236,30 +240,23 @@ func captureError(err error, path valuePath) error {
 
 // Acceptance pins resolved inputs, boxes and the literal inputs in its snapshot.
 func (p *Project) acceptInputs(node Step, inputs Values) (Step, error) {
-	node.In = inputs
-	var snapshot func(Step, bool) (Step, error)
-	snapshot = func(node Step, expressions bool) (Step, error) {
+	return p.acceptInputsMode(node, inputs, takeFiles)
+}
+
+// Admission and preview traverse the same checked steps. Only the outer
+// inputs have been evaluated. Workflow bodies still contain expressions.
+func (p *Project) acceptInputsMode(node Step, inputs Values, mode fileMode) (Step, error) {
+	var snapshot func(Step, Values, bool) (Step, error)
+	snapshot = func(node Step, inputs Values, expressions bool) (Step, error) {
+		if node.plan == nil {
+			return node, Problem{Input: "use", Message: "cannot accept an unchecked step"}
+		}
 		plan := *node.plan
 		plan.Inputs = maps.Clone(plan.Inputs)
 		node.plan = &plan
-		inputs := Values{}
-		for name, port := range plan.Inputs {
-			if _, filled := node.In[name]; !filled && port.Default != nil {
-				value, err := p.files(port.Default, port.Type, takeFiles, name)
-				if err != nil {
-					return node, err
-				}
-				port.Default = value
-				plan.Inputs[name] = port
-				if containsType(typeOf(value), "file") {
-					inputs[name] = value
-				}
-			}
-		}
-		maps.Copy(inputs, node.In)
 		values, err := walk(inputs, typeOf(plan.Inputs.tree()), nil, func(value any, want Type, path valuePath) (any, error) {
 			if box, ok := value.(*Step); ok {
-				pinned, err := snapshot(*box, expressions)
+				pinned, err := snapshot(*box, box.In, expressions)
 				return &pinned, captureError(err, path)
 			}
 			if !fileLike(value) && want.Name != "file" {
@@ -273,17 +270,37 @@ func (p *Project) acceptInputs(node Step, inputs Values) (Step, error) {
 					value = text[1:]
 				}
 			}
-			return p.files(value, want, takeFiles, path...)
+			return p.files(value, want, mode, path...)
 		})
 		if err != nil {
 			return node, err
 		}
-		node.In, _ = values.(Values)
+		normalized, _ := values.(Values)
+		for name, port := range plan.Inputs {
+			if _, explicit := node.In[name]; explicit || port.Default == nil {
+				continue
+			}
+			// Binding may have already filled an omitted input. Keep its
+			// declaration in sync without reading the file a second time.
+			value, filled := normalized[name]
+			if !filled {
+				value, err = p.files(port.Default, port.Type, mode, name)
+				if err != nil {
+					return node, err
+				}
+				if containsType(typeOf(value), "file") {
+					normalized[name] = value
+				}
+			}
+			port.Default = value
+			plan.Inputs[name] = port
+		}
+		node.In = normalized
 		if plan.Workflow != nil {
 			flow := *plan.Workflow
 			flow.Inputs, flow.Steps = plan.Inputs, maps.Clone(flow.Steps)
 			for id, child := range flow.Steps {
-				flow.Steps[id], err = snapshot(child, true)
+				flow.Steps[id], err = snapshot(child, child.In, true)
 				if err != nil {
 					return node, scopeProblems(err, func(problem *Problem) {
 						if problem.Step == "" {
@@ -301,7 +318,7 @@ func (p *Project) acceptInputs(node Step, inputs Values) (Step, error) {
 		}
 		return node, nil
 	}
-	return snapshot(node, false)
+	return snapshot(node, inputs, false)
 }
 
 func syncDirectory(path string) error {
@@ -316,9 +333,17 @@ func syncDirectory(path string) error {
 	return err
 }
 
+// The directory entry is already visible even if its sync fails.
+func syncReplacement(dir string) error {
+	if err := syncDirectory(dir); err != nil {
+		return dirSyncError{err}
+	}
+	return nil
+}
+
 func removeFile(path string) error {
 	if err := os.Remove(path); err != nil {
 		return err
 	}
-	return syncDirectory(filepath.Dir(path))
+	return syncReplacement(filepath.Dir(path))
 }

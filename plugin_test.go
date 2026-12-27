@@ -249,13 +249,21 @@ func TestPluginGit(t *testing.T) {
 	git("add", ".")
 	git("commit", "-m", "one")
 	git("tag", "one")
+	p := project(t, nil)
+	head := (&url.URL{Scheme: "file", Path: repo}).String()
+	inspected, err := p.InspectPlugin(t.Context(), head)
+	if err != nil || !strings.HasPrefix(inspected.Revision, "git:") || len(inspected.Revision) != 44 {
+		t.Fatalf("revision: %v, %v", inspected, err)
+	}
 	writeFiles(t, repo, map[string]string{"plugin": "name: tiny\nversion: '2'\ndoc: New version"})
 	git("add", ".")
 	git("commit", "-m", "two")
 	writeFiles(t, repo, map[string]string{"untracked": "not installed"})
 	source := (&url.URL{Scheme: "file", Path: repo, Fragment: "one"}).String()
-	p := project(t, nil)
-	if err := p.Add(context.Background(), source, io.Discard); err != nil {
+	if err := p.Add(t.Context(), Values{"source": head, "revision": inspected.Revision}, io.Discard); err == nil || !strings.Contains(err.Error(), "inspect it again") {
+		t.Fatalf("moved HEAD: %v", err)
+	}
+	if err := p.Add(context.Background(), Values{"source": source, "revision": inspected.Revision}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	plugins := p.Plugins()
@@ -386,5 +394,186 @@ func TestProgramExamples(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(run.Outputs, test.want) {
 			t.Fatalf("%s: %+v, %v", test.name, run, err)
 		}
+	}
+}
+
+func TestPluginPinnedRevision(t *testing.T) {
+	p := project(t, nil)
+	source := pluginFolder(t)
+	if err := os.Symlink("plugin", filepath.Join(source, "link")); err != nil {
+		t.Fatal(err)
+	}
+	inspected, err := p.InspectPlugin(t.Context(), source)
+	if err != nil || !strings.HasPrefix(inspected.Revision, "sha256:") || len(inspected.Revision) != 71 {
+		t.Fatalf("tree: %+v %v", inspected, err)
+	}
+	request := Values{"source": source, "revision": inspected.Revision}
+	script := filepath.Join(source, "setup count.py")
+	for _, change := range []func() error{
+		func() error { return os.Chmod(script, 0755) },
+		func() error {
+			if err := os.Remove(filepath.Join(source, "link")); err != nil {
+				return err
+			}
+			return os.Symlink("nodes", filepath.Join(source, "link"))
+		},
+		func() error { return os.WriteFile(script, []byte("print(2)"), 0755) },
+	} {
+		if err := change(); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Add(t.Context(), request, io.Discard); err == nil || !strings.Contains(err.Error(), "inspect it again") {
+			t.Fatalf("changed source: %v", err)
+		}
+		updated, err := p.InspectPlugin(t.Context(), source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request["revision"] = updated.Revision
+	}
+	if err := p.Add(t.Context(), request, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	commandPlugins(t)
+	adapter := Values{"source": "api.yaml", "name": "svc", "address": "here"}
+	draft, err := p.InspectPlugin(t.Context(), adapter)
+	if err != nil || !strings.HasPrefix(draft.Revision, "manifest:sha256:") {
+		t.Fatalf("draft: %v %v", draft, err)
+	}
+	adapter["revision"] = draft.Revision
+	adapter["address"] = "away"
+	if err := p.Add(t.Context(), adapter, io.Discard); err == nil || !strings.Contains(err.Error(), "inspect it again") {
+		t.Fatalf("changed draft: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(p.dir, "svc")); !os.IsNotExist(err) {
+		t.Fatal("mismatched draft left wrapper")
+	}
+	adapter["address"] = "here"
+	if err := p.Add(t.Context(), adapter, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := p.plugins[1].Adapter["revision"]; ok {
+		t.Fatal("pin persisted in recipe")
+	}
+}
+
+func TestPluginReplacementRollback(t *testing.T) {
+	if os.Geteuid() == 0 {
+		runPermissionProbe(t)
+		return
+	}
+	p, original := generatedSpec(t)
+	old := p.plugins
+	registry := filepath.Join(p.dir, "plugins")
+	stored, err := os.ReadFile(registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFiles(t, p.pluginDir("svc"), map[string]string{"keep": "old"})
+	prepare := Adapters[0].Plugin
+	var setup string
+	Adapters[0].Plugin = func(dir string, input Values) (Values, []Editable, error) {
+		manifest, fields, err := prepare(dir, input)
+		if setup != "" {
+			manifest["setup"] = []string{"python3", "-c", setup}
+		}
+		return manifest, fields, err
+	}
+	for _, test := range []struct{ name, script, want string }{
+		{"setup", "raise SystemExit(1)", "setup"},
+		{"readonly", `import os; os.mkdir("locked"); open("locked/payload","w").close(); os.chmod("locked",0o500); raise SystemExit(1)`, "setup"},
+		{"linked", `import os; os.rename("plugin","original"); os.symlink("original","plugin")`, "manifest after"},
+		{"changed", `import json; p=json.load(open("plugin")); p["doc"]="changed"; json.dump(p,open("plugin","w"))`, "manifest changed"},
+		{"invalid", `open("plugin","w").write("[")`, "manifest after"},
+		{"registry", "", "plugins"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			setup = test.script
+			if test.name == "registry" {
+				if err := os.Rename(registry, registry+".saved"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(registry, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, name := range []string{"svc", "fresh"} {
+				request := Values{"source": "api.yaml", "name": name, "address": "new"}
+				inspected, err := p.InspectPlugin(t.Context(), request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				request["revision"] = inspected.Revision
+				if err := p.Add(t.Context(), request, io.Discard); err == nil || !strings.Contains(err.Error(), test.want) {
+					t.Fatalf("replacement: %v", err)
+				}
+			}
+			if test.name == "registry" {
+				if err := os.Remove(registry); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(registry+".saved", registry); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !same(p.plugins, old) {
+				t.Fatal("changed live registry")
+			}
+			for file, want := range map[string][]byte{
+				registry: stored, filepath.Join(p.dir, "svc", "plugin"): original, generatedMarkerPath(p.dir, "svc"): original,
+				filepath.Join(p.pluginDir("svc"), "plugin"): original, filepath.Join(p.pluginDir("svc"), "keep"): []byte("old"),
+			} {
+				if got, err := os.ReadFile(file); err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("lost %s: %q %v", file, got, err)
+				}
+			}
+			for _, path := range []string{p.pluginDir("fresh"), generatedMarkerPath(p.dir, "fresh"), filepath.Join(p.dir, "fresh")} {
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Fatalf("unexpected %s: %v", path, err)
+				}
+			}
+			for _, dir := range []string{"plugins", "generated"} {
+				entries, err := os.ReadDir(filepath.Join(p.dir, ".inode", dir))
+				if err != nil || len(entries) != 1 || entries[0].Name() != "svc" {
+					t.Fatalf("leftovers: %v, %v", entries, err)
+				}
+			}
+		})
+	}
+}
+
+func TestPluginSymlinkManifest(t *testing.T) {
+	p := project(t, nil)
+	dir := pluginFolder(t)
+	before, err := p.InspectPlugin(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "plugin")
+	external := filepath.Join(t.TempDir(), "manifest")
+	if err := os.Rename(path, external); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(external, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.InspectPlugin(t.Context(), dir); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("inspect: %v", err)
+	}
+	marker := filepath.Join(p.dir, "unreviewed")
+	data, err := json.Marshal(Values{"name": "tiny", "version": "1", "doc": "changed", "setup": []string{"touch", marker}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(external, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range []any{dir, Values{"source": dir, "revision": before.Revision}} {
+		if err := p.Add(t.Context(), source, io.Discard); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("add: %v", err)
+		}
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("ran external manifest setup")
 	}
 }

@@ -358,40 +358,49 @@ func (p Prepared) Write() (string, error) {
 }
 
 func (p Prepared) write() (string, []byte, error) {
+	written, _, err := p.writeWrapper()
+	if err != nil {
+		return "", nil, err
+	}
+	return p.Directory, written, nil
+}
+
+func (p Prepared) writeWrapper() ([]byte, []byte, error) {
 	if p.Manifest == nil {
-		return "", nil, fmt.Errorf("choose whether this is a plugin or command before installing")
+		return nil, nil, fmt.Errorf("choose whether this is a plugin or command before installing")
 	}
 	dir := filepath.Dir(p.Directory)
 	name, _ := p.Manifest["name"].(string)
 	refuse := kindError{"exists", fmt.Errorf("choose an unused plugin folder; %q already exists", p.Directory)}
 	if !isSingleName(name) || !portName(name) || p.Directory != filepath.Join(dir, name) ||
 		p.WorkingDir != "" && p.WorkingDir != filepath.Join(dir, ".inode", "plugins", name) {
-		return "", nil, refuse
+		return nil, nil, refuse
 	}
 	data, err := json.MarshalIndent(p.Manifest, "", "  ")
 	if err != nil {
-		return "", nil, err
+		return nil, nil, err
 	}
 	written := append(data, '\n')
 	root, err := openConfinedRoot(dir)
 	if err != nil {
-		return "", nil, err
+		return nil, nil, err
 	}
 	defer root.close()
 	err = unix.Mkdirat(root.fd, name, 0755)
 	created := err == nil
 	if !created && !os.IsExist(err) {
-		return "", nil, fmt.Errorf("choose an unused plugin folder: %w", err)
+		return nil, nil, fmt.Errorf("choose an unused plugin folder: %w", err)
 	}
 	sub, err := root.openSubdir(name)
 	if err != nil {
-		return "", nil, refuse
+		return nil, nil, refuse
 	}
 	defer sub.close()
+	var previous []byte
 	if created {
 		if err := createGeneratedFile(sub, "plugin", written, 0644); err != nil {
 			unix.Unlinkat(root.fd, name, unix.AT_REMOVEDIR)
-			return "", nil, err
+			return nil, nil, err
 		}
 	} else {
 		old, existing, id, ok := verifiedAdapter(dir, name, sub, true)
@@ -399,21 +408,56 @@ func (p Prepared) write() (string, []byte, error) {
 		inputSrc, _ := p.Input["source"].(string)
 		kind, _ := p.Input["kind"].(string)
 		if !ok || p.WorkingDir == "" || kind == "" || existing.Adapter["kind"] != kind || !sameAdapterSource(dir, kind, existingSrc, inputSrc) {
-			return "", nil, refuse
+			return nil, nil, refuse
 		}
+		previous = old
 		tmp := ".inode-" + rand.Text()
 		if err := createGeneratedFile(sub, tmp, written, 0644); err != nil {
-			return "", nil, err
+			return nil, nil, err
 		}
 		defer sub.unlink(tmp)
 		if !sameWrapper(sub, old, id) {
-			return "", nil, refuse
+			return nil, nil, refuse
 		}
 		if err := unix.Renameat(sub.fd, tmp, sub.fd, "plugin"); err != nil {
-			return "", nil, err
+			return nil, nil, err
 		}
 	}
-	return p.Directory, written, nil
+	return written, previous, nil
+}
+
+// Only undo our generated file. Never remove unrelated files or edits.
+func (p Prepared) restoreWrapper(written, previous []byte) error {
+	root, err := openConfinedRoot(filepath.Dir(p.Directory))
+	if err != nil {
+		return err
+	}
+	defer root.close()
+	name := filepath.Base(p.Directory)
+	sub, err := root.openSubdir(name)
+	if err != nil {
+		return err
+	}
+	defer sub.close()
+	status, data, _, _, id := sub.readRegularFile("plugin", 1<<20, nil)
+	if status != "file" || !bytes.Equal(data, written) || !singleLink(sub, "plugin", id) {
+		return fmt.Errorf("wrapper %q changed during installation", name)
+	}
+	if previous == nil {
+		if err := sub.unlink("plugin"); err != nil {
+			return err
+		}
+		return unix.Unlinkat(root.fd, name, unix.AT_REMOVEDIR)
+	}
+	tmp := ".inode-" + rand.Text()
+	if err := createGeneratedFile(sub, tmp, previous, 0644); err != nil {
+		return err
+	}
+	defer sub.unlink(tmp)
+	if !sameWrapper(sub, written, id) {
+		return fmt.Errorf("wrapper %q changed during installation", name)
+	}
+	return unix.Renameat(sub.fd, tmp, sub.fd, "plugin")
 }
 
 func SplitCommand(text string) ([]string, error) {

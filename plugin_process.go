@@ -15,10 +15,12 @@ import (
 )
 
 type pluginHost struct {
-	mu         sync.Mutex
-	ctx        context.Context
-	processes  map[string]*pluginProcess
-	generation uint64
+	mu          sync.Mutex
+	ctx         context.Context
+	processes   map[string]*pluginProcess
+	generation  uint64
+	retirements sync.WaitGroup
+	closing     bool
 }
 
 type pluginReply struct {
@@ -42,6 +44,9 @@ type pluginProcess struct {
 	err        error
 	clean      func(any) any
 	secrets    map[string]string
+	envSecrets map[string]bool
+	retiring   bool
+	drained    chan struct{}
 	stderr     stderrTail
 	buffer     []byte
 	readErr    error
@@ -59,6 +64,7 @@ func (h *pluginHost) bump() {
 
 func (h *pluginHost) close() {
 	h.mu.Lock()
+	h.closing = true
 	procs := make([]*pluginProcess, 0, len(h.processes))
 	for _, process := range h.processes {
 		procs = append(procs, process)
@@ -68,6 +74,47 @@ func (h *pluginHost) close() {
 		<-process.ready
 		process.close()
 	}
+	h.retirements.Wait()
+}
+
+func (h *pluginHost) secretChanged(name string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closing {
+		return
+	}
+	for plugin, r := range h.processes {
+		if !r.envSecrets[name] {
+			continue
+		}
+		// Lock host before process. Retirement and call registration share
+		// r.mu, so the drain includes every admitted call.
+		r.mu.Lock()
+		delete(h.processes, plugin)
+		h.generation++
+		r.retiring = true
+		drained := make(chan struct{})
+		r.drained = drained
+		r.checkDrained()
+		r.mu.Unlock()
+		h.retirements.Go(func() {
+			<-r.ready
+			select {
+			case <-drained:
+			case <-r.done:
+			case <-h.ctx.Done():
+			}
+			r.close()
+		})
+	}
+}
+
+// Called with r.mu held. Startup describe can finish after retirement.
+func (r *pluginProcess) checkDrained() {
+	if r.drained != nil && len(r.pending) == 0 {
+		close(r.drained)
+		r.drained = nil
+	}
 }
 
 func (h *pluginHost) launch(p *Project, plugin Plugin) *pluginProcess {
@@ -76,6 +123,10 @@ func (h *pluginHost) launch(p *Project, plugin Plugin) *pluginProcess {
 	r := h.processes[plugin.Name]
 	if r == nil {
 		r = &pluginProcess{host: h, name: plugin.Name, done: make(chan struct{}), started: make(chan struct{}), ready: make(chan struct{}), pending: map[string]chan pluginReply{}, clean: func(v any) any { return v }}
+		r.envSecrets = map[string]bool{}
+		for _, name := range plugin.Env {
+			r.envSecrets[name] = true
+		}
 		h.processes[plugin.Name] = r
 		h.generation++
 		go r.start(h.ctx, p, plugin)
@@ -143,7 +194,7 @@ func (p *Project) attachProcess(r *pluginProcess) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for name, node := range r.nodes {
-		node.problem = r.err
+		node.problem, node.Version = r.err, ""
 		node.run = func(ctx context.Context, inputs Values, _ Call) (Values, error) {
 			return r.run(ctx, p, name, inputs, node)
 		}
@@ -316,6 +367,7 @@ func (r *pluginProcess) fail(err error) {
 		reply <- pluginReply{Error: r.err.Error()}
 		delete(r.pending, id)
 	}
+	r.checkDrained()
 	r.mu.Unlock()
 	r.host.bump()
 }
@@ -361,6 +413,7 @@ func (r *pluginProcess) Write(data []byte) (int, error) {
 		delete(r.pending, reply.ID)
 		if pending != nil {
 			pending <- reply
+			r.checkDrained()
 		}
 		r.mu.Unlock()
 		if pending == nil {
@@ -372,33 +425,57 @@ func (r *pluginProcess) Write(data []byte) (int, error) {
 	}
 }
 
-func (r *pluginProcess) send(message Values) error {
+// The writer lock covers admission through encoding. Only dispatched calls
+// can be pending when a process starts draining.
+func (r *pluginProcess) send(ctx context.Context, message Values, received chan pluginReply) error {
 	r.writer.Lock()
 	defer r.writer.Unlock()
-	r.stdin.SetWriteDeadline(time.Now().Add(time.Second))
-	err := json.NewEncoder(r.stdin).Encode(message)
-	if err != nil {
-		r.stdin.Close()
-		r.cmd.Cancel()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return err
-}
-
-func (r *pluginProcess) call(ctx context.Context, message Values) (pluginReply, error) {
 	r.mu.Lock()
 	if r.err != nil {
 		err := r.err
 		r.mu.Unlock()
-		return pluginReply{}, err
+		return err
 	}
-	r.sequence++
-	id := fmt.Sprint(r.sequence)
-	message["id"] = id
-	received := make(chan pluginReply, 1)
-	r.pending[id] = received
+	if received != nil {
+		if r.retiring && message["method"] != "describe" {
+			r.mu.Unlock()
+			return fmt.Errorf("plugin %q was replaced; run again", r.name)
+		}
+		r.sequence++
+		id := fmt.Sprint(r.sequence)
+		message["id"] = id
+		r.pending[id] = received
+	}
 	r.mu.Unlock()
-	if err := r.send(message); err != nil {
+	r.stdin.SetWriteDeadline(time.Now().Add(time.Second))
+	if err := ctx.Err(); err != nil {
+		r.mu.Lock()
+		delete(r.pending, message["id"].(string))
+		r.checkDrained()
+		r.mu.Unlock()
+		return err
+	}
+	if err := json.NewEncoder(r.stdin).Encode(message); err != nil {
+		r.stdin.Close()
+		r.cmd.Cancel()
 		r.fail(err)
+	}
+	return nil
+}
+
+func (r *pluginProcess) call(ctx context.Context, message Values) (pluginReply, error) {
+	cleanup := func() {
+		if dir, ok := message["dir"].(string); ok {
+			os.RemoveAll(dir)
+		}
+	}
+	received := make(chan pluginReply, 1)
+	if err := r.send(ctx, message, received); err != nil {
+		cleanup()
+		return pluginReply{}, err
 	}
 	select {
 	case reply := <-received:
@@ -407,12 +484,10 @@ func (r *pluginProcess) call(ctx context.Context, message Values) (pluginReply, 
 		}
 		return reply, nil
 	case <-ctx.Done():
-		r.send(Values{"id": id, "method": "cancel"})
+		r.send(context.Background(), Values{"id": message["id"], "method": "cancel"}, nil)
 		go func() {
 			<-received
-			if dir, ok := message["dir"].(string); ok {
-				os.RemoveAll(dir)
-			}
+			cleanup()
 		}()
 		return pluginReply{}, ctx.Err()
 	}

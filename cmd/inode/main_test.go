@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -224,6 +225,9 @@ func TestPluginCommands(t *testing.T) {
 	if err := os.CopyFS("tiny_plugin", os.DirFS(source)); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile("broken.flow", []byte("steps: ["), 0600); err != nil {
+		t.Fatal(err)
+	}
 	for _, test := range []struct {
 		args    []string
 		content string
@@ -231,6 +235,7 @@ func TestPluginCommands(t *testing.T) {
 		{[]string{"add", `{"source":"tiny_plugin","kind":"plugin"}`}, "tiny\t1\nAdd a short greeting\nAccesses:\n- Reads and writes its own greeting file."},
 		{[]string{"plugins"}, "tiny\t1\tinstalled\ttiny_plugin"},
 		{[]string{"nodes"}, "tiny.greet\tGreet a name"},
+		{[]string{"nodes"}, "broken\tbroken.flow:"},
 		{[]string{"show", "tiny.greet"}, `"name": "tiny.greet"`},
 		{[]string{"run", "tiny.greet", "name=cat"}, `"text": "hi cat"`},
 	} {
@@ -1142,7 +1147,7 @@ func TestAddStarterNonTTYConsent(t *testing.T) {
 	cmd.Stdin = strings.NewReader("n\n")
 	var out, diag bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &diag
-	if err := cmd.Run(); err == nil || !strings.Contains(diag.String(), "inode plugins inspect starter:openai") || !strings.Contains(diag.String(), `inode add '{"kind":"plugin","source":"starter:openai"}'`) {
+	if err := cmd.Run(); err == nil || !strings.Contains(diag.String(), "inode plugins inspect starter:openai") || !strings.Contains(diag.String(), `inode add '{"kind":"plugin","revision":"sha256:`) {
 		t.Fatalf("non-TTY plain add with stdin should refuse with shell-quoted commands: %q, %q, %v", out.String(), diag.String(), err)
 	}
 	out.Reset()
@@ -1165,7 +1170,7 @@ func TestAddStarterNonTTYConsent(t *testing.T) {
 	cmd.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0")
 	cmd.Stdin = r
 	cmd.Stdout, cmd.Stderr = &out, &diag
-	if err := cmd.Run(); err == nil || !strings.Contains(diag.String(), "confirm starter:openai on a terminal") || !strings.Contains(diag.String(), `inode add '{"kind":"plugin","source":"starter:openai"}'`) {
+	if err := cmd.Run(); err == nil || !strings.Contains(diag.String(), "confirm starter:openai on a terminal") || !strings.Contains(diag.String(), `inode add '{"kind":"plugin","revision":"sha256:`) {
 		t.Fatalf("non-TTY open pipe plain add should fail immediately: %q, %q, %v", out.String(), diag.String(), err)
 	}
 	// Explicit reviewed JSON succeeds immediately with the same open idle pipe.
@@ -1212,7 +1217,15 @@ func TestAddNonTTYQuotesSourceWithSpacesAndApostrophe(t *testing.T) {
 		t.Fatalf("inspect command did not round-trip single argument: %q -> %#v (%v)", inspectCmd, inspectArgs, err)
 	}
 	addArgs, err := inode.SplitCommand(addCmd)
-	wantJSON, _ := json.Marshal(inode.Values{"source": source, "kind": "plugin"})
+	project, openErr := inode.Open(".")
+	if openErr != nil {
+		t.Fatal(openErr)
+	}
+	plugin, inspectErr := project.InspectPlugin(t.Context(), source)
+	if inspectErr != nil || !strings.HasPrefix(plugin.Revision, "sha256:") {
+		t.Fatalf("inspect: %+v %v", plugin, inspectErr)
+	}
+	wantJSON, _ := json.Marshal(inode.Values{"source": source, "kind": "plugin", "revision": plugin.Revision})
 	if err != nil || len(addArgs) != 3 || addArgs[0] != "inode" || addArgs[1] != "add" || addArgs[2] != string(wantJSON) {
 		t.Fatalf("add command did not round-trip single JSON argument: %q -> %#v (%v)", addCmd, addArgs, err)
 	}
@@ -1244,5 +1257,73 @@ func TestBracketNamedLocalPlugin(t *testing.T) {
 	diag.Reset()
 	if err := invokeCLI(t.Context(), []string{"search", "demo"}, &out, &diag); err != nil || !strings.Contains(out.String(), "demo\tlocal\tinstalled\t./[demo]\t") {
 		t.Fatalf("search demo after install: %q, %q, %v", out.String(), diag.String(), err)
+	}
+}
+
+func TestConfirmPluginRevision(t *testing.T) {
+	prevReader, prevTTY := stdinReader, stdinIsTerminal
+	t.Cleanup(func() { stdinReader, stdinIsTerminal = prevReader, prevTTY })
+	for _, editable := range []bool{false, true} {
+		plugin := inode.Plugin{Name: "example", Source: "local", Revision: "sha256:reviewed"}
+		if editable {
+			plugin.Revision = "manifest:sha256:reviewed"
+			plugin.Process = []any{"example"}
+			plugin.Preparation = &inode.Prepared{Input: inode.Values{"source": "server --run", "kind": "command", "name": "example"}}
+		}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			json.NewEncoder(w).Encode(inode.Values{"value": plugin})
+		}))
+		defer server.Close()
+		client := &inode.Client{Address: strings.TrimPrefix(server.URL, "http://")}
+		stdinReader = strings.NewReader("y\n")
+		stdinIsTerminal = func() bool { return true }
+		value, err := confirmPlugin(t.Context(), client, "local", io.Discard, io.Discard)
+		request, ok := value.(inode.Values)
+		if err != nil || !ok || request["revision"] != plugin.Revision || editable && request["source"] != "server --run" {
+			t.Fatalf("confirmed: %v, %v", value, err)
+		}
+		stdinIsTerminal = func() bool { return false }
+		_, err = confirmPlugin(t.Context(), client, "local", io.Discard, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), `"revision":"`+plugin.Revision+`"`) {
+			t.Fatalf("noninteractive: %v", err)
+		}
+	}
+}
+
+func TestCLIBrokenWorkflowRepair(t *testing.T) {
+	cliProject(t)
+	if err := os.Mkdir("nodes", 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"bad.flow", "nodes/broken.node", "text.upper.flow"} {
+		if err := os.WriteFile(path, []byte("steps: ["), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out, diag bytes.Buffer
+	if err := invokeCLI(t.Context(), []string{"nodes"}, &out, &diag); err != nil {
+		t.Fatal(err)
+	}
+	var version string
+	for _, line := range strings.Split(out.String(), "\n") {
+		if strings.HasPrefix(line, "bad\tbad.flow:") {
+			_, v, _ := strings.Cut(line, " (version ")
+			version = strings.TrimSuffix(v, ")")
+		} else if strings.Contains(line, " (version ") {
+			t.Fatalf("unexpected repair version: %s", line)
+		}
+	}
+	if len(version) != 64 {
+		t.Fatalf("repair version missing: %s", out.String())
+	}
+	args := []string{"save", "bad", version, `{"outputs":{"text":"repaired"}}`}
+	out.Reset()
+	if err := invokeCLI(t.Context(), args, &out, &diag); err != nil || !strings.Contains(out.String(), "repaired") {
+		t.Fatalf("save: %s, %v", out.String(), err)
+	}
+	err := command(t.Context(), args, io.Discard, io.Discard)
+	var call *inode.CallError
+	if !errors.As(err, &call) || call.Kind != "conflict" {
+		t.Fatalf("stale save: %v", err)
 	}
 }

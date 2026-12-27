@@ -236,16 +236,19 @@ func TestShowRunMissing(t *testing.T) {
 
 func TestCorruptRunStartup(t *testing.T) {
 	files := map[string]string{
-		".inode/runs/broken.json":   "{",
-		".inode/runs/wrong.json":    `{"id":"good","state":"done"}`,
-		".inode/runs/null.json":     `{"id":"null","state":"running","steps":{"x":null}}`,
-		".inode/runs/deep.json":     `{"id":"deep","state":"running","steps":{"x":{"state":"waiting","steps":{"y":null}}}}`,
-		".inode/runs/empty.json":    `{"id":"empty"}`,
-		".inode/runs/unknown.json":  `{"id":"unknown","state":"invented"}`,
-		".inode/runs/child.json":    `{"id":"child","state":"done","steps":{"x":{"state":"bogus"}}}`,
-		".inode/runs/finished.json": `{"id":"finished","state":"waiting","trigger":"clock","finished":"2026-01-01T00:00:00Z"}`,
-		".inode/runs/badchild.json": `{"id":"badchild","state":"done","steps":{"x":{"state":"running","finished":"2026-01-01T00:00:00Z"}}}`,
-		".inode/runs/good.json":     `{"id":"good","state":"running","node":"work"}`,
+		".inode/runs/zone.json":       `{"id":"zone","state":"waiting","trigger":"clock","created":"2026-01-01T00:00:00+24:00"}`,
+		".inode/runs/childzone.json":  `{"id":"childzone","state":"running","steps":{"x":{"state":"running","started":"2026-01-01T00:00:00+24:00"}}}`,
+		".inode/runs/finishzone.json": `{"id":"finishzone","state":"done","finished":"2026-01-01T00:00:00+24:00"}`,
+		".inode/runs/broken.json":     "{",
+		".inode/runs/wrong.json":      `{"id":"good","state":"done"}`,
+		".inode/runs/null.json":       `{"id":"null","state":"running","steps":{"x":null}}`,
+		".inode/runs/deep.json":       `{"id":"deep","state":"running","steps":{"x":{"state":"waiting","steps":{"y":null}}}}`,
+		".inode/runs/empty.json":      `{"id":"empty"}`,
+		".inode/runs/unknown.json":    `{"id":"unknown","state":"invented"}`,
+		".inode/runs/child.json":      `{"id":"child","state":"done","steps":{"x":{"state":"bogus"}}}`,
+		".inode/runs/finished.json":   `{"id":"finished","state":"waiting","trigger":"clock","finished":"2026-01-01T00:00:00Z"}`,
+		".inode/runs/badchild.json":   `{"id":"badchild","state":"done","steps":{"x":{"state":"running","finished":"2026-01-01T00:00:00Z"}}}`,
+		".inode/runs/good.json":       `{"id":"good","state":"running","node":"work"}`,
 	}
 	p := fileProject(t, files)
 	writeFiles(t, p.dir, map[string]string{".inode/runs/.json": "{}"})
@@ -344,7 +347,7 @@ func TestRunMissingEvictsSummary(t *testing.T) {
 func TestRunInitialSaveFailure(t *testing.T) {
 	p := fileProject(t, map[string]string{".inode/runs": "blocked"})
 	b := &backend{active: map[string]*activeRun{}, runs: map[string]Record{}}
-	p.mu, p.publish = &b.mu, b.publish
+	p.publish = b.publish
 	e, err := p.begin(newRun(Definition{Name: "text.upper"}, Values{"text": "hi"}, ""))
 	if err == nil || e == nil || len(b.runs) != 0 || len(b.active) != 0 {
 		t.Fatalf("failed first save: %v, %+v, %+v", err, b.runs, b.active)
@@ -357,10 +360,11 @@ func TestStopPendingSaveFailure(t *testing.T) {
 		b := &backend{active: map[string]*activeRun{}, runs: map[string]Record{}}
 		b.triggers = &triggerService{backend: b}
 		waiting := &Record{ID: "event", State: "waiting", Trigger: "clock"}
-		if err := p.save(waiting, true); err != nil {
+		frame, err := p.saveFrame(waiting, true)
+		if err != nil {
 			t.Fatal(err)
 		}
-		b.publish(waiting)
+		b.publish(runSummary(waiting), frame)
 		changed := b.active[waiting.ID].changed
 		record, err := p.ShowRun(waiting.ID)
 		if err != nil {
@@ -368,21 +372,22 @@ func TestStopPendingSaveFailure(t *testing.T) {
 		}
 		failure := errors.New("sync failed")
 		path := p.runFile(waiting.ID)
-		err = b.stopPending(record, func(r *Record, durable bool) error {
+		err = b.stopPending(record, func(r *Record, durable bool) (json.RawMessage, error) {
 			if !durable || r.State != "interrupted" || !waiting.pending() {
 				t.Fatalf("stop mutated live event before durable save: %+v, %+v", r, waiting)
 			}
 			if afterRename {
-				if err := p.save(r, false); err != nil {
+				frame, err := p.saveFrame(r, false)
+				if err != nil {
 					t.Fatal(err)
 				}
 				// Make a follow-up read unavailable until Stop has returned.
 				if err := os.Rename(path, path+".hidden"); err != nil {
 					t.Fatal(err)
 				}
-				return dirSyncError{failure}
+				return frame, dirSyncError{failure}
 			}
-			return failure
+			return nil, failure
 		})
 		if !errors.Is(err, failure) {
 			t.Fatalf("lost durability error: %v", err)
@@ -412,7 +417,7 @@ func TestStopPendingSaveFailure(t *testing.T) {
 				t.Fatal("follower missed persisted stop")
 			}
 		} else {
-			if active := b.active[waiting.ID]; active == nil || active.changed != changed || !active.record.pending() {
+			if active := b.active[waiting.ID]; active == nil || active.changed != changed || !active.summary.pending() {
 				t.Fatal("failed stop hid pending event")
 			}
 			if err := b.clearTrigger(p, waiting.Trigger); err != nil || len(b.runs) != 0 {
@@ -592,7 +597,7 @@ outputs: {text: =b.text}`})
 func TestFollowRunRemovedBeforeFinalFrame(t *testing.T) {
 	p := project(t, nil)
 	b := &backend{active: map[string]*activeRun{}}
-	p.mu, p.publish = &b.mu, b.publish
+	p.publish = b.publish
 	run := &Record{ID: "attached", State: "running"}
 	e := execution{project: p, root: run}
 	if err := e.update(run, nil, false, func() {}); err != nil {
@@ -1118,5 +1123,69 @@ func TestClientReplyEnvelope(t *testing.T) {
 	err := client.Call(context.Background(), "nodes", nil, func(data json.RawMessage) error { values = append(values, string(data)); return nil })
 	if err == nil || err.Error() != "" || !slices.Equal(values, []string{`{"error":"data"}`, `null`}) {
 		t.Fatalf("wire envelopes: %v, %v", values, err)
+	}
+}
+
+func TestRunConcurrentPublication(t *testing.T) {
+	p := project(t, nil)
+	b := &backend{ctx: t.Context(), active: map[string]*activeRun{}, runs: map[string]Record{}}
+	b.triggers = &triggerService{backend: b}
+	p.publish = b.publish
+	steps := map[string]Step{}
+	for i := range 12 {
+		steps[fmt.Sprintf("step%d", i)] = Step{Use: Definition{Name: "text.upper"}, In: Values{"text": "ok"}}
+	}
+	e, err := p.begin(newRun(Definition{Workflow: &Workflow{Steps: steps}}, nil, "parallel"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := e.root.ID
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var previous json.RawMessage
+	completed := 0
+	err = b.followRun(ctx, p, id, func(value any) error {
+		frame := value.(json.RawMessage)
+		var r Record
+		if err := json.Unmarshal(frame, &r); err != nil {
+			return err
+		}
+		if r.ID != id || len(r.Steps) != len(steps) {
+			return fmt.Errorf("incomplete frame: %s", frame)
+		}
+		n := 0
+		for _, step := range r.Steps {
+			if step.State == "done" {
+				n++
+				if step.Outputs["text"] != "OK" {
+					return fmt.Errorf("partial step: %+v", step)
+				}
+			}
+		}
+		if n < completed {
+			return fmt.Errorf("stale frame")
+		}
+		completed = n
+		if previous == nil {
+			if _, err := b.launch(e); err != nil {
+				return err
+			}
+		}
+		previous = frame
+		if _, err := b.triggerList(p); err != nil {
+			return err
+		}
+		if r.State != "done" && n < len(steps) {
+			b.removeRuns(p, []string{id}) // May race the final publish and unlink before the follower wakes.
+		}
+		return nil
+	})
+	b.wg.Wait()
+	if err != nil || completed != len(steps) {
+		t.Fatalf("followed %d steps: %v", completed, err)
+	}
+	want, _ := json.MarshalIndent(e.root, "", "  ")
+	if !bytes.Equal(previous, want) {
+		t.Fatal("final frame differed from stored transition")
 	}
 }

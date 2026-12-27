@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { Field, Messages, owner, useProposal, useReply, useShortcuts } from './Canvas';
+import { Field, Messages, owner, useCheckDelay, useProposal, useReply, useShortcuts } from './Canvas';
 import { call, op } from './client';
 import { brief, content, emptyReport, escapeStepLiterals, groupTriggers, inputs, nodeName, problems, set, shortRunTime } from './model';
 import { Duration } from './Value';
@@ -23,8 +23,9 @@ export function When({ catalog, onSave, perform, pending = [], ask, fail, showRu
   const latestDraft = useRef(draft);
   latestDraft.current = draft;
   const lastPreset = useRef(null), triggerKindRef = useRef(null), opener = useRef(null);
-  const [notice, propose, , cancel] = useProposal(draft, edit, '(inline)', revision, drafts);
   const [checked, setChecked] = useState({ document: '', revision: '', report: emptyReport });
+  const [checkAttempt, setCheckAttempt] = useState(0);
+  const [notice, propose, , cancel] = useProposal(draft, edit, '(inline)', revision, drafts, undefined, setChecked);
   const [submitted, submit] = useState(null);
   const hasInvalidDrafts = Object.values(drafts || {}).some(entry => entry?.error || entry?.detached);
   const adding = pending.includes('trigger add');
@@ -64,9 +65,20 @@ export function When({ catalog, onSave, perform, pending = [], ask, fail, showRu
     ask('Replace trigger draft?', 'Duplicating “' + row.name + '” replaces your current draft. Saving adds a new trigger.', 'Duplicate', duplicate);
   };
   const key = content(draft), report = checked.report;
-  const fresh = checked.document === key && checked.revision === revision;
+  const matches = checked.document === key && checked.revision === revision;
+  const fresh = matches && checked.failedAttempt === undefined;
+  const failed = matches && checked.failedAttempt === checkAttempt;
   const receive = useCallback(report => setChecked({ document: key, revision, report }), [key, revision]);
-  useReply(open && op.check, [draft], receive, fail);
+  const checkFailed = useCallback((message, error) => {
+    if (message || error) {
+      submit(null);
+      setChecked({ document: key, revision, report: emptyReport, failedAttempt: checkAttempt });
+    }
+    fail(message);
+  }, [key, revision, checkAttempt, fail]);
+  const [waiting, flushCheck] = useCheckDelay(key, revision, !open || fresh || !!submitted);
+  const needsCheck = open && !fresh && !failed && !waiting;
+  useReply(needsCheck && op.check, [draft], receive, checkFailed);
   const [version, refresh] = useState(0);
   const receiveRows = useCallback(rows => {
     setRows(rows);
@@ -146,14 +158,16 @@ export function When({ catalog, onSave, perform, pending = [], ask, fail, showRu
       <button type="button" className="primary" ref={opener} aria-expanded={!!open} onClick={open ? close : () => setOpen(true)}>{open ? 'Close' : '+ New trigger'}</button>
     </header>
     {!open && !rows.length && <div className="empty-state">No triggers yet. <button type="button" onClick={() => setOpen(true)}>+ New trigger</button></div>}
-    {open && <form className="trigger-composer" onInputCapture={() => { submit(null); cancel(); }} onSubmit={event => {
+    {open && <form className="trigger-composer" onBlur={event => { if (waiting && !event.currentTarget.contains(event.target)) flushCheck(); }}
+      onInputCapture={() => { submit(null); cancel(); }} onSubmit={event => {
       event.preventDefault();
       if (hasInvalidDrafts) return;
       flushSync(() => document.activeElement?.blur());
+      if (failed) setCheckAttempt(attempt => attempt + 1);
       submit({ key: content(latestDraft.current), form: event.currentTarget });
     }}>
       <label>Note<input className="trigger-note-input" aria-label="Trigger note" placeholder="Optional note (e.g. Morning expense digest)…"
-        value={draft.doc || ''} onChange={event => edit(set(draft, ['doc'], event.target.value || undefined))} /></label>
+        value={draft.doc || ''} onBlur={() => flushCheck()} onChange={event => edit(set(draft, ['doc'], event.target.value || undefined))} /></label>
       {notice && <p className="notice problem" role="alert">{notice.message}</p>}
       <div className="trigger-steps" key={formKey}>
         {['event', 'run'].map(key => {
@@ -168,7 +182,7 @@ export function When({ catalog, onSave, perform, pending = [], ask, fail, showRu
               }}>
               <option value="">Choose a {key === 'event' ? 'trigger kind' : 'node'}</option>
               {step.use && !node && <option disabled>{nodeName(step.use)}</option>}
-              {catalog.filter(node => key !== 'event' || node.trigger).map(node => <option key={node.name}>{node.name}</option>)}
+              {catalog.filter(node => key !== 'event' || node.trigger).map(node => <option key={node.name} disabled={!!node.problem} title={node.problem}>{node.name}</option>)}
             </select>{step.use && <><p>{node?.doc}</p>
             <Messages items={fresh ? problems(report, '(inline)/' + key, 'use') : []} />
             {Object.entries(ports).map(([name, port]) => {

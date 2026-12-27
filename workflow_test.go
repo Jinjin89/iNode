@@ -325,3 +325,44 @@ func TestRunAgain(t *testing.T) {
 		}
 	}
 }
+
+func TestSaveBrokenNodeRepair(t *testing.T) {
+	p := fileProject(t, map[string]string{
+		"bad.flow": "steps: [", "nodes/badnode.node": "run: [", "text.upper.flow": "steps: [",
+	})
+	if err := os.Symlink("missing", filepath.Join(p.dir, "unreadable.flow")); err != nil {
+		t.Fatal(err)
+	}
+	p = reload(t, p)
+	if err := p.loadFlows(p.dir, "plugin."); err != nil {
+		t.Fatal(err)
+	}
+	nodes := map[string]Node{}
+	for _, node := range p.Nodes() {
+		nodes[node.Name] = node
+	}
+	flow := json.RawMessage(`{"steps":{},"outputs":{"text":"ok"}}`)
+	for _, name := range []string{"bad", "badnode", "text.upper", "unreadable", "plugin.bad"} {
+		n := nodes[name]
+		if n.Problem == "" || strings.Contains(n.Problem, p.dir) || (n.Version != "") != (name == "bad") {
+			t.Fatalf("broken %s: %+v", name, n)
+		}
+		if name != "bad" {
+			if _, err := p.Save(name, "wrong", flow); err == nil || err != n.problem {
+				t.Fatalf("unsafe replacement %s: %v", name, err)
+			}
+		}
+	}
+	if !strings.HasPrefix(nodes["bad"].Problem, "bad.flow:") || !strings.HasPrefix(nodes["badnode"].Problem, "nodes/badnode.node:") {
+		t.Fatal(nodes)
+	}
+	for basedOn, kind := range map[string]string{"": "exists", "wrong": "conflict"} {
+		if _, err := p.Save("bad", basedOn, flow); err == nil || errorReply(err).Kind != kind {
+			t.Fatalf("wanted %s, got %v", kind, err)
+		}
+	}
+	fixed, err := p.Save("bad", nodes["bad"].Version, flow)
+	if err != nil || fixed.Problem != "" || fixed.Workflow == nil || fixed.Version == nodes["bad"].Version {
+		t.Fatalf("repair: %+v, %v", fixed, err)
+	}
+}

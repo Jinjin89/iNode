@@ -200,14 +200,25 @@ func TestAdapterAddAgainAndRemove(t *testing.T) {
 	if err := os.WriteFile(targetFile, []byte(`{"name":"symfile","version":"1","doc":"Target","adapter":{"kind":"spec","source":"api.yaml"}}`), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(targetFile, filepath.Join(realDir, "plugin")); err != nil {
+	// Install the regular file first, then replace it with a local symlink.
+	manifest := filepath.Join(realDir, "plugin")
+	if err := os.Link(targetFile, manifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Add(context.Background(), realDir, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(manifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(targetFile, manifest); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := (Prepared{Directory: realDir, Manifest: Values{"name": "symfile"}}).Write(); err == nil || !strings.Contains(err.Error(), "choose an unused plugin folder") {
 		t.Fatalf("Write must refuse symlink plugin file: %v", err)
 	}
-	if err := p.Add(context.Background(), realDir, io.Discard); err != nil {
-		t.Fatal(err)
+	if err := p.Add(context.Background(), realDir, io.Discard); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("Add must refuse symlink plugin file: %v", err)
 	}
 	if err := p.Remove("symfile"); err != nil {
 		t.Fatal(err)

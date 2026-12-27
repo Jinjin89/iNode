@@ -1403,6 +1403,15 @@ describe('canvas building', () => {
     expect(cardDropOptions(tiny, ['a'], 'missing', catalog)).toEqual([]);
   });
 
+  it('groups readable broken root workflows with other workflows', () => {
+    const broken = { name: 'broken', version: 'v1', problem: 'broken.flow: invalid' };
+    const unreadable = { name: 'bad', problem: 'bad.node: invalid' };
+    const plugin = { name: 'tools.demo', workflow: tiny };
+    expect(groups([unreadable, broken, plugin], '')).toEqual([
+      ['Your workflows', [broken, plugin]], ['Other nodes', [unreadable]],
+    ]);
+  });
+
   it('groups workflows first, flow control second, and searches every group', () => {
     const nodes: Description[] = [
       ...catalog,

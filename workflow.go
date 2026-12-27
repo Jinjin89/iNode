@@ -20,10 +20,10 @@ func (p *Project) Save(name, basedOn string, value json.RawMessage) (Node, error
 		return Node{}, fmt.Errorf("choose a workflow name without path separators")
 	}
 	if existing, exists := p.nodes[name]; exists {
-		if existing.problem != nil {
+		if existing.problem != nil && existing.Version == "" {
 			return Node{}, existing.problem
 		}
-		if existing.Workflow == nil || existing.Version == "" || basedOn == "" {
+		if existing.Version == "" || basedOn == "" {
 			return Node{}, kindError{"exists", fmt.Errorf("node %q already exists; choose another name", name)}
 		}
 	} else if !portName(name) || strings.ContainsFunc(name, unicode.IsSpace) {

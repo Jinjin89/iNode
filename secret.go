@@ -8,6 +8,13 @@ import (
 	"strings"
 )
 
+func (b *backend) secretChanged(name string, err error) error {
+	if fileReplaced(err) && b.host != nil {
+		b.host.secretChanged(name)
+	}
+	return err
+}
+
 func (p *Project) secretFile(name string) (string, error) {
 	if name == "" || !filepath.IsLocal(name) || filepath.Base(name) != name {
 		return "", fmt.Errorf("choose a secret name without path separators")
@@ -56,7 +63,7 @@ func (p *Project) writeSecret(name, value string, replace bool) error {
 		}
 		return err
 	}
-	return syncDirectory(dir)
+	return syncReplacement(dir)
 }
 
 func (p *Project) SecretNames() ([]string, error) {

@@ -13,6 +13,11 @@ export function PluginDetails({ plugin, compact = false }) {
     {plugin.process && <><small>Program: {commandText(plugin.process)}</small>{Object.entries(plugin.env || {}).map(([key, name]) => <small key={key}>{key} from secret {name}</small>)}</>}</>;
 }
 
+function reviewedSource(plugin) {
+  const input = plugin.preparation?.input ?? { source: plugin.source, kind: 'plugin' };
+  return { ...input, revision: plugin.revision };
+}
+
 export function PluginInspection({ draft, setDraft, change, pending, showSecrets, revision = '' }) {
   const [checked, setChecked] = useState(null), [error, setError] = useState(''), [settled, setSettled] = useState(draft);
   useEffect(() => { const timer = setTimeout(() => setSettled(draft), 300); return () => clearTimeout(timer); }, [draft]);
@@ -20,7 +25,7 @@ export function PluginInspection({ draft, setDraft, change, pending, showSecrets
   useReply(op['plugins inspect'], [settled], receive, setError);
   const plugin = checked?.plugin, prepared = plugin?.preparation, ready = checked?.draft === draft && !error && !plugin?.error;
   const edit = (name, value) => setDraft({ ...draft, [name]: value });
-  return <Dialog className="run-inputs screen-form" label="Install plugin?" onClose={() => setDraft(null)}><form onSubmit={event => { event.preventDefault(); if (ready && plugin?.name) { change(op.add, draft, plugin); setDraft(null); } }}>
+  return <Dialog className="run-inputs screen-form" label="Install plugin?" onClose={() => setDraft(null)}><form onSubmit={event => { event.preventDefault(); if (ready && plugin?.name) { change(op.add, reviewedSource(plugin), plugin); setDraft(null); } }}>
     <h2>Install plugin?</h2>{prepared?.message && <p>{prepared.message}</p>}
     {prepared?.editable?.map(field => {
       const value = draft[field.name] ?? field.value;
@@ -59,24 +64,17 @@ export function inspectSourceWith({ source, perform, ask, setDraft, setSourceErr
         const existingFolder = typeof source === 'string' && plugin.preparation.input?.source !== source;
         setDraft(existingFolder ? { source } : plugin.preparation.input);
       }
-      else ask('Install plugin?', <><PluginDetails plugin={plugin} /><p>Install this plugin in this project? Replacing it stops its running process and calls.</p></>, 'Install plugin', () => install(plugin.source, plugin));
+      else ask('Install plugin?', <><PluginDetails plugin={plugin} /><p>Install this plugin in this project? Replacing it stops its running process and calls.</p></>, 'Install plugin', () => install(reviewedSource(plugin), plugin));
     } } catch (error) { if (seq === inspectionSeq && canConfirm()) setSourceError(error.message); }
   }, 'plugin inspect:' + seq);
 }
 
-export function pluginChangeHandler({ perform, setLog, setChanged, onCatalogChanged, onRows }) {
+export function pluginChangeHandler({ perform, setLog, onCatalogChanged, onRows }) {
   return (operation, value, confirmed) => perform(async () => {
     try { for await (const text of call(operation, value)) setLog(previous => previous + text); }
     finally {
       try {
-        for await (const rows of call(op.plugins)) {
-          onRows?.(rows);
-          if (!confirmed) continue;
-          const installed = rows.findLast(row => row.source === confirmed.source && row.state !== 'missing');
-          if (!installed) continue;
-          const fields = ['name', 'version', 'accesses', 'process', 'env', 'setup'].filter(key => JSON.stringify(installed[key] ?? []) !== JSON.stringify(confirmed[key] ?? []));
-          setChanged(current => ({ ...current, [installed.name]: fields.join(', ') }));
-        }
+        if (onRows) for await (const rows of call(op.plugins)) onRows(rows);
       } finally { await onCatalogChanged?.(true); }
     }
   }, confirmed ? 'plugin add:' + confirmed.name : 'plugin:' + value);
@@ -87,7 +85,7 @@ function pluginState(plugin) {
   return plugin.state === 'starting' ? 'running' : 'done';
 }
 
-export function Plugins({ sources, catalog, onCatalogChanged, revision = '', perform, pending, ask, canConfirm, fail, log, setLog, changed, setChanged, draft, setDraft, showSecrets }) {
+export function Plugins({ sources, catalog, onCatalogChanged, revision = '', perform, pending, ask, canConfirm, fail, log, setLog, draft, setDraft, showSecrets }) {
   const [rows, setRows] = useState([]), [source, setSource] = useState(''), [sourceError, setSourceError] = useState('');
   const [addOpen, setAddOpen] = useState(false), search = useRef(null);
   const [query, setQuery] = useState(''), [settledQuery, setSettledQuery] = useState(''), [available, setAvailable] = useState([]), [searchError, setSearchError] = useState(''), [searchTick, setSearchTick] = useState(0);
@@ -95,7 +93,7 @@ export function Plugins({ sources, catalog, onCatalogChanged, revision = '', per
   const receiveAvailable = useCallback(entries => setAvailable(entries || []), [revision, searchTick]);
   useReply(op.plugins, [], setRows, fail, 1000);
   useReply(op.search, [settledQuery], receiveAvailable, setSearchError);
-  const change = pluginChangeHandler({ perform, setLog, setChanged, onCatalogChanged, onRows: rows => {
+  const change = pluginChangeHandler({ perform, setLog, onCatalogChanged, onRows: rows => {
     setRows(rows);
     setSearchTick(value => value + 1);
   } });
@@ -150,7 +148,6 @@ export function Plugins({ sources, catalog, onCatalogChanged, revision = '', per
           </header>
           {plugin.doc && <p className="item-doc">{plugin.doc}</p>}
           {plugin.error && <p className="problem">{plugin.error}</p>}
-          {changed[plugin.name] && <p className="problem">Changed since confirmation: {changed[plugin.name]}. Review the installed details below.</p>}
           {pluginNodes.length > 0 && <div className="chip-list">{pluginNodes.map(node => <span key={node.name}>{node.name}</span>)}</div>}
           <details className="item-details"><summary>Accesses &amp; program</summary><PluginDetails plugin={plugin} compact /></details>
         </li>;
