@@ -12,6 +12,310 @@ import (
 	"testing"
 )
 
+func TestWorkflowRemove(t *testing.T) {
+	for _, content := range []string{"outputs: {text: ok}", "["} {
+		p := project(t, map[string]string{
+			"target": content,
+			"other":  "steps: {s: {use: text.upper, in: {text: target}}}",
+		})
+		client := runningBackend(t, p.dir)
+		v := p.nodes["target"].Version
+		check := func(basedOn, kind string) {
+			t.Helper()
+			err := client.Call(t.Context(), "workflow remove", []any{"target", basedOn}, nil)
+			if issue, ok := err.(*CallError); !ok || issue.Kind != kind {
+				t.Fatalf("version %q: got %v, want %s", basedOn, err, kind)
+			}
+		}
+		check("", "conflict")
+		check("stale", "conflict")
+		request(t, client, "workflow remove", "target.flow", v)
+		if _, err := os.Stat(filepath.Join(p.dir, "target.flow")); !os.IsNotExist(err) {
+			t.Fatalf("target still present: %v", err)
+		}
+		check(v, "conflict")
+		check("", "not_found")
+	}
+}
+
+func TestWorkflowRemoveExactFilename(t *testing.T) {
+	const content = "outputs: {text: ok}"
+	for remove, keep := range map[string]string{"x.flow": "x.flow.flow", "x.flow.flow": "x.flow", "x": "x.flow.flow"} {
+		t.Run(remove, func(t *testing.T) {
+			p := project(t, map[string]string{"x": content, "x.flow": content})
+			b := &backend{triggers: &triggerService{}}
+			if err := b.removeWorkflow(p, remove, version([]byte(content))); err != nil {
+				t.Fatal(err)
+			}
+			if data, err := os.ReadFile(filepath.Join(p.dir, keep)); err != nil || string(data) != content {
+				t.Fatalf("changed %s: %q, %v", keep, data, err)
+			}
+			if _, err := os.Stat(filepath.Join(p.dir, strings.TrimSuffix(remove, ".flow")+".flow")); !os.IsNotExist(err) {
+				t.Fatalf("did not remove %s: %v", remove, err)
+			}
+		})
+	}
+}
+
+func TestWorkflowRemoveAndTriggerSaveRecheckVersion(t *testing.T) {
+	for _, path := range []string{"target.flow", "triggers/clock.flow"} {
+		for _, change := range []string{"edit", "remove", "symlink"} {
+			t.Run(path+"/"+change, func(t *testing.T) {
+				const original = "steps: {}"
+				const external = "doc: external"
+				p := fileProject(t, map[string]string{path: original, "copy": original})
+				b := &backend{triggers: &triggerService{}}
+				file := filepath.Join(p.dir, path)
+				b.beforeDefinitionChange = func() {
+					if change == "edit" {
+						writeFiles(t, p.dir, map[string]string{path: external})
+						return
+					}
+					if err := os.Remove(file); err != nil {
+						t.Fatal(err)
+					}
+					if change == "symlink" {
+						if err := os.Symlink(filepath.Join(p.dir, "copy"), file); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				v := version([]byte(original))
+				var err error
+				if path == "target.flow" {
+					err = b.removeWorkflow(p, path, v)
+				} else {
+					flow := triggerFlow("schedule.every", Values{"interval": 60.0}, "text.upper", Values{"text": "hi"})
+					_, err = b.saveTrigger(p, "clock", v, flow)
+				}
+				if err == nil || errorReply(err).Kind != "conflict" {
+					t.Fatalf("expected conflict, got %v", err)
+				}
+				switch change {
+				case "edit":
+					if data, err := os.ReadFile(file); err != nil || string(data) != external {
+						t.Fatalf("lost external edit: %q, %v", data, err)
+					}
+				case "remove":
+					if _, err := os.Lstat(file); !os.IsNotExist(err) {
+						t.Fatalf("recreated file: %v", err)
+					}
+				case "symlink":
+					if _, err := os.Readlink(file); err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestWorkflowRemoveUnknownSignature(t *testing.T) {
+	for _, step := range []string{
+		"{use: helper, in: {do: {use: target}}}",
+		"{use: pack.runner, in: {do: target}}",
+		"{use: text.upper, in: {do: target}}",
+		"{use: retry, in: {do: {use: helper, in: {do: target}}}}",
+	} {
+		for path, body := range map[string]string{
+			"other.flow":          "steps: {one: " + step + "}",
+			"triggers/clock.flow": "steps: {event: {use: schedule.every, in: {interval: 60}}, run: " + step + "}",
+		} {
+			p := fileProject(t, map[string]string{"target.flow": "outputs: {text: ok}", path: body})
+			b := &backend{triggers: &triggerService{}}
+			err := b.removeWorkflow(p, "target", p.nodes["target"].Version)
+			if err == nil || !strings.Contains(err.Error(), "cannot verify references") {
+				t.Fatalf("%s %s: %v", path, step, err)
+			}
+		}
+	}
+}
+
+func TestWorkflowRemoveRestoredQueueSignature(t *testing.T) {
+	const wrapper = "inputs: {do: node() gives text}\nsteps: {s: {use: choose, in: {if: true, then: =inputs.do, else: =inputs.do}}}"
+	p := project(t, map[string]string{"target": "outputs: {text: hi}", "wrapper": wrapper})
+	b := &backend{ctx: t.Context(), dir: p.dir, active: map[string]*activeRun{}, runs: map[string]Record{}}
+	if err := b.openTriggers(p, nil); err != nil {
+		t.Fatal(err)
+	}
+	flow := triggerFlow("schedule.every", Values{"interval": 60.0}, "wrapper", Values{"do": "target"})
+	name, err := b.addTrigger(p, flow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, tree, err := p.triggerPlan(name, &flow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.triggers.accept(t.Context(), p, name, plan, tree, Values{"time": "now"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := b.triggerList(p)
+	if err != nil || len(rows) != 1 || rows[0].Waiting != 1 {
+		t.Fatalf("trigger: %+v, %v", rows, err)
+	}
+	other := triggerFlow("schedule.every", Values{"interval": 60.0}, "text.upper", Values{"text": "new"})
+	if _, err := b.saveTrigger(p, name, rows[0].Version, other); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(p.dir, "wrapper.flow")); err != nil {
+		t.Fatal(err)
+	}
+	client := runningBackend(t, p.dir)
+	waitTrigger(t, client, name, func(row Trigger) bool { return row.Waiting == 1 })
+	remove := func() error {
+		return client.Call(t.Context(), "workflow remove", []any{"target", p.nodes["target"].Version}, nil)
+	}
+	if err := remove(); err == nil || !strings.Contains(err.Error(), "cannot verify") {
+		t.Fatalf("missing wrapper: %v", err)
+	}
+	writeFiles(t, p.dir, map[string]string{"wrapper.flow": wrapper})
+	if err := remove(); err == nil || !strings.Contains(err.Error(), "used by waiting run") {
+		t.Fatalf("restored wrapper: %v", err)
+	}
+	head, _ := b.triggers.nextEvent(name)
+	if err := os.Remove(p.runFile(head.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if err := remove(); err == nil || !strings.Contains(err.Error(), "cannot verify") {
+		t.Fatalf("missing queued record: %v", err)
+	}
+	request(t, client, "trigger clear", name)
+	if err := remove(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkflowRemoveOnlyRoot(t *testing.T) {
+	const content = "outputs: {text: ok}"
+	p := fileProject(t, map[string]string{
+		"nodes/local.node":   "doc: Test\nrun: [echo]",
+		"local.flow":         content,
+		"text.upper.flow":    content,
+		"nodes/program.node": "doc: Test\nrun: [echo]",
+		"pack/plugin":        "name: pack\ndoc: Test\nversion: '1'",
+		"pack/inside.flow":   content,
+		"source":             content,
+	})
+	if err := p.Add(t.Context(), "pack", io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("source", filepath.Join(p.dir, "link.flow")); err != nil {
+		t.Fatal(err)
+	}
+	client := runningBackend(t, p.dir)
+	for _, name := range []string{"local", "text.upper", "text.words", "program", "pack.inside", "pack/inside", "link", "../source", ""} {
+		if err := client.Call(t.Context(), "workflow remove", []any{name, version([]byte(content))}, nil); err == nil {
+			t.Fatalf("removed %q", name)
+		}
+	}
+	for _, file := range []string{"link.flow", "local.flow", "text.upper.flow", "nodes/program.node", "pack/inside.flow"} {
+		if _, err := os.Lstat(filepath.Join(p.dir, file)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestWorkflowRemoveReferences(t *testing.T) {
+	for _, test := range []struct{ name, file, definition, reason string }{
+		{"step", "other.flow", "steps: {s: {use: target.flow}}", "other"},
+		{"inline", "other.flow", "steps: {s: {use: {steps: {i: {use: target}}}}}", "other"},
+		{"box", "other.flow", "steps: {s: {use: retry, in: {times: 1, do: target.flow}}}", "other"},
+		{"capture", "other.flow", "steps: {s: {use: retry, in: {times: 1, do: {use: map, in: {do: {use: target}}}}}}", "other"},
+		{"workflow default", "other.flow", "inputs: {v: {type: list of node() gives text, default: [target]}}", "other"},
+		{"program default", "nodes/other.node", "doc: Test\ninputs: {v: {type: node() gives text, default: {use: target.flow}}}\nrun: [echo]", "other"},
+		{"trigger", "triggers/clock.flow", "steps: {event: {use: schedule.every, in: {interval: 60}}, run: {use: target.flow, after: [event]}}", "clock"},
+		{"broken trigger", "triggers/clock.flow", "[", "clock"},
+		{"broken flow", "other.flow", "[", "other"},
+		{"broken program", "nodes/other.node", "[", "other"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p := fileProject(t, map[string]string{"target.flow": "outputs: {text: ok}", test.file: test.definition})
+			client := runningBackend(t, p.dir)
+			reject := func() {
+				t.Helper()
+				err := client.Call(t.Context(), "workflow remove", []any{"target", p.nodes["target"].Version}, nil)
+				if err == nil || !strings.Contains(err.Error(), test.reason) || strings.Contains(err.Error(), "cannot verify") != strings.HasPrefix(test.name, "broken") {
+					t.Fatalf("remove despite %s: %v", test.name, err)
+				}
+			}
+			reject()
+			if test.name == "trigger" {
+				request(t, client, "trigger on", "clock")
+				reject()
+				writeFiles(t, p.dir, map[string]string{test.file: strings.Replace(test.definition, "target.flow", "text.upper, in: {text: hi}", 1)})
+				reject() // The listener still holds its original plan.
+				request(t, client, "trigger off", "clock")
+			}
+			if err := os.Remove(filepath.Join(p.dir, test.file)); err != nil {
+				t.Fatal(err)
+			}
+			request(t, client, "workflow remove", "target", p.nodes["target"].Version)
+		})
+	}
+}
+
+func TestWorkflowRemoveWaitingTrigger(t *testing.T) {
+	p := project(t, map[string]string{"target": "outputs: {text: hi}"})
+	b := &backend{dir: p.dir, ctx: t.Context(), active: map[string]*activeRun{}, runs: map[string]Record{}}
+	if err := b.openTriggers(p, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, flow := range []Workflow{
+		triggerFlow("schedule.every", Values{"interval": 60.0}, "target", nil),
+		triggerFlow("schedule.every", Values{"interval": 60.0}, "retry", Values{"times": 1.0, "do": "target.flow"}),
+	} {
+		plan, tree, err := p.triggerPlan("clock", &flow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := b.triggers.accept(t.Context(), p, "clock", plan, tree, Values{"time": "now"}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.removeWorkflow(p, "target", p.nodes["target"].Version); err == nil || !strings.Contains(err.Error(), "waiting run") {
+			t.Fatalf("queued target: %v", err)
+		}
+		if err := b.clearTrigger(p, "clock"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestWorkflowRemoveActiveAndPending(t *testing.T) {
+	p := project(t, map[string]string{
+		"target": "steps: {wait: {use: schedule.every, in: {interval: 600}}}",
+		"outer":  "steps: {inner: {use: target.flow}}",
+	})
+	waiting := newRun(Definition{Workflow: p.nodes["outer"].Workflow}, nil, "queued")
+	waiting.Trigger = "clock"
+	if err := p.save(waiting, true); err != nil {
+		t.Fatal(err)
+	}
+	client := runningBackend(t, p.dir)
+	v := p.nodes["target"].Version
+	reject := func(id string) {
+		t.Helper()
+		err := client.Call(t.Context(), "workflow remove", []any{"target", v}, nil)
+		if err == nil || !strings.Contains(err.Error(), id) {
+			t.Fatalf("expected run %q to block removal: %v", id, err)
+		}
+	}
+	writeFiles(t, p.dir, map[string]string{"outer.flow": "steps: {}"})
+	reject(waiting.ID)
+	request(t, client, "trigger clear", "clock")
+	writeFiles(t, p.dir, map[string]string{"outer.flow": "steps: {inner: {use: target.flow}}"})
+	outer := startProcessRun(t, client, "outer", nil)
+	writeFiles(t, p.dir, map[string]string{"outer.flow": "steps: {}"})
+	reject(outer)
+	request(t, client, "runs stop", outer)
+	finishProcessRun(t, client, outer)
+	direct := startProcessRun(t, client, "target", nil)
+	reject(direct)
+	request(t, client, "runs stop", direct)
+	finishProcessRun(t, client, direct)
+	request(t, client, "workflow remove", "target", v)
+}
+
 func TestSaveWorkflow(t *testing.T) {
 	p := fileProject(t, map[string]string{"tiny.flow": "outputs: {text: hi}"})
 	client := runningBackend(t, p.dir)

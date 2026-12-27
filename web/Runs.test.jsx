@@ -4,9 +4,9 @@ import { Runs } from './Runs';
 import { call } from './client';
 
 const hooks = vi.hoisted(() => ({}));
-vi.mock('./Canvas', () => ({
+vi.mock('./ui', () => ({
   owner: () => hooks.dialog,
-  useReply: (operation, args, receive, fail, interval) => { hooks.poll = { operation, receive, interval }; },
+  useReply: (operation, args, receive, fail, retry) => { hooks.reply = { operation, receive, retry }; },
   useShortcuts: (keys, own) => { hooks.keys = keys; hooks.own = own; },
 }));
 vi.mock('./client', () => ({
@@ -60,7 +60,7 @@ function mount(props = {}, data = fixture) {
     finally { hooks.active = false; }
   };
   render();
-  hooks.poll.receive(data);
+  hooks.reply.receive(data);
   return render;
 }
 function find(node, match) {
@@ -149,7 +149,7 @@ it('counts groups before filtering by state and keeps selected filters clearable
   }
   button(tree, 'Trigger: daily ×').onClick();
   expect(onFiltersChange).toHaveBeenLastCalledWith({ ...filters, trigger: '' });
-  hooks.poll.receive([]);
+  hooks.reply.receive([]);
   const none = render();
   expect(renderToStaticMarkup(none)).toContain('No runs match');
   labelled(none, 'Filter by workflow').onChange({ target: { value: '' } });
@@ -199,7 +199,7 @@ it.each([
   ['Older than 7 days (3)', ['r1', 'r4', 'r5']],
   ['Current filter (1)', ['r4']],
   ['Remove run r1', ['r1']],
-])('freezes terminal IDs before confirming %s and ignores delayed poll replies', async (label, ids) => {
+])('freezes terminal IDs before confirming %s and ignores delayed list replies', async (label, ids) => {
   const render = mount({ filters: { ...empty, node: 'welcome' } });
   button(render(), 'Workflow').onClick();
   if (label.startsWith('Remove')) labelled(render(), label).onClick();
@@ -211,7 +211,7 @@ it.each([
   expect(title).toContain('Remove ' + ids.length + ' finished run');
   expect(message).toContain('Stored files are kept.');
   expect(call).not.toHaveBeenCalled();
-  const previous = hooks.poll.receive;
+  const previous = hooks.reply.receive;
   previous([...fixture, { ...fixture[3], id: 'arrived' }]);
   render();
   await confirm();
@@ -222,9 +222,14 @@ it.each([
   for (const id of ids) expect(row(next, id)).toBeUndefined();
   expect(row(next, 'arrived')).toBeDefined();
   expect(row(next, 'r3')).toBeDefined();
+  render({ runsRevision: 'new' });
+  hooks.reply.receive([...fixture.filter(run => !ids.includes(run.id)), { ...fixture[3], id: 'trailing' }]);
+  const refreshed = render({ runsRevision: 'new' });
+  expect(row(refreshed, 'trailing')).toBeDefined();
+  for (const id of ids) expect(row(refreshed, id)).toBeUndefined();
 });
 
-it('prioritizes the cleanup menu on Escape, respects dialogs and delegates visibility to useReply', () => {
+it('prioritizes the cleanup menu on Escape, respects dialogs and retries failed reads', () => {
   const listen = vi.spyOn(document, 'addEventListener');
   const onFiltersChange = vi.fn(), render = mount({ filters: { ...empty, state: 'active' }, onFiltersChange });
   const tree = render(), focus = vi.fn();
@@ -247,5 +252,5 @@ it('prioritizes the cleanup menu on Escape, respects dialogs and delegates visib
   document.dispatchEvent(new Event('pointerdown'));
   expect(button(render(), 'Clean up…')['aria-expanded']).toBe(false);
   expect(listen).not.toHaveBeenCalledWith('visibilitychange', expect.any(Function));
-  expect(hooks.poll).toMatchObject({ operation: 'runs', interval: 1000 });
+  expect(hooks.reply).toMatchObject({ operation: 'runs', retry: true });
 });

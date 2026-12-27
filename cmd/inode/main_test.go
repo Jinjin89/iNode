@@ -342,6 +342,51 @@ func TestCLITriggerDoc(t *testing.T) {
 	}
 }
 
+func TestCLITriggerSaveAndWorkflowRemove(t *testing.T) {
+	cliProject(t)
+	if err := os.WriteFile("message.flow", []byte("outputs: {text: hi}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	call := func(args ...string) []byte {
+		t.Helper()
+		var out, diagnostic bytes.Buffer
+		if err := invokeCLI(t.Context(), args, &out, &diagnostic); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		return out.Bytes()
+	}
+	var node inode.Node
+	if err := json.Unmarshal(call("show", "message"), &node); err != nil {
+		t.Fatal(err)
+	}
+	var name string
+	if err := json.Unmarshal(call("trigger", "add", "schedule.every", "interval=60", "run=message"), &name); err != nil {
+		t.Fatal(err)
+	}
+	fields := strings.Split(strings.TrimSpace(string(call("trigger", "list"))), "\t")
+	v := fields[len(fields)-1]
+	if len(v) != 64 {
+		t.Fatalf("missing trigger version in %q", fields)
+	}
+	var saved inode.Trigger
+	data := call("trigger", "save", name, v, "--doc", "  updated  ", "schedule.every", "interval=30", "run=message")
+	if err := json.Unmarshal(data, &saved); err != nil || saved.Workflow.Doc != "updated" || saved.Version == v || saved.State != "off" {
+		t.Fatalf("trigger save: %s, %v", data, err)
+	}
+	if err := invokeCLI(t.Context(), []string{"workflow", "remove", "message", node.Version}, &bytes.Buffer{}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), name) {
+		t.Fatalf("expected trigger reference: %v", err)
+	}
+	draft := `{"steps":{"event":{"use":"schedule.every","in":{"interval":60}},"run":{"use":"text.upper","in":{"text":"hi"},"after":["event"]}}}`
+	data = call("trigger", "save", name, saved.Version, draft)
+	if err := json.Unmarshal(data, &saved); err != nil || saved.Workflow.Steps["run"].Use.Name != "text.upper" {
+		t.Fatalf("JSON trigger save: %s, %v", data, err)
+	}
+	call("workflow", "remove", "message", node.Version)
+	if _, err := os.Stat("message.flow"); !os.IsNotExist(err) {
+		t.Fatalf("message.flow still present: %v", err)
+	}
+}
+
 func TestTriggerCommands(t *testing.T) {
 	cliProject(t)
 	if err := os.WriteFile("upper.flow", []byte("inputs: {text: text}\nsteps: {u: {use: text.upper, in: {text: =inputs.text}}}\noutputs: {text: =u.text}"), 0600); err != nil {
@@ -1290,6 +1335,148 @@ func TestConfirmPluginRevision(t *testing.T) {
 	}
 }
 
+func TestCLINodesWorkflowRemoveExactFilename(t *testing.T) {
+	cliProject(t)
+	const content = "outputs: {text: same}"
+	files := []string{"x.flow", "x.flow.flow"}
+	for _, name := range files {
+		if err := os.WriteFile(name, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out, diag bytes.Buffer
+	if err := invokeCLI(t.Context(), []string{"nodes"}, &out, &diag); err != nil {
+		t.Fatal(err)
+	}
+	var rows [][]string
+	for _, line := range strings.Split(out.String(), "\n") {
+		if fields := strings.Split(line, "\t"); len(fields) == 3 && fields[2] != "" {
+			rows = append(rows, fields)
+		}
+	}
+	if len(rows) != 2 || rows[0][2] != rows[1][2] {
+		t.Fatalf("expected two identical versions, got %q", rows)
+	}
+	for _, i := range []int{1, 0} {
+		args := []string{"workflow", "remove", rows[i][0], rows[i][2]}
+		if err := invokeCLI(t.Context(), args, &out, &diag); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(files[i]); !os.IsNotExist(err) {
+			t.Fatalf("row %q did not remove %s: %v", rows[i], files[i], err)
+		}
+		if data, err := os.ReadFile(files[1-i]); err != nil || string(data) != content {
+			t.Fatalf("row %q changed %s: %q, %v", rows[i], files[1-i], data, err)
+		}
+		if err := os.WriteFile(files[i], []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestCLINodesWorkflowRemoveEscapedFilename(t *testing.T) {
+	cliProject(t)
+	const tab, literal = "x\t.flow.flow", "x\\t.flow.flow"
+	const content = "doc: Identical\noutputs: {text: same}"
+	for _, name := range []string{tab, literal} {
+		if err := os.WriteFile(name, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out, diag bytes.Buffer
+	if err := invokeCLI(t.Context(), []string{"nodes"}, &out, &diag); err != nil {
+		t.Fatal(err)
+	}
+	var escaped, plain []string
+	for _, line := range strings.Split(out.String(), "\n") {
+		if !strings.Contains(line, "Identical") {
+			continue
+		}
+		fields := strings.Split(line, "\t")
+		if len(fields) != 3 {
+			t.Fatalf("unexpected columns: %q", line)
+		}
+		if strings.Contains(fields[1], fmt.Sprintf("(filename %q)", tab)) {
+			escaped = fields
+		} else if fields[0] == literal {
+			plain = fields
+		}
+	}
+	if escaped == nil || escaped[0] != "" || escaped[2] != "" || plain == nil || len(plain[2]) != 64 {
+		t.Fatalf("escaped row %q, literal row %q", escaped, plain)
+	}
+	remove := func(row []string) error {
+		return invokeCLI(t.Context(), []string{"workflow", "remove", row[0], row[2]}, &bytes.Buffer{}, &bytes.Buffer{})
+	}
+	if err := remove(escaped); err == nil {
+		t.Fatal("accepted an escaped filename for removal")
+	}
+	if err := remove(plain); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(literal); !os.IsNotExist(err) {
+		t.Fatalf("literal filename still present: %v", err)
+	}
+	if data, err := os.ReadFile(tab); err != nil || string(data) != content {
+		t.Fatalf("changed tab filename: %q, %v", data, err)
+	}
+}
+
+func TestCLINodesWorkflowRemoveOptionalInput(t *testing.T) {
+	cliProject(t)
+	const flow = "inputs: {x: {type: text, optional: true}}\nsteps: {}"
+	if err := os.WriteFile("draft.flow", []byte(flow), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out, diag bytes.Buffer
+	if err := invokeCLI(t.Context(), []string{"nodes"}, &out, &diag); err != nil {
+		t.Fatal(err)
+	}
+	var version string
+	for _, line := range strings.Split(out.String(), "\n") {
+		if fields := strings.Split(line, "\t"); len(fields) == 3 && fields[0] == "draft" {
+			version = fields[2]
+		}
+	}
+	if len(version) != 64 {
+		t.Fatalf("missing version: %s", &out)
+	}
+	if err := command(t.Context(), []string{"show", "draft"}, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "optional") {
+		t.Fatalf("expected show to reject optional input: %v", err)
+	}
+	if err := command(t.Context(), []string{"workflow", "remove", "draft", version}, io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat("draft.flow"); !os.IsNotExist(err) {
+		t.Fatalf("draft still exists: %v", err)
+	}
+}
+
+func TestCLITriggerListMultilineError(t *testing.T) {
+	cliProject(t)
+	for path, data := range map[string]string{
+		".inode/triggers.json": `{"clock":true}`,
+		"triggers/clock.flow": `steps:
+  event: {use: schedule.every}
+  run: {use: text.upper, after: [event]}`,
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out, diag bytes.Buffer
+	if err := invokeCLI(t.Context(), []string{"trigger", "list"}, &out, &diag); err != nil {
+		t.Fatal(err)
+	}
+	fields := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\t")
+	if strings.Count(out.String(), "\n") != 1 || len(fields) != 9 || !strings.Contains(fields[7], `\n`) || len(fields[8]) != 64 {
+		t.Fatalf("expected one nine-column trigger row: %q", out.String())
+	}
+}
+
 func TestCLIBrokenWorkflowRepair(t *testing.T) {
 	cliProject(t)
 	if err := os.Mkdir("nodes", 0700); err != nil {
@@ -1306,10 +1493,16 @@ func TestCLIBrokenWorkflowRepair(t *testing.T) {
 	}
 	var version string
 	for _, line := range strings.Split(out.String(), "\n") {
-		if strings.HasPrefix(line, "bad\tbad.flow:") {
-			_, v, _ := strings.Cut(line, " (version ")
-			version = strings.TrimSuffix(v, ")")
-		} else if strings.Contains(line, " (version ") {
+		if line == "" {
+			continue
+		}
+		fields := strings.Split(line, "\t")
+		if len(fields) != 3 {
+			t.Fatalf("invalid nodes row: %q", line)
+		}
+		if fields[0] == "bad" && strings.HasPrefix(fields[1], "bad.flow:") {
+			version = fields[2]
+		} else if fields[2] != "" {
 			t.Fatalf("unexpected repair version: %s", line)
 		}
 	}

@@ -324,6 +324,10 @@ func TestRunMissingEvictsSummary(t *testing.T) {
 	if len(list()) != len(lookups)+1 {
 		t.Fatal("missing startup summaries")
 	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	events, done := startWatcher(t, ctx, client)
+	expected := watchEvent(t, events)
 	for i, lookup := range lookups {
 		id := strings.TrimPrefix(lookup.op, "runs ")
 		if err := os.Remove(p.runFile(id)); err != nil {
@@ -334,10 +338,16 @@ func TestRunMissingEvictsSummary(t *testing.T) {
 		if !errors.As(err, &call) || call.Kind != "not_found" {
 			t.Fatalf("%s: %#v", lookup.op, err)
 		}
+		expected.Runs++
+		if got := watchEvent(t, events); got != expected {
+			t.Fatalf("%s eviction: got %+v, want %+v", lookup.op, got, expected)
+		}
 		if runs := list(); len(runs) != len(lookups)-i || slices.ContainsFunc(runs, func(r Record) bool { return r.ID == id }) {
 			t.Fatalf("%s left stale summaries: %+v", lookup.op, runs)
 		}
 	}
+	cancel()
+	<-done
 	request(t, client, "runs remove", []string{"keep"})
 	if runs := list(); len(runs) != 0 {
 		t.Fatalf("remaining runs: %+v", runs)
@@ -515,6 +525,42 @@ func TestCallError(t *testing.T) {
 	for _, err := range []error{issue, Problems{issue}} {
 		if got := errorReply(fmt.Errorf("wrapped: %w", err)); !slices.Equal(got.Problems, []Problem{issue}) {
 			t.Fatalf("wrapped issue: %+v", got)
+		}
+	}
+}
+
+func TestRemoveRunsWatchBatch(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		p := project(t, nil)
+		b := &backend{runs: map[string]Record{}, watcher: newProjectWatcher(t.Context(), p.dir, nil)}
+		ids := []string{"one", "two", "three"}
+		for _, id := range ids {
+			r := Record{ID: id, State: "done"}
+			if err := p.save(&r, false); err != nil {
+				t.Fatal(err)
+			}
+			b.runs[id] = r
+		}
+		ch, base, _ := b.watcher.subscribe()
+		var err error
+		if partial {
+			// Simulate a file disappearing after the preflight.
+			if err := os.Remove(p.runFile("two")); err != nil {
+				t.Fatal(err)
+			}
+			err = b.unlinkRuns(p, ids)
+		} else {
+			err = b.removeRuns(p, ids)
+		}
+		b.watcher.unsubscribe(ch)
+		if (err != nil) != partial || partial && !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("partial %v: %v", partial, err)
+		}
+		if got := watchEvent(t, ch); got.Runs != base.Runs+1 {
+			t.Fatalf("partial %v: expected one notification, got %+v", partial, got)
+		}
+		if _, remains := b.runs["three"]; remains != partial {
+			t.Fatalf("partial %v: remaining runs %+v", partial, b.runs)
 		}
 	}
 }

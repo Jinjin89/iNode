@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { Field, Messages, owner, useCheckDelay, useProposal, useReply, useShortcuts } from './Canvas';
+import { Field, Messages, useCheckDelay, useProposal } from './Canvas';
+import { owner, useReply, useShortcuts } from './ui';
 import { call, op } from './client';
 import { brief, content, emptyReport, escapeStepLiterals, groupTriggers, inputs, nodeName, problems, set, shortRunTime } from './model';
 import { Duration } from './Value';
@@ -12,14 +13,36 @@ export function triggerDraft(node = '', values = {}) {
 export const hasTriggerDraft = (draft, drafts = {}) => !!draft.doc?.trim() || Object.keys(drafts).length > 0
   || Object.values(draft.steps).some(step => step.use || Object.keys(step.in || {}).length);
 
-export function When({ catalog, onSave, perform, pending = [], ask, fail, showRun, showRuns, showSecrets, revision = '', preset, onPresetApplied,
-  draft: savedDraft, setDraft, drafts, onDraftChange, clearDrafts, onAdded, composerOpen, setComposerOpen }) {
-  const [rows, setRows] = useState([]);
+// App owns this state so removal can finish while When is closed or has remounted.
+export function useTriggerMutations() {
+  const [version, setVersion] = useState(0);
+  const generation = useRef(0), removedAt = useRef(new Map());
+  const refresh = removed => {
+    const next = ++generation.current;
+    if (removed !== undefined) removedAt.current.set(removed, next);
+    setVersion(next);
+  };
+  return { version, removedAt: removedAt.current, refresh };
+}
+
+let editSession = 0;
+
+export function When({ catalog, mutations, onSave, perform, pending = [], ask, fail, showRun, showRuns, showSecrets, revision = '', runsRevision, preset, onPresetApplied,
+  draft: savedDraft, setDraft, editing: savedEditing, setEditing, drafts, onDraftChange, clearDrafts, onFinished, composerOpen, setComposerOpen }) {
+  const [list, setList] = useState({ rows: [], version: -1 });
+  const localMutations = useTriggerMutations();
+  const { version, removedAt, refresh } = mutations ?? localMutations;
+  const rows = removedAt.size ? list.rows.filter(row => !removedAt.has(row.name)) : list.rows;
   const [localDraft, setLocalDraft] = useState(triggerDraft);
+  const [localEditing, setLocalEditing] = useState(null);
+  const editing = savedEditing === undefined ? localEditing : savedEditing, setTarget = setEditing || setLocalEditing;
+  const liveRow = editing && rows.find(row => row.name === editing.name);
   const [localOpen, setLocalOpen] = useState(null);
   const draft = savedDraft ?? localDraft, edit = setDraft || setLocalDraft;
   const open = composerOpen === undefined ? localOpen : composerOpen, setOpen = setComposerOpen || setLocalOpen;
   const [formKey, setFormKey] = useState(0);
+  const latestSession = useRef(null);
+  latestSession.current = editing?.session;
   const latestDraft = useRef(draft);
   latestDraft.current = draft;
   const lastPreset = useRef(null), triggerKindRef = useRef(null), opener = useRef(null);
@@ -28,14 +51,29 @@ export function When({ catalog, onSave, perform, pending = [], ask, fail, showRu
   const [notice, propose, , cancel] = useProposal(draft, edit, '(inline)', revision, drafts, undefined, setChecked);
   const [submitted, submit] = useState(null);
   const hasInvalidDrafts = Object.values(drafts || {}).some(entry => entry?.error || entry?.detached);
-  const adding = pending.includes('trigger add');
-  const close = () => {
+  const saving = pending.includes('trigger save'), adding = pending.includes('trigger add');
+  const busy = adding || saving;
+  const removing = !!editing && pending.includes('trigger remove:' + editing.name);
+  const workingOn = name => pending.includes('trigger:' + name) || pending.includes('trigger remove:' + name);
+  const key = content(draft), report = checked.report;
+  const dirty = editing ? key !== editing.original || Object.keys(drafts || {}).length > 0 : hasTriggerDraft(draft, drafts);
+  const close = (discard = !!editing) => {
+    if (discard) {
+      setTarget(null);
+      clearDrafts?.();
+      edit(triggerDraft());
+    }
     cancel();
     submit(null);
     setOpen(false);
     opener.current?.focus();
   };
-  const load = next => {
+  const cancelForm = () => {
+    if (editing && dirty) ask('Discard trigger changes?', 'Your edits to “' + editing.name + '” will be lost.', 'Discard changes', close);
+    else close();
+  };
+  const load = (next, row) => {
+    setTarget(row ? { name: row.name, version: row.version, original: content(next), session: ++editSession } : null);
     cancel();
     submit(null);
     clearDrafts?.();
@@ -47,7 +85,7 @@ export function When({ catalog, onSave, perform, pending = [], ask, fail, showRu
   useShortcuts({ close: (event, typed) => {
     if (!open) return false;
     if (typed) { event.target.blur(); return; }
-    close();
+    cancelForm();
   } }, event => !event.isComposing && !owner());
   useEffect(() => {
     if (open) triggerKindRef.current?.focus();
@@ -59,12 +97,13 @@ export function When({ catalog, onSave, perform, pending = [], ask, fail, showRu
     load(triggerDraft(preset.node, escapeStepLiterals(preset.inputs, nodeInputs)));
     onPresetApplied?.();
   }, [preset, onPresetApplied, catalog]);
-  const chooseRow = row => {
-    const duplicate = () => load(structuredClone(row.workflow));
-    if (!hasTriggerDraft(draft, drafts)) return duplicate();
-    ask('Replace trigger draft?', 'Duplicating “' + row.name + '” replaces your current draft. Saving adds a new trigger.', 'Duplicate', duplicate);
+  const chooseRow = (row, update = false) => {
+    if (removedAt.has(row.name) || workingOn(row.name) || update && (row.state !== 'off' || !row.version)) return;
+    const choose = () => load(structuredClone(row.workflow), update && row);
+    if (!dirty) return choose();
+    ask('Replace trigger draft?', (update ? 'Editing' : 'Duplicating') + ' “' + row.name + '” replaces your current draft.',
+      update ? 'Edit' : 'Duplicate', choose);
   };
-  const key = content(draft), report = checked.report;
   const matches = checked.document === key && checked.revision === revision;
   const fresh = matches && checked.failedAttempt === undefined;
   const failed = matches && checked.failedAttempt === checkAttempt;
@@ -79,35 +118,60 @@ export function When({ catalog, onSave, perform, pending = [], ask, fail, showRu
   const [waiting, flushCheck] = useCheckDelay(key, revision, !open || fresh || !!submitted);
   const needsCheck = open && !fresh && !failed && !waiting;
   useReply(needsCheck && op.check, [draft], receive, checkFailed);
-  const [version, refresh] = useState(0);
   const receiveRows = useCallback(rows => {
-    setRows(rows);
-    setOpen(previous => previous ?? !rows.length);
-  }, [setOpen, revision, version]);
-  useReply(op['trigger list'], [], receiveRows, fail, 1000);
+    // Only a read started after deletion can show a newly created trigger of the same name.
+    for (const [name, removed] of removedAt) if (version >= removed) removedAt.delete(name);
+    setList(previous => version < previous.version ? previous : { rows, version });
+    const empty = !rows.some(row => !removedAt.has(row.name));
+    setOpen(previous => previous ?? empty);
+  }, [setOpen, revision, runsRevision, version, removedAt]);
+  useReply(op['trigger list'], [], receiveRows, fail, true);
+  const finish = (removed = false) => {
+    if (onFinished) {
+      if (onFinished(draft, removed)) { opener.current?.focus(); return true; }
+    } else if (latestSession.current === editing?.session && (removed || draft === latestDraft.current)) {
+      close(true);
+      return true;
+    }
+    return false;
+  };
   const change = (operation, name) => perform(async () => {
     for await (const _ of call(operation, name)) {}
-    if (operation === op['trigger add']) {
-      if (onAdded) {
-        if (onAdded(name)) opener.current?.focus();
-      } else if (name === latestDraft.current) {
-        setLocalDraft(triggerDraft());
-        close();
-      }
+    if (operation === op['trigger remove']) {
+      refresh(name);
+      if (editing?.name === name && latestSession.current === editing.session) finish(true);
     }
-    refresh(previous => previous + 1);
-  }, operation === op['trigger add'] ? 'trigger add' : 'trigger:' + name);
+  }, (operation === op['trigger remove'] ? 'trigger remove:' : 'trigger:') + name);
+  const save = () => perform(async () => {
+    const args = editing ? [op['trigger save'], editing.name, editing.version, draft] : [op['trigger add'], draft];
+    let saved;
+    try {
+      for await (saved of call(...args)) {}
+    } catch (error) {
+      if (error.kind === 'conflict') refresh();
+      throw error;
+    }
+    refresh();
+    if (!finish() && editing && saved?.version) {
+      // The same editor can have newer input while its previous save is in flight.
+      setTarget(current => current?.session === editing.session
+        ? { ...current, version: saved.version, original: content(saved.workflow) } : current);
+    }
+  }, editing ? 'trigger save' : 'trigger add');
+  const turnOff = liveRow?.state === 'on';
   useEffect(() => {
     if (!submitted) return;
-    if (!open || hasInvalidDrafts || submitted.key !== key) { submit(null); return; }
+    if (!open || busy || removing || turnOff || hasInvalidDrafts || submitted.key !== key) { submit(null); return; }
     if (!fresh) return;
     submit(null);
-    if (!report.problems.length && submitted.form.checkValidity()) change(op['trigger add'], draft);
-  }, [submitted, key, checked, revision, open, hasInvalidDrafts]);
+    if (!report.problems.length && submitted.form.checkValidity()) save();
+  }, [submitted, key, checked, revision, open, hasInvalidDrafts, turnOff, busy, removing]);
   const event = catalog.find(node => node.name === draft.steps.event.use);
   const outputs = Object.keys(event?.outputs || {});
   const choosing = !draft.steps.event.use || !draft.steps.run.use;
-  const reason = hasInvalidDrafts ? 'Finish or discard invalid draft edits before adding this trigger.'
+  const label = editing ? 'Save trigger' : 'Add trigger';
+  const reason = hasInvalidDrafts ? 'Finish or discard invalid draft edits before ' + (editing ? 'saving' : 'adding') + ' this trigger.'
+    : turnOff ? 'Turn off to edit'
     : choosing ? 'Choose when and what to run' : fresh && report.problems.length ? 'Fix the marked inputs' : '';
   const runLink = run => {
     if (!run) return '—';
@@ -121,8 +185,11 @@ export function When({ catalog, onSave, perform, pending = [], ask, fail, showRu
     const args = Object.entries(step.in || {}).map(([name, value]) => name + ': ' + brief(value, ports[name], true));
     return nodeName(step.use) + (args.length ? ' (' + args.join(', ') + ')' : '');
   };
+  const waitingEvents = row => row?.waiting > 0 && <span className="waiting-pill">{row.waiting} waiting {row.waiting === 1 ? 'event' : 'events'}
+    <button type="button" className="quiet" disabled={workingOn(row.name)}
+      onClick={() => ask('Clear waiting events?', 'Delete all waiting events for trigger “' + row.name + '”? Its current run will continue.', 'Clear waiting', () => change(op['trigger clear'], row.name))}>Clear</button></span>;
   const triggerCard = row => {
-    const working = pending.includes('trigger:' + row.name);
+    const working = workingOn(row.name);
     const { event, run } = row.workflow?.steps || {};
     const complete = event?.use && run?.use;
     const title = row.workflow?.doc?.trim() || (complete ? 'When ' + nodeName(event.use) + ' → Run ' + nodeName(run.use) : 'Invalid trigger');
@@ -136,8 +203,7 @@ export function When({ catalog, onSave, perform, pending = [], ask, fail, showRu
         {row.current && <button type="button" className="quiet run-link" title={row.current.id} onClick={() => showRun(row.current.id)}>
           <span className={'state ' + row.current.state}>{row.current.state} <Duration record={row.current} /></span>
         </button>}
-        {row.waiting > 0 && <span className="waiting-pill">{row.waiting} waiting <button type="button" className="quiet" disabled={working}
-          onClick={() => ask('Clear waiting events?', 'Delete all waiting events for trigger “' + row.name + '”? Its current run will continue.', 'Clear waiting', () => change(op['trigger clear'], row.name))}>Clear</button></span>}
+        {waitingEvents(row)}
       </header>
       {complete && <p className="trigger-sentence">When {instruction(event)} → Run {instruction(run)}</p>}
       {row.error && <p className="problem">{row.error}</p>}
@@ -146,7 +212,10 @@ export function When({ catalog, onSave, perform, pending = [], ask, fail, showRu
         {row.last_failure && <span>Last failure: {runLink(row.last_failure)}</span>}
         <button type="button" className="quiet" onClick={() => showRuns(row.name)}>View runs</button>
         <div className="row-actions">
-          {complete && <button type="button" className="quiet" disabled={working || adding} onClick={() => chooseRow(row)}>Duplicate</button>}
+          {complete && row.version && <button type="button" className="quiet" disabled={working || busy || row.state !== 'off'}
+            title={row.state === 'on' ? 'Turn off to edit' : undefined} aria-label={row.state === 'on' ? 'Edit (turn off to edit)' : undefined}
+            onClick={() => chooseRow(row, true)}>Edit</button>}
+          {complete && <button type="button" className="quiet" disabled={working || busy} onClick={() => chooseRow(row)}>Duplicate</button>}
           <button type="button" className="quiet danger-text" disabled={working} onClick={() => ask('Remove trigger?', 'Remove trigger “' + row.name + '” and its waiting events? Its current run will continue.', 'Remove trigger', () => change(op['trigger remove'], row.name))}>Remove</button>
         </div>
       </footer>
@@ -155,21 +224,22 @@ export function When({ catalog, onSave, perform, pending = [], ask, fail, showRu
   return <section className="when">
     <header className="page-head">
       <div><h1>When</h1><p className="page-subtitle">Start workflows automatically when an event arrives.</p></div>
-      <button type="button" className="primary" ref={opener} aria-expanded={!!open} onClick={open ? close : () => setOpen(true)}>{open ? 'Close' : '+ New trigger'}</button>
+      <button type="button" className="primary" ref={opener} aria-expanded={!!open} onClick={open ? cancelForm : () => setOpen(true)}>{open ? 'Close' : '+ New trigger'}</button>
     </header>
-    {!open && !rows.length && <div className="empty-state">No triggers yet. <button type="button" onClick={() => setOpen(true)}>+ New trigger</button></div>}
-    {open && <form className="trigger-composer" onBlur={event => { if (waiting && !event.currentTarget.contains(event.target)) flushCheck(); }}
+    {!open && list.version === version && !rows.length && <div className="empty-state">No triggers yet. <button type="button" onClick={() => setOpen(true)}>+ New trigger</button></div>}
+    {open && <form className="trigger-composer" aria-busy={removing} onBlur={event => { if (waiting && !event.currentTarget.contains(event.target)) flushCheck(); }}
       onInputCapture={() => { submit(null); cancel(); }} onSubmit={event => {
       event.preventDefault();
-      if (hasInvalidDrafts) return;
+      if (removing || hasInvalidDrafts) return;
       flushSync(() => document.activeElement?.blur());
       if (failed) setCheckAttempt(attempt => attempt + 1);
       submit({ key: content(latestDraft.current), form: event.currentTarget });
     }}>
-      <label>Note<input className="trigger-note-input" aria-label="Trigger note" placeholder="Optional note (e.g. Morning expense digest)…"
+      {editing && <header className="row"><strong>Editing {editing.name}</strong>{waitingEvents(liveRow)}</header>}
+      <label>Note<input className="trigger-note-input" aria-label="Trigger note" disabled={removing} placeholder="Optional note (e.g. Morning expense digest)…"
         value={draft.doc || ''} onBlur={() => flushCheck()} onChange={event => edit(set(draft, ['doc'], event.target.value || undefined))} /></label>
       {notice && <p className="notice problem" role="alert">{notice.message}</p>}
-      <div className="trigger-steps" key={formKey}>
+      <fieldset className="trigger-steps" key={formKey} disabled={removing} inert={removing || undefined}>
         {['event', 'run'].map(key => {
           const step = draft.steps[key];
           const node = catalog.find(node => node.name === step.use);
@@ -203,13 +273,13 @@ export function When({ catalog, onSave, perform, pending = [], ask, fail, showRu
             })}</>}
           </section>;
         })}
-      </div>
+      </fieldset>
       <footer className="row">
-        {hasInvalidDrafts ? <p className="notice problem" role="alert">{reason} <button type="button" className="quiet" onClick={() => {
+        {hasInvalidDrafts ? <p className="notice problem" role="alert">{reason} <button type="button" className="quiet" disabled={removing} onClick={() => {
           submit(null); cancel(); clearDrafts();
         }}>Discard draft edits</button></p> : reason && <p>{reason}</p>}
-        <button type="button" className="quiet" onClick={close}>Cancel</button>
-        <button className="primary" disabled={adding || !!reason || notice?.checking} title={reason || 'Add trigger'} type="submit">{adding ? 'Adding…' : 'Add trigger'}</button>
+        <button type="button" className="quiet" onClick={cancelForm}>Cancel</button>
+        <button className="primary" disabled={removing || busy || !!reason || notice?.checking} title={reason || label} type="submit">{saving ? 'Saving…' : adding ? 'Adding…' : label}</button>
       </footer>
     </form>}
     {groupTriggers(rows).map(group => <details className="list-group" key={group.key} open>

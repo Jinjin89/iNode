@@ -23,8 +23,10 @@ import (
 )
 
 const fitsUsage = "fits <node or workflow> <port or path> [--all] [--json]"
-const triggerAddUsage = "trigger add [--doc <text>] <kind> key=value ... run=<node> key=value ..."
-const usage = "usage: inode run [--to <step>] <node> key=value ... | extract <workflow> --steps s1,s2 [--inputs step.port,...] [--outputs step.port,...] [--save <name>] | nodes | show <node> | " + fitsUsage + " | check <workflow or JSON> | save <workflow> <version> <JSON> | runs [--node <name>] [--trigger <name>] [--state <state>] | runs show|stop|follow|again <id> | runs remove <id>... | runs from <id> <step> [--start] | " + triggerAddUsage + " | trigger list/on/off/remove/clear [name] | secret create <name> | secret set <name> (prompt or stdin; one trailing line ending removed) | secret list | secret remove <name> | search [query] | watch | add <plugin source or its answers as JSON> | remove <plugin> | plugins [inspect <plugin source>] | start | stop | help | skill (the guide for AI agents) | version"
+const triggerArgs = "[--doc <text>] <kind> key=value ... run=<node> key=value ..."
+const triggerAddUsage = "trigger add " + triggerArgs
+const triggerSaveUsage = "trigger save <name> <version> " + triggerArgs + " (or a JSON workflow)"
+const usage = "usage: inode run [--to <step>] <node> key=value ... | extract <workflow> --steps s1,s2 [--inputs step.port,...] [--outputs step.port,...] [--save <name>] | nodes | show <node> | " + fitsUsage + " | check <workflow or JSON> | save <workflow> <version> <JSON> | workflow remove <name> <version> | runs [--node <name>] [--trigger <name>] [--state <state>] | runs show|stop|follow|again <id> | runs remove <id>... | runs from <id> <step> [--start] | " + triggerAddUsage + " | " + triggerSaveUsage + " | trigger list/on/off/remove/clear [name] | secret create <name> | secret set <name> (prompt or stdin; one trailing line ending removed) | secret list | secret remove <name> | search [query] | watch | add <plugin source or its answers as JSON> | remove <plugin> | plugins [inspect <plugin source>] | start | stop | help | skill (the guide for AI agents) | version"
 
 var (
 	stdinReader     io.Reader
@@ -76,10 +78,17 @@ func command(ctx context.Context, args []string, out, diagnostic io.Writer) erro
 	if operation == "start" && len(rest) == 0 {
 		exists = true
 	}
-	commands := map[string]func(context.Context, *inode.Client, []string, io.Writer, io.Writer) error{"run": run, "extract": extract, "fits": fits, "trigger add": addTrigger}
+	commands := map[string]func(context.Context, *inode.Client, []string, io.Writer, io.Writer) error{"run": run, "extract": extract, "fits": fits}
 	var arguments []any
 	var filters map[string]string
+	var triggerDraft []string
 	switch operation {
+	case "trigger save", "trigger add":
+		if len(rest) < n {
+			return fmt.Errorf("%s", usage)
+		}
+		triggerDraft, rest = rest[n-1:], rest[:n-1]
+		n--
 	case "runs remove":
 		if len(rest) == 0 {
 			return fmt.Errorf("usage: inode runs remove <id>...")
@@ -108,7 +117,7 @@ func command(ctx context.Context, args []string, out, diagnostic io.Writer) erro
 	}
 	for _, value := range rest {
 		var arg any = value
-		if !readsSecret && commands[operation] == nil && operation != "search" && (strings.HasPrefix(value, "{") || strings.HasPrefix(value, "[")) {
+		if !readsSecret && triggerDraft == nil && operation != "workflow remove" && commands[operation] == nil && operation != "search" && (strings.HasPrefix(value, "{") || strings.HasPrefix(value, "[")) {
 			if err := json.Unmarshal([]byte(value), &arg); err != nil {
 				return err
 			}
@@ -177,6 +186,13 @@ func command(ctx context.Context, args []string, out, diagnostic io.Writer) erro
 	if command := commands[operation]; command != nil {
 		return command(ctx, client, rest, out, diagnostic)
 	}
+	if triggerDraft != nil {
+		flow, err := parseTrigger(ctx, client, operation, triggerDraft)
+		if err != nil {
+			return err
+		}
+		arguments = append(arguments, flow)
+	}
 	if readsSecret {
 		var value []byte
 		fd := int(os.Stdin.Fd())
@@ -208,19 +224,16 @@ func command(ctx context.Context, args []string, out, diagnostic io.Writer) erro
 	}
 	err = client.Call(ctx, operation, arguments, func(data json.RawMessage) error {
 		columns := map[string][]func(any) any{
-			"nodes": {cleanField("name"), func(row any) any {
+			"nodes": {field("name"), func(row any) any {
 				if problem := cleanField("problem")(row); problem != "" {
-					if version := cleanField("version")(row); version != "" {
-						return fmt.Sprintf("%s (version %s)", problem, version)
-					}
 					return problem
 				}
 				return cleanField("doc")(row)
-			}},
+			}, field("version")},
 			"runs":         {field("id"), runNode, field("state"), startedBy},
 			"plugins":      {cleanField("name"), cleanField("version"), field("state"), cleanField("source"), cleanField("error")},
 			"search":       {cleanField("name"), cleanField("origin"), searchInstalled, cleanField("source"), cleanField("doc")},
-			"trigger list": {field("name"), triggerInstruction, field("state"), runField("current"), field("waiting"), runField("last"), runField("last_failure"), field("error")},
+			"trigger list": {field("name"), triggerInstruction, field("state"), runField("current"), field("waiting"), runField("last"), runField("last_failure"), field("error"), field("version")},
 			"secret list":  {func(row any) any { return row }},
 		}[operation]
 		if len(columns) > 0 {
@@ -239,10 +252,13 @@ func command(ctx context.Context, args []string, out, diagnostic io.Writer) erro
 				for i, column := range columns {
 					if value := column(row); value != nil {
 						values[i] = fmt.Sprint(value)
-						if operation == "runs" {
+						if operation == "runs" || operation == "trigger list" {
 							values[i] = inode.SanitizeTerminal(values[i])
 						}
 					}
+				}
+				if operation == "nodes" {
+					formatNodeRow(values)
 				}
 				if _, err := fmt.Fprintln(out, strings.Join(values, "\t")); err != nil {
 					return err
@@ -509,6 +525,22 @@ func formatCommand(value any) string {
 	return fmt.Sprint(value)
 }
 
+func formatNodeRow(row []string) {
+	name := row[0]
+	row[0] = inode.SanitizeTerminal(name)
+	if row[2] == "" {
+		return
+	}
+	// An escaped name can identify a different file with the same version.
+	if row[0] != name {
+		row[0], row[2] = "", ""
+		row[1] += fmt.Sprintf(" (filename %q)", name+".flow")
+	} else if strings.HasSuffix(name, ".flow") {
+		// Commands strip one .flow suffix, so preserve it when it belongs to the name.
+		row[0] += ".flow"
+	}
+}
+
 func runNode(row any) any {
 	node := field("node")(row)
 	if node == "" && field("state")(row) == "corrupt" {
@@ -566,7 +598,7 @@ func triggerInstruction(row any) any {
 	if doc, _ := flow["doc"].(string); strings.TrimSpace(doc) != "" {
 		instruction += " · " + strings.TrimSpace(doc)
 	}
-	return inode.SanitizeTerminal(instruction)
+	return instruction
 }
 
 func lookupPorts(ctx context.Context, client *inode.Client, name string, partial bool) (map[string]any, error) {
@@ -943,12 +975,18 @@ func extract(ctx context.Context, client *inode.Client, args []string, out, _ io
 	}{Saved: saved, Extracted: extractedObj})
 }
 
-func addTrigger(ctx context.Context, client *inode.Client, args []string, out, _ io.Writer) error {
+func parseTrigger(ctx context.Context, client *inode.Client, operation string, args []string) (any, error) {
+	if len(args) == 1 && strings.HasPrefix(strings.TrimSpace(args[0]), "{") {
+		if !json.Valid([]byte(args[0])) {
+			return nil, fmt.Errorf("%s needs a valid workflow JSON object", operation)
+		}
+		return json.RawMessage(args[0]), nil
+	}
 	var doc string
 	if len(args) > 0 {
 		if args[0] == "--doc" {
 			if len(args) < 2 {
-				return fmt.Errorf("--doc needs text")
+				return nil, fmt.Errorf("--doc needs text")
 			}
 			doc, args = args[1], args[2:]
 		} else if text, ok := strings.CutPrefix(args[0], "--doc="); ok {
@@ -957,22 +995,24 @@ func addTrigger(ctx context.Context, client *inode.Client, args []string, out, _
 	}
 	i := slices.IndexFunc(args, func(arg string) bool { return strings.HasPrefix(arg, "run=") })
 	if i < 1 {
-		return fmt.Errorf("use %s", triggerAddUsage)
+		if operation == "trigger save" {
+			return nil, fmt.Errorf("use %s", triggerSaveUsage)
+		}
+		return nil, fmt.Errorf("use %s", triggerAddUsage)
 	}
 	settings, err := readInputs(ctx, client, args[0], args[1:i])
 	if err != nil {
-		return err
+		return nil, err
 	}
 	name := strings.TrimPrefix(args[i], "run=")
 	inputs, err := readInputs(ctx, client, name, args[i+1:])
 	if err != nil {
-		return err
+		return nil, err
 	}
-	flow := inode.Workflow{Doc: strings.TrimSpace(doc), Steps: map[string]inode.Step{
+	return inode.Workflow{Doc: strings.TrimSpace(doc), Steps: map[string]inode.Step{
 		"event": {Use: inode.Definition{Name: args[0]}, In: settings},
 		"run":   {Use: inode.Definition{Name: name}, In: inputs, After: []string{"event"}},
-	}}
-	return client.Call(ctx, "trigger add", []any{flow}, func(data json.RawMessage) error { return json.NewEncoder(out).Encode(data) })
+	}}, nil
 }
 
 func run(ctx context.Context, client *inode.Client, args []string, out, diagnostic io.Writer) error {

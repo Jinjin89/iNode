@@ -151,16 +151,16 @@ A **plugin** is a set of nodes named `<plugin>.<node>`. It is trusted code runni
 | An MCP server command, such as `npx -y @modelcontextprotocol/server-filesystem ~/notes` | One node per tool, returning `{text, response, files}`. |
 | A plugin folder, git URL or built-in starter (`starter:openai`) | Its `*.flow` workflows and `nodes/*.node` nodes. |
 
-`inode add <source>` asks for confirmation on a terminal and refuses without reading stdin otherwise. For automation, pass one single-quoted JSON object. For adapters, start with `preparation.input` from inspection and fill in the fields listed in `preparation.editable`. Inspect the final object and show the user before adding it.
+`inode add <source>` requires terminal confirmation. For automation, pass one single-quoted JSON object. For adapters, fill the `preparation.editable` fields in `preparation.input`. Run `inode plugins inspect` on the final answers and show the user. Copy the returned `revision` into the `inode add` object to pin the approved source.
 
 ```sh
 inode plugins inspect api.json
 inode plugins inspect '{"kind": "openapi", "source": "api.json", "name": "pets", "base": "https://api.example.com/v1", "env": {"key": "pets_key"}}'
-inode add '{"kind": "openapi", "source": "api.json", "name": "pets", "base": "https://api.example.com/v1", "env": {"key": "pets_key"}}'
-inode add '{"kind": "command", "source": "npx -y some-mcp-server", "name": "notes"}'
+inode add '{"kind": "openapi", "source": "api.json", "name": "pets", "base": "https://api.example.com/v1", "env": {"key": "pets_key"}, "revision": "<inspected revision>"}'
+inode add '{"kind": "command", "source": "npx -y some-mcp-server", "name": "notes", "revision": "<inspected revision>"}'
 inode search           # list local plugins and offline starters such as starter:openai
-inode add '{"source": "starter:openai", "kind": "plugin"}'
-inode add '{"source": "tools", "kind": "plugin"}'
+inode plugins inspect starter:openai
+inode add '{"source": "starter:openai", "kind": "plugin", "revision": "<inspected revision>"}'
 inode plugins          # name, version, state, source, and the reason when not running
 ```
 
@@ -186,12 +186,14 @@ setup: python3 setup.py      # optional, run once in the installed folder
 | `inode run [--to <step>] <node> k=v …` | the outputs as JSON | `run <id>: <state>` on stderr; a failure exits 1 with the failed step and message |
 | `inode extract <workflow> --steps …` | `ExtractResult` JSON (or `{saved, extracted}` with `--save`) | errors exit 1 |
 | `inode check <workflow>` | JSON; `problems` is empty, `unchecked` lists connections only verified while running | problems exit 1, one line each naming step, input and fix |
-| `inode show <node>` | JSON description; a workflow also carries its definition | |
+| `inode nodes` | tab-separated name, description or diagnostic, and version | use columns 1 and 3 for `inode save` or `inode workflow remove`. A versioned name ending in `.flow` appears as the full filename, such as `x.flow.flow`. |
+| `inode show <node>` | JSON description, including the definition and `version` for a root workflow | |
+| `inode workflow remove <name> <version>` | silent on removal of an unreferenced root `.flow` | fails on stale versions or if references cannot be ruled out |
 | `inode fits <node or workflow> <port or path> [--all] [--json]` | ranked tab-separated name, status, detail and description. `--all` includes incompatible nodes and reasons. `--json` returns the full result. | with no matches, the default table is empty and stderr suggests what to try |
-| `inode runs [--node …] [--trigger …] [--state …]`, `inode runs remove <id>...` | One line per matching run, newest first (id, node, state, what started it). Filters match exactly. Removal is silent on success. | only finished runs can be removed |
+| `inode runs [--node …] [--trigger …] [--state …]`, `inode runs remove <id>...` | Exact matches, newest first (id, node, state, what started it). Removing finished or corrupt records is silent. | active and queued runs are protected |
 | `inode runs show <id>` | JSON record: `state`, `inputs`, `outputs`, `error`, and `steps` | |
 | `inode search [query]` | tab-separated `name`, `origin`, `installed`, `source`, `doc` | |
-| `inode watch` | an initial baseline `{revision}` JSON line, then a new line on each project change | |
+| `inode watch` | `{revision, runs}` JSON lines at startup and on changes to the project revision or run/trigger counter | |
 
 - In a record each step has `state` (`waiting`, `running`, `done`, `failed`, `interrupted`), `inputs` (what it received), `outputs`, `error`, and its own `steps` for the calls a box made. The failed step is the one to fix; steps left `waiting` never started.
 - `key=value` values for `text`, `secret` and `file` inputs (a path) are taken as typed; any other input is YAML, so quote lists, objects and boxes for the shell: `'paths=[a.txt, b.txt]'`, `'do={use: text.join, in: {separator: "+"}}'`.
@@ -204,10 +206,10 @@ setup: python3 setup.py      # optional, run once in the installed folder
 ```sh
 inode trigger add folder.new_file path=inbox run=count_file path==event.path
 inode trigger on folder.new_file-1
-inode trigger list        # state, current run, waiting events, last run, last failure
+inode trigger list        # state, current run, waiting events, last run, last failure, error, version
 ```
 
-A trigger starts **off**. `inode trigger off|clear|remove <name>` switch it off, drop its waiting events, delete it. After editing a trigger's file, `inode trigger on <name>` applies it, also when it is already on. Runs of one trigger never overlap, and a failed run does not stop it. Triggers fire only while the backend runs: `inode stop` stops them all.
+A trigger starts **off**. Before editing, run `inode trigger off <name>`. Use `inode trigger save <name> <version> …` with the version from the last column of `inode trigger list` and the same arguments as `add`. It checks the version, keeps waiting events and prints the updated trigger as JSON. `inode trigger on <name>` also reloads hand edits. `clear` drops waiting events and `remove` deletes the trigger. Runs of one trigger never overlap. A failed run leaves it on. Triggers fire only while the backend runs.
 
 ## Acting for the user
 

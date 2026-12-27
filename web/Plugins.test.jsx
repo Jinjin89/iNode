@@ -4,17 +4,16 @@ import { beforeEach, expect, it, vi } from 'vitest';
 
 const mockState = { rows: [], search: [], reply: null, inspect: null, activeDraft: null, nodesCalls: 0 };
 
-vi.mock('./Canvas', () => ({
+vi.mock('./Canvas', () => ({ Field: ({ value }) => <span data-secret="">{value}</span> }));
+vi.mock('./ui', () => ({
   owner: () => mockState.dialog,
   useShortcuts: (keys, own) => { mockState.keys = keys; mockState.own = own; },
   Dialog: ({ children }) => <div data-dialog="">{children}</div>,
-  Field: ({ value }) => <span data-secret="">{value}</span>,
+  useSecretNames: () => mockState.list(),
+  addSecretName: name => mockState.list.mockReturnValue([name]),
+  removeSecretName: () => mockState.list.mockReturnValue([]),
   useReply: (operation, _args, receive) => {
-    if (operation === 'secret list' && receive !== mockState.receiveNames) {
-      mockState.receiveNames = receive;
-      receive(mockState.list());
-    }
-    if (operation === 'plugins' && mockState.rows.length) receive(mockState.rows);
+    if (operation === 'plugins') { mockState.receivePlugins = receive; if (mockState.rows.length) receive(mockState.rows); }
     if (operation === 'search' && mockState.search.length) receive(mockState.search);
     if (operation === 'plugins inspect' && mockState.reply) receive(mockState.reply);
   },
@@ -27,10 +26,7 @@ vi.mock('./client', () => ({
       yield null;
       mockState.store(operation, ...args);
     }
-    if (operation === 'plugins') {
-      if (mockState.reloadError) throw mockState.reloadError;
-      yield mockState.rows;
-    }
+    if (operation === 'plugins') mockState.pluginReads++;
     if (operation === 'nodes') mockState.nodesCalls++;
     if (operation === 'plugins inspect' && mockState.inspect) yield mockState.inspect(...args);
     if (operation === 'add') { mockState.add(...args); yield 'installed'; }
@@ -87,9 +83,8 @@ beforeEach(() => {
   mockState.effects = null;
   mockState.add = vi.fn();
   mockState.remove = vi.fn();
-  mockState.receiveNames = null;
   mockState.rows = [];
-  mockState.reloadError = null;
+  mockState.pluginReads = 0;
   mockState.search = [];
   mockState.reply = null;
   mockState.inspect = null;
@@ -99,6 +94,15 @@ beforeEach(() => {
   mockState.store = vi.fn();
   mockState.list = vi.fn(() => ['token']);
   mockState.nodesCalls = 0;
+});
+
+it('refreshes plugin status only on a new project revision or reconnect', () => {
+  renderPlugins({ revision: 'v1' });
+  const before = mockState.receivePlugins;
+  renderPlugins({ revision: 'v1' });
+  expect(mockState.receivePlugins).toBe(before);
+  renderPlugins({ revision: 'v1:1' });
+  expect(mockState.receivePlugins).not.toBe(before);
 });
 
 it('uses source labels supplied by the backend and reads naturally without adapters', () => {
@@ -332,23 +336,23 @@ it('routes catalog updates after plugin install through onCatalogChanged instead
   expect(mockState.nodesCalls).toBe(0);
 });
 
-it('refreshes plugin rows after removal', async () => {
-  const onRows = vi.fn(), onCatalogChanged = vi.fn();
+it('leaves plugin rows to the revision-driven reader after removal', async () => {
+  const onCatalogChanged = vi.fn();
   const perform = vi.fn(action => action());
-  const change = pluginChangeHandler({ perform, onCatalogChanged, onRows });
+  const change = pluginChangeHandler({ perform, onCatalogChanged });
   await change('remove', 'api');
   expect(perform).toHaveBeenCalledWith(expect.any(Function), 'plugin:api');
-  expect(onRows).toHaveBeenCalledWith([]);
+  expect(mockState.pluginReads).toBe(0);
   expect(onCatalogChanged).toHaveBeenCalledExactlyOnceWith(true);
 });
 
-it('retains the install log and refreshes the catalog even when reloading plugin rows fails', async () => {
-  mockState.reloadError = new Error('Cannot reload plugins');
+it('streams the install log and refreshes the catalog without a competing list read', async () => {
   let log = 'previous\n';
   const onCatalogChanged = vi.fn();
-  const change = pluginChangeHandler({ perform: action => action(), setLog: update => { log = update(log); }, onRows: vi.fn(), onCatalogChanged });
-  await expect(change('add', 'api', { name: 'api' })).rejects.toThrow('Cannot reload plugins');
+  const change = pluginChangeHandler({ perform: action => action(), setLog: update => { log = update(log); }, onCatalogChanged });
+  await change('add', 'api', { name: 'api' });
   expect(log).toBe('previous\ninstalled');
+  expect(mockState.pluginReads).toBe(0);
   expect(onCatalogChanged).toHaveBeenCalledExactlyOnceWith(true);
 });
 
@@ -479,7 +483,7 @@ function secretsScreen() {
   return { ask, perform, render, dialog };
 }
 
-it('offers the same dialog from both empty-state actions and refreshes the list on creation', () => {
+it('offers the same dialog from both empty-state actions and refreshes the list on creation', async () => {
   mockState.list.mockReturnValue([]);
   const { render, dialog } = secretsScreen();
   const html = renderToStaticMarkup(render());
@@ -490,12 +494,11 @@ it('offers the same dialog from both empty-state actions and refreshes the list 
   dialog().onClose();
   expect(dialog()).toBeUndefined();
   button(render(), '+ Store secret').onClick();
-  mockState.list.mockReturnValue(['token']);
-  const opened = dialog();
-  opened.onCreated('token');
+  const opened = dialog(), slots = mockState.slots;
+  mockState.slots = [];
+  await secretDialog(opened.existingNames).submit();
+  mockState.slots = slots;
   opened.onClose();
-  render();
-  expect(mockState.list).toHaveBeenCalledTimes(2);
   const stored = renderToStaticMarkup(render());
   expect(stored).toContain('<section class="list-group"><div class="group-heading"><span>Stored secrets</span><span class="group-count">1</span></div><ul class="list-card item-list">');
   expect(stored).toMatch(/token.*Replace….*Remove/);
@@ -524,7 +527,6 @@ it('confirms secret removal by name, disables busy actions and reloads names', a
   const busy = render({ pending: ['secret:token'] });
   expect(button(busy, 'Working…').disabled).toBe(true);
   expect(button(busy, 'Replace…').disabled).toBe(true);
-  mockState.list.mockReturnValue([]);
   await ask.mock.calls[0][3]();
   expect(perform).toHaveBeenCalledWith(expect.any(Function), 'secret:token');
   expect(mockState.remove).toHaveBeenCalledExactlyOnceWith('secret remove', 'token');

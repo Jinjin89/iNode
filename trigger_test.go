@@ -61,6 +61,181 @@ func waitTrigger(t *testing.T, client *Client, name string, ready func(Trigger) 
 	}
 }
 
+func TestTriggerSaveAfterFailedActivation(t *testing.T) {
+	p := project(t, map[string]string{"old": "outputs: {text: old}"})
+	client := runningBackend(t, p.dir)
+	name := addTestTrigger(t, client, triggerFlow("schedule.every", Values{"interval": 0}, "old", nil))
+	if err := client.Call(t.Context(), "trigger on", []any{name}, nil); err == nil || !strings.Contains(err.Error(), "positive interval") {
+		t.Fatalf("activation: %v", err)
+	}
+	row := waitTrigger(t, client, name, func(row Trigger) bool { return row.State == "off" })
+	if row.Error != "" {
+		t.Fatalf("never-enabled activation survived: %+v", row)
+	}
+	flow := triggerFlow("schedule.every", Values{"interval": 60}, "text.upper", Values{"text": "new"})
+	request(t, client, "trigger save", name, row.Version, flow)
+	request(t, client, "workflow remove", "old", p.nodes["old"].Version)
+	request(t, client, "trigger on", name)
+	request(t, client, "trigger off", name)
+}
+
+func TestTriggerSaveAfterListenerError(t *testing.T) {
+	p := fileProject(t, map[string]string{".inode/triggers.json": "{}"})
+	b := &backend{dir: p.dir, ctx: t.Context(), runs: map[string]Record{}, active: map[string]*activeRun{}}
+	if err := b.openTriggers(p, nil); err != nil {
+		t.Fatal(err)
+	}
+	node := p.nodes["schedule.every"]
+	node.watch = func(context.Context, Values) (watch, error) {
+		return func(func(Values) error) error { return errors.New("listener failed") }, nil
+	}
+	p.nodes["schedule.every"] = node
+	flow := triggerFlow("schedule.every", Values{"interval": 60.0}, "text.upper", Values{"text": "hi"})
+	name, err := b.addTrigger(p, flow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.setTrigger(p, name, true); err != nil {
+		t.Fatal(err)
+	}
+	b.wg.Wait()
+	rows, err := b.triggerList(p)
+	if err != nil || len(rows) != 1 || rows[0].Error != "listener failed" || rows[0].State != "on" {
+		t.Fatalf("failed listener: %+v, %v", rows, err)
+	}
+	if _, err := b.saveTrigger(p, name, rows[0].Version, flow); err == nil || !strings.Contains(err.Error(), "turn it off") {
+		t.Fatalf("edited enabled listener: %v", err)
+	}
+	if err := b.setTrigger(p, name, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.saveTrigger(p, name, rows[0].Version, flow); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTriggerWatchAddRemove(t *testing.T) {
+	p := fileProject(t, map[string]string{".inode/triggers.json": "{}"})
+	b := &backend{dir: p.dir, ctx: t.Context(), watcher: newProjectWatcher(t.Context(), p.dir, nil)}
+	if err := b.openTriggers(p, nil); err != nil {
+		t.Fatal(err)
+	}
+	events, initial, _ := b.watcher.subscribe()
+	defer b.watcher.unsubscribe(events)
+	name, err := b.addTrigger(p, triggerFlow("schedule.every", Values{"interval": 60.0}, "text.upper", Values{"text": "hi"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := watchEvent(t, events); got.Runs != initial.Runs+1 {
+		t.Fatalf("trigger add: %+v", got)
+	}
+	if err := b.removeTrigger(p, name); err != nil {
+		t.Fatal(err)
+	}
+	if got := watchEvent(t, events); got.Runs != initial.Runs+2 {
+		t.Fatalf("trigger remove: %+v", got)
+	}
+}
+
+func TestTriggerSave(t *testing.T) {
+	const name = "clock"
+	p := fileProject(t, map[string]string{"triggers/clock.flow": `steps:
+  event: {use: schedule.every, in: {interval: 60}}
+  run: {use: text.upper, in: {text: old}, after: [event]}`})
+	queued := newRun(Definition{Name: "text.upper"}, Values{"text": "old"}, "")
+	queued.Trigger = name
+	if err := p.save(queued, true); err != nil {
+		t.Fatal(err)
+	}
+	client := runningBackend(t, p.dir)
+	path, _ := p.triggerFile(name)
+	readVersion := func() string {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return version(data)
+	}
+	original := readVersion()
+	row := waitTrigger(t, client, name, func(row Trigger) bool { return row.Waiting == 1 })
+	if row.State != "off" || row.Version != original {
+		t.Fatalf("initial row: %+v", row)
+	}
+	flow := triggerFlow("schedule.every", Values{"interval": 0.05}, "text.upper", Values{"text": "new"})
+	flow.Doc = "  updated  "
+	reject := func(basedOn string, draft Workflow) *CallError {
+		t.Helper()
+		err := client.Call(t.Context(), "trigger save", []any{name, basedOn, draft}, func(json.RawMessage) error { return nil })
+		var issue *CallError
+		if !errors.As(err, &issue) {
+			t.Fatalf("expected save error, got %v", err)
+		}
+		return issue
+	}
+	for _, stale := range []string{"", "stale"} {
+		if issue := reject(stale, flow); issue.Kind != "conflict" {
+			t.Fatalf("version %q: %+v", stale, issue)
+		}
+	}
+	for _, invalid := range []Workflow{{}, triggerFlow("schedule.every", nil, "missing", nil)} {
+		if issue := reject(original, invalid); len(issue.Problems) == 0 {
+			t.Fatalf("unstructured trigger error: %+v", issue)
+		}
+	}
+	if readVersion() != original {
+		t.Fatal("rejected draft changed the file")
+	}
+	var saved Trigger
+	if err := json.Unmarshal(request(t, client, "trigger save", name, original, flow)[0], &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Name != name || saved.State != "off" || saved.Waiting != 1 || saved.Version == original || saved.Version != readVersion() || saved.Workflow.Doc != "updated" {
+		t.Fatalf("saved trigger: %+v", saved)
+	}
+	if issue := reject(original, flow); issue.Kind != "conflict" {
+		t.Fatal(issue)
+	}
+	request(t, client, "trigger on", name)
+	if issue := reject(saved.Version, *row.Workflow); !strings.Contains(issue.Message, "turn it off") || readVersion() != saved.Version {
+		t.Fatalf("edit while on: %+v", issue)
+	}
+	latest := waitTrigger(t, client, name, func(row Trigger) bool { return row.Last != nil && row.Last.ID != queued.ID })
+	request(t, client, "trigger off", name)
+	for id, want := range map[string]string{queued.ID: "OLD", latest.Last.ID: "NEW"} {
+		run, err := p.ShowRun(id)
+		if err != nil || run.Outputs["text"] != want {
+			t.Fatalf("run %s: %+v, %v", id, run, err)
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if issue := reject(saved.Version, flow); issue.Kind != "conflict" {
+		t.Fatal(issue)
+	}
+}
+
+func TestTriggerSaveBrokenAndSymlink(t *testing.T) {
+	p := fileProject(t, map[string]string{"triggers/bad.flow": "[", "other": "steps: {}"})
+	b := &backend{triggers: &triggerService{}}
+	rows, err := p.triggerDefinitions()
+	if err != nil || len(rows) != 1 || rows[0].Version != version([]byte("[")) || rows[0].Error == "" {
+		t.Fatalf("broken trigger: %+v, %v", rows, err)
+	}
+	flow := triggerFlow("schedule.every", Values{"interval": 60.0}, "text.upper", Values{"text": "ok"})
+	if _, err := b.saveTrigger(p, "bad", rows[0].Version, flow); err != nil {
+		t.Fatal(err)
+	}
+	path, _ := p.triggerFile("link")
+	if err := os.Symlink("../other", path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.saveTrigger(p, "link", version([]byte("steps: {}")), flow); err == nil {
+		t.Fatal("saved through a symlink")
+	}
+}
+
 func TestTriggerMissingFile(t *testing.T) {
 	p := fileProject(t, map[string]string{".inode/triggers.json": `{"schedule.every-1":true,"schedule.every-2":true}`})
 	const name = "schedule.every-1"
@@ -134,6 +309,83 @@ func TestTriggerMissingWithListenerError(t *testing.T) {
 	rows, err := b.triggerList(p)
 	if err != nil || len(rows) != 1 || !strings.Contains(rows[0].Error, "listener stopped") || !strings.Contains(rows[0].Error, "trigger file missing") {
 		t.Fatalf("missing listener diagnostics: %+v, %v", rows, err)
+	}
+}
+
+func TestTriggerSwitchSyncError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		runPermissionProbe(t)
+		return
+	}
+	for _, on := range []bool{true, false} {
+		t.Run(fmt.Sprintf("on=%t", on), func(t *testing.T) {
+			p := fileProject(t, map[string]string{".inode/triggers.json": "{}"})
+			b := &backend{dir: p.dir, ctx: t.Context(), watcher: newProjectWatcher(t.Context(), p.dir, nil)}
+			if err := b.openTriggers(p, nil); err != nil {
+				t.Fatal(err)
+			}
+			flow := triggerFlow("schedule.every", Values{"interval": 60.0}, "text.upper", Values{"text": "hi"})
+			name, err := b.addTrigger(p, flow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var listener context.Context
+			if !on {
+				node := p.nodes["schedule.every"]
+				node.watch = func(ctx context.Context, in Values) (watch, error) {
+					listener = ctx
+					return every(ctx, in)
+				}
+				p.nodes["schedule.every"] = node
+				if err := b.setTrigger(p, name, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			events, initial, _ := b.watcher.subscribe()
+			defer b.watcher.unsubscribe(events)
+			// Permit the rename but deny the subsequent directory sync.
+			dir := filepath.Join(p.dir, ".inode")
+			if err := os.Chmod(dir, 0300); err != nil {
+				t.Fatal(err)
+			}
+			err = b.setTrigger(p, name, on)
+			if chmodErr := os.Chmod(dir, 0700); chmodErr != nil {
+				t.Fatal(chmodErr)
+			}
+			var syncErr dirSyncError
+			if !errors.As(err, &syncErr) || !errors.Is(err, os.ErrPermission) {
+				t.Fatalf("expected directory sync failure: %v", err)
+			}
+			var disk map[string]bool
+			if readErr := readYAML(filepath.Join(dir, "triggers.json"), &disk); readErr != nil || disk[name] != on || b.triggers.on[name] != on {
+				t.Fatalf("disk %v, memory %v, read error %v", disk, b.triggers.on, readErr)
+			}
+			if event := watchEvent(t, events); event.Runs != initial.Runs+1 {
+				t.Fatalf("switch notification: %+v", event)
+			}
+			rows, listErr := b.triggerList(p)
+			if listErr != nil || len(rows) != 1 {
+				t.Fatalf("trigger list: %+v, %v", rows, listErr)
+			}
+			row := rows[0]
+			if on {
+				if row.State != "on" || row.Error != err.Error() {
+					t.Fatalf("missing enabled error: %+v", row)
+				}
+				if _, err := b.saveTrigger(p, name, row.Version, flow); err == nil || !strings.Contains(err.Error(), "turn it off") {
+					t.Fatalf("save while enabled: %v", err)
+				}
+				if err := b.setTrigger(p, name, false); err != nil {
+					t.Fatal(err)
+				}
+			} else if row.State != "off" || row.Error != "" || listener.Err() != context.Canceled || b.triggers.active[name] != nil {
+				t.Fatalf("listener not retired: %+v, %v", row, listener.Err())
+			}
+			b.wg.Wait()
+			if _, err := b.saveTrigger(p, name, row.Version, flow); err != nil {
+				t.Fatalf("save after disabling: %v", err)
+			}
+		})
 	}
 }
 
@@ -1013,6 +1265,9 @@ func TestTriggerDamagedQueueHead(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			b := &backend{dir: p.dir, ctx: ctx, active: map[string]*activeRun{}, runs: map[string]Record{}}
+			b.watcher = newProjectWatcher(ctx, p.dir, nil)
+			events, initial, _ := b.watcher.subscribe()
+			defer b.watcher.unsubscribe(events)
 			entry := &triggerActivation{cancel: cancel}
 			s := &triggerService{backend: b, active: map[string]*triggerActivation{"clock": entry}}
 			b.triggers = s
@@ -1051,6 +1306,11 @@ func TestTriggerDamagedQueueHead(t *testing.T) {
 				t.Fatalf("activation ended: %v", err)
 			}
 			b.wg.Wait()
+			// Three initial summaries, prior completion, retired head,
+			// then second running and done.
+			if got := watchEvent(t, events); got.Runs != initial.Runs+7 || got.Revision != initial.Revision {
+				t.Fatalf("queue transitions: %+v", got)
+			}
 			select {
 			case <-changed:
 			default:

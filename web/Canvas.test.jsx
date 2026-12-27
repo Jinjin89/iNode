@@ -4,8 +4,10 @@ import { act } from 'react';
 import { createPortal } from 'react-dom';
 import { afterEach, expect, it, vi } from 'vitest';
 import { getNodesBounds, getViewportForBounds, ReactFlow } from '@xyflow/react';
-import { Canvas, DiagnosticAction, Dialog, Field, NodeList, hasUnwiredOutputs, useProposal, useReply } from './Canvas';
-import { NewSecretDialog } from './Secrets';
+import { Canvas, Field, hasUnwiredOutputs, useProposal } from './Canvas';
+import { NodeList } from './NodeList';
+import { DiagnosticAction, Dialog, useReply, addSecretName, removeSecretName, invalidateSecrets } from './ui';
+import { NewSecretDialog, Secrets } from './Secrets';
 import { Value } from './Value';
 import { call } from './client';
 import { boundaryCardNodeId, boundaryCards, cardGeometry, content, emptyReport, handle, set } from './model';
@@ -13,7 +15,7 @@ import { boundaryCardNodeId, boundaryCards, cardGeometry, content, emptyReport, 
 const getInternalNode = vi.hoisted(() => vi.fn());
 const setViewport = vi.hoisted(() => vi.fn());
 const nodeLookup = vi.hoisted(() => new Map());
-vi.mock('./client', () => ({ op: { fits: 'fits', check: 'check', show: 'show' }, call: vi.fn() }));
+vi.mock('./client', () => ({ op: { 'secret list': 'secret list', fits: 'fits', check: 'check', show: 'show' }, call: vi.fn() }));
 vi.mock('@xyflow/react', async importOriginal => ({
   ...await importOriginal(), useUpdateNodeInternals: () => () => {}, useReactFlow: () => ({ getInternalNode, setViewport, screenToFlowPosition: point => point }), useKeyPress: () => false,
   Handle: ({ id, style }) => <i data-handle={id} style={style} />,
@@ -93,7 +95,7 @@ function find(tree, test) {
 const button = (tree, text) => find(tree, element => element.type === 'button' && element.props.children === text);
 const secret = { kind: 'secret', type: 'secret' };
 const plugins = [{ name: 'openai', origin: 'starter', doc: 'Chat models', source: 'starter:openai', installed: false }];
-afterEach(() => { nodeLookup.clear(); vi.unstubAllGlobals(); vi.clearAllMocks(); });
+afterEach(() => { invalidateSecrets(); nodeLookup.clear(); vi.unstubAllGlobals(); vi.clearAllMocks(); });
 
 it('keeps a portal form submit inside the dialog even when the React parent is a form', async () => {
   // Minimal DOM hosts for ReactDOM's event delegation in the Node test environment.
@@ -137,17 +139,53 @@ it('keeps a portal form submit inside the dialog even when the React parent is a
 it('stores a secret in place, picks it immediately, and escapes names only in reference fields', () => {
   for (const references of [true, false]) {
     const change = vi.fn();
-    const render = mount(<Field port={secret} onChange={change} references={references} onManageSecrets={() => {}} />);
+    const render = mount(<Field port={secret} revision={String(references)} onChange={change} references={references} onManageSecrets={() => {}} />);
     const field = render();
     expect(renderToStaticMarkup(field)).toContain('Manage secrets');
     button(field, '+ New secret…').props.onClick();
     const dialog = find(render(), element => element.type === NewSecretDialog);
     expect(dialog.props.existingNames).toEqual([]);
+    call.mockImplementationOnce(async function* () { yield []; });
+    const [cleanup] = render.runEffects(deps => deps?.[0] === String(references));
+    addSecretName('=key');
     dialog.props.onCreated('=key');
     dialog.props.onClose();
     expect(change).toHaveBeenCalledWith(references ? '==key' : '=key');
     expect(renderToStaticMarkup(render())).toContain('<option>=key</option>');
+    cleanup();
   }
+});
+
+it('shares a single list across fields and Secrets and merges changes during a pending read', async () => {
+  const delayed = Promise.withResolvers();
+  call.mockImplementationOnce(async function* () { yield delayed.promise; })
+    .mockImplementationOnce(async function* () { yield ['next']; });
+  const revision = 'shared';
+  const fields = [1, 2].map(() => mount(<Field port={secret} revision={revision} onChange={vi.fn()} />));
+  const screen = mount(<Secrets revision={revision} pending={[]} fail={vi.fn()} />);
+  const consumers = [...fields, screen];
+  const subscribe = key => consumers.map(render => {
+    render({ revision: key });
+    return render.runEffects(deps => deps?.[0] === key)[0];
+  });
+  const cleanup = subscribe(revision);
+  expect(call).toHaveBeenCalledExactlyOnceWith('secret list');
+  addSecretName('created');
+  removeSecretName('removed');
+  delayed.resolve(['old', 'removed']);
+  await vi.waitFor(() => {
+    for (const render of consumers) {
+      const html = renderToStaticMarkup(render());
+      expect(html).toContain('created');
+      expect(html).toContain('old');
+      expect(html).not.toContain('removed');
+    }
+  });
+  cleanup.forEach(stop => stop());
+  const next = subscribe('changed');
+  await vi.waitFor(() => expect(renderToStaticMarkup(screen({ revision: 'changed' }))).toContain('next'));
+  expect(call).toHaveBeenCalledTimes(2);
+  next.forEach(stop => stop());
 });
 
 it('uses fits for box choices and distinguishes caller inputs from secrets and zero-argument calls', async () => {
@@ -300,31 +338,75 @@ it('clears previous errors before a read and passes the original error alongside
   cleanup();
 });
 
-it('pauses polling in hidden tabs, refreshes immediately on return and cleans up on unmount', async () => {
-  vi.stubGlobal('document', Object.assign(new EventTarget(), { hidden: true }));
+it('retries only failed reads and cancels outstanding retries on unmount', async () => {
   const receive = vi.fn(), fail = vi.fn();
-  const render = mount({ type: () => useReply('poll', [], receive, fail, 500) });
-  const visibility = hidden => { document.hidden = hidden; document.dispatchEvent(new Event('visibilitychange')); };
-  const poll = async function* () { yield 'fresh'; };
-  call.mockImplementationOnce(poll).mockImplementationOnce(poll);
+  const render = mount({ type: () => useReply('runs', [], receive, fail, true) });
+  const transient = async function* () { throw new Error('offline'); };
+  call.mockImplementationOnce(transient).mockImplementationOnce(async function* () { yield 'fresh'; }).mockImplementationOnce(transient);
   vi.useFakeTimers();
   try {
     render();
-    const [cleanup] = render.runEffects(deps => deps?.[0] === 'poll');
-    expect(call).not.toHaveBeenCalled();
-    visibility(false);
-    await vi.advanceTimersByTimeAsync(0);
+    const start = () => render.runEffects(deps => deps?.[0] === 'runs')[0];
+    const cleanup = start();
+    await vi.advanceTimersByTimeAsync(1500);
     expect(receive).toHaveBeenCalledExactlyOnceWith('fresh');
-    visibility(true);
-    await vi.advanceTimersByTimeAsync(1500);
-    expect(call).toHaveBeenCalledOnce();
-    visibility(false);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(receive).toHaveBeenCalledTimes(2);
-    cleanup();
-    visibility(false);
-    await vi.advanceTimersByTimeAsync(1500);
+    await vi.advanceTimersByTimeAsync(6000);
     expect(call).toHaveBeenCalledTimes(2);
+    cleanup();
+    const cancel = start();
+    await vi.advanceTimersByTimeAsync(0);
+    cancel();
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(call).toHaveBeenCalledTimes(3);
+  } finally { vi.useRealTimers(); }
+});
+
+it('delivers slow list snapshots during a burst of watch updates and coalesces the trailing read', async () => {
+  vi.useFakeTimers();
+  const receive = vi.fn(), fail = vi.fn();
+  let reads = 0;
+  call.mockImplementation(async function* () {
+    const n = ++reads;
+    await new Promise(resolve => setTimeout(resolve, 100));
+    yield n;
+  });
+  const render = mount({ type: ({ revision }) => useReply('runs', [], value => receive(value, revision), fail, true) });
+  try {
+    render({ revision: 0 });
+    const [stop] = render.runEffects(deps => deps?.[0] === 'runs');
+    for (let revision = 1; revision <= 12; revision++) {
+      await vi.advanceTimersByTimeAsync(20);
+      render({ revision });
+      render.runEffects(deps => deps?.[0] === 'runs' && deps.includes(fail));
+    }
+    expect(receive.mock.calls).toEqual([[1, 0], [2, 4]]);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(receive.mock.calls).toEqual([[1, 0], [2, 4], [3, 9], [4, 12]]);
+    expect(reads).toBe(4);
+    stop();
+  } finally { call.mockReset(); vi.useRealTimers(); }
+});
+
+it('clears a list failure on reconnect before its retry and cancels the old timer', async () => {
+  vi.useFakeTimers();
+  const receive = vi.fn(), fail = vi.fn();
+  call.mockImplementationOnce(async function* () { throw new Error('Failed to fetch'); })
+    .mockImplementationOnce(async function* () { yield 'reconnected'; });
+  const render = mount({ type: () => useReply('plugins', [], value => receive(value), fail, true) });
+  try {
+    render();
+    const [stop] = render.runEffects(deps => deps?.[0] === 'plugins');
+    await vi.advanceTimersByTimeAsync(20);
+    expect(fail).toHaveBeenLastCalledWith('Failed to fetch', expect.any(Error), { token: expect.any(Object) });
+    const { token } = fail.mock.lastCall[2];
+    render();
+    render.runEffects(deps => deps?.[0] === 'plugins' && deps.includes(fail));
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(fail).toHaveBeenLastCalledWith('', undefined, { clearToken: token });
+    expect(fail.mock.lastCall[2].clearToken).toBe(token);
+    expect(receive).toHaveBeenCalledExactlyOnceWith('reconnected');
+    expect(call).toHaveBeenCalledTimes(2);
+    stop();
   } finally { vi.useRealTimers(); }
 });
 
@@ -344,6 +426,24 @@ it('counts and collapses catalog groups, then opens matches for Enter', () => {
   expect(group().props.open).toBe(true);
   search().onKeyDown(enter);
   expect(add).toHaveBeenCalledExactlyOnceWith('http.post');
+});
+
+it('offers removal only for versioned workflows, including readable broken ones', () => {
+  const remove = vi.fn();
+  const catalog = [{ name: 'saved', workflow: {}, version: '1' }, { name: 'bad', problem: 'bad YAML', version: '2' },
+    { name: 'plugin.flow', workflow: {} }, { name: 'unreadable', problem: 'no access' }];
+  const render = mount(<NodeList catalog={catalog} onRemoveWorkflow={remove} />);
+  const tree = render();
+  const busy = render({ removingWorkflows: ['workflow remove:saved'] });
+  expect(find(busy, el => el.props?.['aria-label'] === 'Remove workflow saved').props.disabled).toBe(true);
+  expect(find(busy, el => el.props?.['aria-label'] === 'Remove workflow bad').props.disabled).toBe(false);
+  expect(byClass(find(tree, el => el.key === 'unreadable'), 'node-actions')).toBeUndefined();
+  for (const node of catalog) {
+    const action = find(tree, el => el.props?.['aria-label'] === 'Remove workflow ' + node.name);
+    if (node.version) action.props.onClick();
+    else expect(action).toBeUndefined();
+  }
+  expect(remove.mock.calls).toEqual([[catalog[0]], [catalog[1]]]);
 });
 
 it.each(['v1', undefined])('shows broken node diagnostics and blocks use (version %s)', version => {
@@ -507,6 +607,53 @@ it('ignores non-string notes and inline descriptions on cards and in inspectors'
     const tree = select(id, { workflow: flow, ...props })();
     expect(renderToStaticMarkup(byClass(tree, 'inspector'))).not.toMatch(/123|456/);
   }
+});
+
+it('retains expanded lists, JSON, nested details and scalar text only for the same run and path', () => {
+  const items = Array.from({ length: 10 }, (_, i) => i);
+  const render = mount(<Value runId="one" path={['step']} value={items} />);
+  byClass(render(), 'show-all').props.onClick();
+  expect(byClass(render({ value: [...items, 10] }), 'show-all')).toBeUndefined();
+  button(render(), 'JSON').props.onClick();
+  expect(byClass(render({ value: [...items, 10] }), 'value-json').props.children).toContain('10');
+  for (const update of [{ runId: 'two' }, { path: ['other'] }]) {
+    const tree = render(update);
+    expect(byClass(tree, 'value-json')).toBeUndefined();
+    expect(byClass(tree, 'show-all')).toBeDefined();
+  }
+  const restored = mount(<Value runId="one" path={['step']} value={items} />);
+  button(restored(), 'Structured').props.onClick();
+  expect(byClass(restored(), 'show-all')).toBeUndefined();
+  const nested = mount(<Value runId="one" path={['result']} value={{ info: { n: 1 }, note: 'x'.repeat(1000) }} />);
+  const child = name => mount(find(nested(), el => el.type?.name === name));
+  const details = child('NestedValue');
+  details().props.onToggle({ currentTarget: { open: false } });
+  expect(child('NestedValue')({ value: { n: 2 } }).props.open).toBe(false);
+  expect(details({ runId: 'two' }).props.open).toBe(true);
+  const scalar = child('Scalar');
+  button(scalar(), 'Show all').props.onClick();
+  expect(button(child('Scalar')({ value: 'y'.repeat(1000) }), 'Show all')).toBeUndefined();
+  expect(button(scalar({ runId: 'two' }), 'Show all')).toBeDefined();
+});
+
+it('reuses graph data on position changes and rebuilds ownership when boundary cards change', async () => {
+  const render = select(handle(['steps', 'read']), { onEdit: vi.fn() });
+  const flow = set(workflow, ['steps', 'read', 'in', 'url'], '=inputs.page');
+  const reference = { path: ['steps', 'read', 'in', 'url'], from: ['inputs', 'page'] };
+  render({ workflow: flow });
+  call.mockImplementationOnce(async function* () { yield { ...emptyReport, references: [reference] }; });
+  render.runEffects(deps => deps?.[0] === 'check');
+  await vi.waitFor(() => expect(drawing(render({ workflow: flow })).edges).toHaveLength(1));
+  const before = drawing(render({ workflow: flow }));
+  const id = handle(['steps', 'read']), position = { x: 20, y: 80 };
+  const moved = set(flow, ['view', 'positions', id], position);
+  const after = drawing(render({ workflow: moved }));
+  const read = graph => graph.nodes.find(node => node.id === id);
+  expect(read(after).position).toEqual(position);
+  expect(read(after).data.inputs).toBe(read(before).data.inputs);
+  const regrouped = drawing(render({ workflow: set(moved, ['view', 'cards'], undefined) }));
+  expect(regrouped.edges[0].source).not.toBe(before.edges[0].source);
+  expect(regrouped.edges[0].source).toBe(handle(['inputs']));
 });
 
 it('tables flat records with exact row and cell actions, bounded rows and lazy raw JSON', async () => {

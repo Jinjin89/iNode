@@ -14,9 +14,9 @@ The interface is grouped by what the user manages:
 |---|---|
 | Help | tutorial text, source labels |
 | Nodes | list, describe |
-| Workflows | open, save (reject stale copies), check, extract, `fits` (what can connect here), watch project |
-| Runs | start, run part, stop, list, show, watch live, run again, run from here, remove finished runs |
-| Triggers | add, remove, list, switch on or off, clear waiting events |
+| Workflows | open, save, remove unreferenced root workflows (save and remove check versions), check, extract, `fits`, watch project |
+| Runs | start, run part, stop, list, show, follow live, run again, run from here, remove finished or damaged records |
+| Triggers | add, save (off only, version checked), remove, list, switch on or off, clear waiting events |
 | Plugins | inspect a source, search local/starter plugins, list missing, install, remove |
 | Secrets | set, list names, remove |
 
@@ -59,21 +59,21 @@ The frontend's Run button does exactly the same, and draws the live updates on t
 
 ## Frontend
 
-The frontend draws what the backend says and sends back what the user did.
+One `watch` stream pushes updates without client polling. Project changes (`revision`) refresh the catalog, canvas checks, Plugins and When. Run summaries and trigger activity (`runs`) refresh Runs and When. Reconnecting refreshes both groups.
 
 The Guide panel stays beside the work and opens when a project has no runs. Its text comes from the read-only help operation: `docs/tutorial.md`, embedded in the binary and also printed by `inode help` without starting a backend.
 
 Five screens:
 
-- **Canvas.** Ctrl/⌘+B toggles **Nodes**. **Run** starts an installed node. **Open** edits local workflows. **Inspect** shows plugin workflows read-only with **Save a copy** for editing. **Add** asks before installing a plugin. Clicking a card or connection opens the right-hand editor. Closed cards show step `doc` notes, summarize boxes, lists and objects, and label wire sources. Up to four wired object keys get separate rows. **Expand on canvas** enables in-place editing. Box pickers use `fits` to rank nodes and show which inputs the caller supplies and which to fill. Secret fields can store new secrets. Inline workflows open in a full editor. Inputs and Outputs cards group ports visually while `.flow` ports and CLI arguments stay flat. Wires can start at typed object fields. Wires that skip columns route around intervening cards. Hovering over or selecting a card highlights its wires. Unchecked connections are marked. Drop a wire on empty canvas to add a matching node or expose a port. `/` adds a step. To splice in a node, select a wire and press `/` or drop the node onto the wire. **Make a node** extracts selected steps. One table in `model.ts` drives shortcuts, tooltips and `?`. **Run** and **Run to here** show live results with **Use this**. **Open full run** shows the read-only record, including child runs. Without declared outputs, successful runs show the last finished step’s result. Project watch refreshes the catalog and canvas.
-- **Runs.** Group by date or workflow. State pills show counts and filter the list. Each row offers **Stop**, **Cancel waiting event**, **Run again** or **Remove** as appropriate. **Clean up…** removes finished runs in bulk. **Back to Runs** preserves filters. **Open in editor** selects the failed step. **Run again** reuses inputs with the current node. Partial runs stop at the same step. Unsaved workflows use their snapshot. **Run from here** previews what it will reuse before starting.
-- **When.** Trigger cards are grouped under **Errors**, **On** and **Off**. Each starts with a switch and optional `doc` title, shows current and waiting runs, and links **Last** and **Last failure** separately. **+ New trigger** and **Duplicate** open a collapsible form above the list where **Use event data** connects event outputs to run inputs. **Run without you…** prefills it from a successful saved workflow run.
-- **Plugins.** **Installed** lists problems first, with node names and collapsible access and program details. **Available** is searchable. **+ Add plugin** opens a source dialog leading to inspection. **Reinstall** repeats inspection. Review access, program and bindings before confirming. Drafts survive visits to Secrets. Rows flag changes since confirmation. The install log stays until dismissed.
+- **Canvas.** **Nodes** (Ctrl/⌘+B) offers **Run**, **Open** for local workflows and **Inspect** with **Save a copy** for plugin workflows. It diagnoses broken `.flow` and `.node` files. Replacing a malformed root `.flow` or removing an unreferenced saved workflow requires confirmation and a matching file version. Click a card or wire to edit it, or **Expand on canvas**. Closed cards show `doc` notes, value summaries, wire sources and up to four wired object keys. Box pickers use `fits` to rank nodes and distinguish caller inputs from those to fill. Secret fields can store secrets. Inline workflows have a full editor. Port groups leave files and CLI arguments flat. Wires can start at typed fields, route around cards and highlight on hover or selection. Unchecked connections are marked. Drop a wire on empty canvas to add a matching node or expose a port. `/` adds a step. Press `/` on a selected wire or drop a node onto it to splice it in. **Make a node** extracts steps. One table in `model.ts` drives shortcuts, tooltips and `?`. **Run** and **Run to here** show live results with **Use this**. Without declared outputs, success shows the last finished step’s result. **Open full run** shows the read-only record. **Jump to failed call** goes inside a box. **Open in editor** targets the failed step in the inner saved workflow when available. **Run from** names the enclosing step and warns that rerunning it repeats all its calls and outside effects.
+- **Runs.** The live list groups by date or workflow. State pills count and filter runs. Rows offer **Stop**, **Cancel waiting event**, **Run again** or **Remove**. Each corrupt or unreadable record gets a removable error row. **Clean up…** removes finished runs in bulk. **Back to Runs** keeps filters. **Run again** reuses inputs with the current node. Partial runs stop at the same step. Unsaved workflows use their snapshot. **Run from here** previews reused results.
+- **When.** Cards under **Errors**, **On** and **Off** show a switch, optional `doc` title, current and waiting runs, **Last** and **Last failure**. **+ New trigger**, **Duplicate** and **Edit** share a form with **Use event data**. With the trigger on, **Edit** is disabled with the hint “Turn off to edit”. The `trigger save` operation checks the original version. **Run without you…** prefills inputs from a successful saved workflow run, preserving stored `$file` references.
+- **Plugins.** **Installed** lists problems first, with node names and collapsible access and program details. **Available** is searchable. **+ Add plugin** and **Reinstall** let users review access, program and bindings. Confirmation pins the inspected revision. A failed transaction rolls back installation files. Drafts survive visits to Secrets. The install log stays until dismissed.
 - **Secrets.** The shared `NewSecretDialog` stores secrets and confirms replacements. The list shows only names, with actions to replace or remove.
 
-One confirmation names the item and consequence before discarding edits, removing runs, triggers, plugins or secrets, or clearing waiting events. Progress disables only its own action or row.
+Confirmations name the item and consequence before discarding edits, removing items or clearing waiting events. Progress disables only its own action or row.
 
-Ports supply type structure and display text. `Field` chooses the matching control. Open-ended objects default to key-value rows with a **JSON** switch. `Value` shows uniform lists of flat objects as compact tables and plain objects as aligned rows, generating **JSON** on demand. Both show file names and sizes. The backend checks files without copying, imports paths at acceptance or unchecked connections, validates output references and stores blobs durably before records reference them.
+Ports supply types and labels. `Field` chooses controls, including key-value rows with a **JSON** switch for open-ended objects. `Value` shows uniform lists of flat objects as tables and plain objects as aligned rows. It generates **JSON** on demand and remembers expanded paths per run across live updates. Both show file names and sizes. The backend checks files without copying, imports paths at acceptance or unchecked connections, validates output references and stores blobs durably before records reference them.
 
 ## Command line
 
@@ -84,14 +84,16 @@ A thin client of the same interface.
 | `inode run [--to <step>] <node> key=value` | starts a run (or only through `<step>`) and prints its outputs |
 | `inode extract <workflow> --steps … [--inputs …] [--outputs …] [--save <name>]` | extracts steps into a node and optionally saves it |
 | `inode nodes`, `inode show <node>` | lists and describes nodes |
+| `inode workflow remove <name> <version>` | removes an unreferenced root `.flow` if its version matches |
 | `inode fits <node or workflow> <port or path> [--all] [--json]` | ranks nodes that fit a port or box and shows what to fill |
-| `inode runs [--node …] [--trigger …] [--state …]`, `inode runs show/follow/stop/again <id>`, `inode runs remove <id>...` | lists runs with optional filters, shows, follows, stops or repeats a run, or removes finished records |
+| `inode runs [--node …] [--trigger …] [--state …]`, `inode runs show/follow/stop/again <id>`, `inode runs remove <id>...` | lists, filters, shows, follows, stops or repeats runs. Removal accepts finished runs and corrupt records unless active |
 | `inode runs from <id> <step> [--start]` | previews a run from that step of a past run; `--start` starts it |
 | `inode trigger add [--doc <text>] <kind> key=value run=<node> key=value` | adds a trigger, initially off, with a generated name such as `schedule.daily-1` |
-| `inode trigger list/on/off/clear/remove` | lists triggers and what each does, switches one on or off, clears its waiting events, removes it |
+| `inode trigger save <name> <version> [--doc <text>] <kind> key=value run=<node> key=value` | edits a trigger while off, checking its version and keeping waiting events |
+| `inode trigger list/on/off/clear/remove` | lists triggers with versions, switches one on or off, clears waiting events or removes it |
 | `inode secret set <name>`, `inode secret list/remove` | stores a secret, asking for the value without showing it or reading it from standard input, never from the command line; lists names; removes one |
 | `inode search [query]`, `inode add <plugin>` | finds local plugins and starters. On a terminal, `add` asks the same questions as the page. Automation supplies the reviewed answers as one JSON object. |
-| `inode watch` | streams single-line `{revision}` JSON events as project files, plugins or secret names change |
+| `inode watch` | streams `{revision, runs}` JSON lines with the project revision and independent run/trigger counter |
 | `inode start`, `inode stop` | starts the backend and opens the frontend; stops the backend |
 
 - Commands that need the project connect to its backend and start it if none is running. Help, version, shell completion and `inode skill`, which prints the embedded guide for AI agents (`skills/inode/SKILL.md`), do not start it, and `inode stop` never starts one in order to stop it.
@@ -126,7 +128,7 @@ The control interface listens only on the local machine and requires a credentia
 | Backend | Go | Ships as one executable with the built frontend inside, which makes installation one step. Cheap concurrent runs and process supervision are what the runner and plugin host need. |
 | Frontend | TypeScript, React, React Flow | React Flow is the usual library for node canvases and can draw nodes inside nodes. That is only drawing; the backend stays the authority on what a box means. The built page is kept in the repository (`web/dist`), so building iNode needs only Go; `./build.sh` rebuilds both, and `./build.sh --check` fails when the built page does not match its source. |
 | Storage | Plain folders: one JSON file per run. SQLite when listing and searching runs need it. | Local, no server, simple to back up. |
-| Client to backend | JSON over HTTP: a request names one operation and its arguments, and the reply is one JSON line per value, or one error. Following a run is a reply that stays open and sends the run's current record at each change; a slow follower skips to the newest. | Any language can call it, and it needs nothing beyond HTTP. |
+| Client to backend | JSON over HTTP. A request names one operation and its arguments. Replies send one JSON line per value or a text error with optional `kind` and `problems`. Following a run streams its current record on each change. Slow followers skip to the newest. | Any language can call it using HTTP alone. |
 | Plugins | Separate processes exchanging JSON; a small Python helper library for authors | Plugins are not tied to the backend's language. |
 | Python plugins | Own environment per plugin, created at install | Installation also provides a suitable Python or reports clearly that one is missing. |
 

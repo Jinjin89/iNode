@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { owner, useReply, useShortcuts } from './Canvas';
+import { owner, useReply, useShortcuts } from './ui';
 import { call, op } from './client';
 import { cleanupRunIds, filterRuns, groupRunsByDate, groupRunsByWorkflow, isCorruptRun, isFailedRun, isPendingTriggerRun, isTerminalRun, runCounts, shortRunTime } from './model';
 import { Duration } from './Value';
@@ -7,7 +7,7 @@ import { Duration } from './Value';
 const emptyFilters = { node: '', state: '', trigger: '' };
 const scopes = [['unsaved', 'Unsaved & partial'], ['older7d', 'Older than 7 days'], ['filtered', 'Current filter']];
 
-export function Runs({ showRun, fail, perform, pending = [], ask, filters, onFiltersChange }) {
+export function Runs({ showRun, fail, perform, pending = [], ask, filters, onFiltersChange, runsRevision }) {
   const [runs, setRuns] = useState([]);
   const [localFilters, setLocalFilters] = useState(emptyFilters);
   const [groupBy, setGroupBy] = useState('date');
@@ -16,10 +16,13 @@ export function Runs({ showRun, fail, perform, pending = [], ask, filters, onFil
   const openSeq = useRef(0);
   const openRun = id => { openSeq.current++; showRun(id); };
   useEffect(() => () => { openSeq.current++; }, []);
-  const [version, setVersion] = useState(0), seq = useRef(0);
-  const refresh = () => setVersion(++seq.current);
-  const receive = useCallback(rows => { if (version === seq.current) setRuns(rows); }, [version]);
-  useReply(op.runs, [], receive, fail, 1000);
+  const removed = useRef(new Set());
+  const receive = useCallback(rows => {
+    if (rows.some(run => removed.current.has(run.id))) return;
+    setRuns(rows);
+    removed.current.clear();
+  }, [runsRevision]);
+  useReply(op.runs, [], receive, fail, true);
   useEffect(() => {
     if (!menu) return;
     const outside = event => { if (!cleanup.current?.contains(event.target)) setMenu(false); };
@@ -54,9 +57,9 @@ export function Runs({ showRun, fail, perform, pending = [], ask, filters, onFil
     ask('Remove ' + count + '?', scope + '. This permanently removes ' + count + '. Stored files are kept.',
       menu ? 'Remove runs' : 'Remove run', () => perform(async () => {
         for await (const _ of call(op['runs remove'], ids)) {}
-        const removed = new Set(ids);
-        setRuns(previous => previous.filter(run => !removed.has(run.id)));
-        refresh();
+        for (const id of ids) removed.current.add(id);
+        const deleted = new Set(ids);
+        setRuns(previous => previous.filter(run => !deleted.has(run.id)));
       }, 'runs remove'));
   };
   const origin = run => {
@@ -81,7 +84,6 @@ export function Runs({ showRun, fail, perform, pending = [], ask, filters, onFil
     const act = operation => perform(async () => {
       const request = operation === op['runs again'] ? ++openSeq.current : null;
       for await (const id of call(operation, run.id)) if (request === openSeq.current) openRun(id);
-      if (operation === op['runs stop']) refresh();
     }, 'run:' + run.id);
     return <li key={run.id} className={'run-row' + (active ? ' is-active' : '')} aria-busy={busy}
       style={corrupt ? { cursor: 'default' } : undefined} onClick={corrupt ? undefined : () => openRun(run.id)}>

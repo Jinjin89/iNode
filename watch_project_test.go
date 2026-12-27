@@ -46,6 +46,126 @@ func startWatcher(t *testing.T, ctx context.Context, client *Client) (<-chan Wat
 	return events, done
 }
 
+func TestWatchRunTransitions(t *testing.T) {
+	p := project(t, map[string]string{"chain": `steps:
+  a: {use: text.upper, in: {text: hello}}
+  b: {use: text.upper, in: {text: =a.text}}
+  c: {use: text.upper, in: {text: =b.text}}`})
+	client := runningBackend(t, p.dir)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	events, done := startWatcher(t, ctx, client)
+	base := watchEvent(t, events)
+	last := base
+	advance := func(n uint64) {
+		t.Helper()
+		for last.Runs < n {
+			next := watchEvent(t, events)
+			if next.Revision != base.Revision || next.Runs <= last.Runs || next.Runs > n {
+				t.Fatalf("unexpected transition %+v -> %+v, want up to %d", last, next, n)
+			}
+			last = next
+		}
+	}
+	id := startProcessRun(t, client, "chain", nil)
+	if r := finishProcessRun(t, client, id); r.State != "done" || len(r.Steps) != 3 {
+		t.Fatalf("run: %+v", r)
+	}
+	advance(3) // waiting, running, done
+	request(t, client, "runs remove", []string{id})
+	advance(4)
+	cancel()
+	<-done
+}
+
+func TestWatchCoalescesRuns(t *testing.T) {
+	w := newProjectWatcher(t.Context(), t.TempDir(), nil)
+	w.notifyRuns()
+	ch, initial, _ := w.subscribe()
+	defer w.unsubscribe(ch)
+	if initial.Runs != 1 {
+		t.Fatalf("lost count before subscription: %+v", initial)
+	}
+	done := make(chan struct{})
+	go func() {
+		for range 1000 {
+			w.notifyRuns()
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("unread event blocked publisher")
+	}
+	if event := watchEvent(t, ch); event.Runs != 1001 || event.Revision != initial.Revision {
+		t.Fatalf("lost latest event: %+v", event)
+	}
+	w.notifyRuns()
+	writeFiles(t, w.dir, map[string]string{"new.flow": "steps: {}"})
+	for {
+		event := watchEvent(t, ch)
+		if event.Runs != 1002 {
+			t.Fatalf("revision lost runs: %+v", event)
+		}
+		if event.Revision != initial.Revision {
+			break
+		}
+	}
+}
+
+func TestWatchTriggerTransitions(t *testing.T) {
+	p := fileProject(t, map[string]string{"triggers/clock.flow": `steps:
+  event: {use: schedule.every, in: {interval: 60}}
+  run: {use: text.upper, in: {text: hi}, after: [event]}`})
+	b := &backend{dir: p.dir, ctx: t.Context(), active: map[string]*activeRun{}, runs: map[string]Record{}}
+	b.watcher = newProjectWatcher(b.ctx, p.dir, nil)
+	if err := b.openTriggers(p, nil); err != nil {
+		t.Fatal(err)
+	}
+	ch, base, _ := b.watcher.subscribe()
+	defer b.watcher.unsubscribe(ch)
+	next := func() {
+		t.Helper()
+		base.Runs++
+		if got := watchEvent(t, ch); got != base {
+			t.Fatalf("got %+v, want %+v", got, base)
+		}
+	}
+	run := &Record{ID: "event", Trigger: "clock", State: "waiting"}
+	if err := (&execution{project: p, root: run}).update(run, nil, true, func() {}); err != nil {
+		t.Fatal(err)
+	}
+	next()
+	if err := b.clearTrigger(p, "clock"); err != nil {
+		t.Fatal(err)
+	}
+	next()
+	fail := make(chan struct{})
+	node := p.nodes["schedule.every"]
+	node.watch = func(context.Context, Values) (watch, error) {
+		return func(func(Values) error) error {
+			<-fail
+			return os.ErrInvalid
+		}, nil
+	}
+	p.nodes["schedule.every"] = node
+	if err := b.setTrigger(p, "clock", true); err != nil {
+		t.Fatal(err)
+	}
+	next()
+	close(fail)
+	next()
+	b.wg.Wait()
+	if err := b.setTrigger(p, "clock", false); err != nil {
+		t.Fatal(err)
+	}
+	next()
+	if rev := projectRevision(p.dir, nil); rev != base.Revision {
+		t.Fatal("switching a trigger changed the project revision")
+	}
+}
+
 func TestWatchProject(t *testing.T) {
 	prev := folderInterval
 	folderInterval = 25 * time.Millisecond
@@ -129,11 +249,8 @@ func TestWatchProject(t *testing.T) {
 	request(t, client, "secret remove", "tok")
 	rev = waitNext("secret remove", rev)
 
-	// Runs under .inode/runs must be ignored.
-	id := startProcessRun(t, client, "hello", Values{})
-	if run := finishProcessRun(t, client, id); run.State != "done" {
-		t.Fatalf("hello run failed: %+v", run)
-	}
+	// Raw writes to the runs directory are not summary publications.
+	writeFiles(t, dir, map[string]string{".inode/runs/external.json": "{}"})
 	select {
 	case ev := <-ev1:
 		t.Fatalf("activity under .inode/runs must not emit watch event: %q -> %q", rev, ev.Revision)

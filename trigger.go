@@ -18,6 +18,7 @@ import (
 
 type Trigger struct {
 	Name        string    `json:"name"`
+	Version     string    `json:"version,omitempty"`
 	Workflow    *Workflow `json:"workflow,omitempty"`
 	State       string    `json:"state"`
 	Current     *Record   `json:"current,omitempty"`
@@ -36,8 +37,9 @@ type triggerService struct {
 }
 
 type triggerActivation struct {
-	cancel context.CancelFunc
-	error  string
+	workflows map[string]bool
+	cancel    context.CancelFunc
+	error     string
 }
 
 func (p *Project) triggerFile(name string) (string, error) {
@@ -63,7 +65,14 @@ func (p *Project) triggerDefinitions() ([]Trigger, error) {
 		name := strings.TrimSuffix(entry.Name(), ".flow")
 		path, _ := p.triggerFile(name)
 		row := Trigger{Name: name, State: "off", Workflow: &Workflow{}}
-		if err := readYAML(path, row.Workflow); err != nil {
+		data, err := os.ReadFile(path)
+		if err == nil {
+			row.Version = version(data)
+			if err = decodeYAML(data, row.Workflow); err != nil {
+				err = fmt.Errorf("%s: %w", path, err)
+			}
+		}
+		if err != nil {
 			row.Error, row.Workflow = err.Error(), nil
 		}
 		rows = append(rows, row)
@@ -73,7 +82,7 @@ func (p *Project) triggerDefinitions() ([]Trigger, error) {
 
 func (p *Project) triggerPlan(name string, flow *Workflow) (*plan, Values, error) {
 	if len(flow.Steps) != 2 || flow.Steps["event"].Use.Name == "" || flow.Steps["run"].Use == (Definition{}) {
-		return nil, nil, fmt.Errorf("trigger %q: use two steps named event and run", name)
+		return nil, nil, Problem{Step: name, Input: "steps", Message: "use two steps named event and run"}
 	}
 	if !slices.Contains(flow.Steps["run"].After, "event") {
 		return nil, nil, Problem{Step: "run", Input: "after", Message: "add event to after so the event is read before the run starts"}
@@ -119,6 +128,7 @@ func (s *triggerService) background(ctx context.Context, entry *triggerActivatio
 			if ctx.Err() == nil {
 				entry.error = err.Error()
 				entry.cancel()
+				b.watcher.notifyRuns()
 			}
 		}
 	}()
@@ -141,7 +151,9 @@ func (b *backend) openTriggers(p *Project, runs []Record) error {
 			if err != nil {
 				return err
 			}
-			b.publish(runSummary(&runs[i]), frame)
+			r := &runs[i]
+			b.publish(runSummary(r), frame)
+			b.trackPending(p, r.ID, r.pendingStep())
 		}
 	}
 	rows, err := p.triggerDefinitions()
@@ -169,11 +181,11 @@ func (s *triggerService) state(name string, on bool) error {
 		delete(next, name)
 	}
 	data, _ := json.Marshal(next)
-	if err := writeFile(filepath.Join(s.backend.dir, ".inode", "triggers.json"), data, 0600, true); err != nil {
-		return err
+	err := writeFile(filepath.Join(s.backend.dir, ".inode", "triggers.json"), data, 0600, true)
+	if fileReplaced(err) {
+		s.on = next
 	}
-	s.on = next
-	return nil
+	return err
 }
 
 func (s *triggerService) activate(p *Project, name string) (err error) {
@@ -183,10 +195,16 @@ func (s *triggerService) activate(p *Project, name string) (err error) {
 	ctx, cancel := context.WithCancel(s.backend.ctx)
 	entry := &triggerActivation{cancel: cancel}
 	s.active[name] = entry
+	defer s.backend.watcher.notifyRuns()
 	defer func() {
 		if err != nil {
-			entry.error = err.Error()
 			cancel()
+			entry.workflows = nil
+			if s.on[name] {
+				entry.error = err.Error()
+			} else {
+				delete(s.active, name)
+			}
 		}
 	}()
 	path, err := p.triggerFile(name)
@@ -208,6 +226,10 @@ func (s *triggerService) activate(p *Project, name string) (err error) {
 			listen, err = source.plan.watch(ctx, settings)
 		}
 	}
+	if err != nil {
+		return err
+	}
+	entry.workflows, err = p.workflowRefs(Step{plan: plan})
 	if err != nil {
 		return err
 	}
@@ -261,7 +283,11 @@ func (s *triggerService) accept(ctx context.Context, p *Project, name string, pl
 	}
 	s.last = record.Created
 	e := execution{project: p, root: record}
-	if err := e.update(record, nil, true, func() {}); err != nil {
+	err = e.update(record, nil, true, func() {})
+	if fileReplaced(err) {
+		s.backend.trackPending(p, record.ID, target)
+	}
+	if err != nil {
 		return err
 	}
 	select {
@@ -269,6 +295,21 @@ func (s *triggerService) accept(ctx context.Context, p *Project, name string, pl
 	default:
 	}
 	return nil
+}
+
+func (r *Record) pendingStep() Step {
+	return Step{Use: Definition{Name: r.Node, Workflow: r.Workflow}, In: r.Inputs}
+}
+
+func (b *backend) trackPending(p *Project, id string, target Step) {
+	// Keep known references even when a signature is temporarily missing.
+	// Removal checks the current record and signatures again.
+	refs, _ := p.workflowRefs(target)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if active := b.active[id]; active != nil {
+		active.workflows = refs
+	}
 }
 
 // Return the oldest queued event, or the current run's notification channel.
@@ -318,6 +359,7 @@ func (s *triggerService) startPending(summary *Record) error {
 			b.runs[summary.ID] = Record{ID: summary.ID, Created: summary.Created, State: "corrupt", Error: err.Error()}
 		}
 		b.mu.Unlock()
+		b.watcher.notifyRuns()
 		return nil
 	}
 	if !record.pending() || record.Trigger != summary.Trigger {
@@ -439,26 +481,28 @@ func (b *backend) triggerList(p *Project) ([]Trigger, error) {
 	}
 	for i := range runs {
 		run := &runs[i]
-		row := byName[run.Trigger]
-		if row == nil {
-			continue
-		}
-		if run.pending() {
-			row.Waiting++
-		} else if run.inProgress() {
-			if row.Current == nil {
-				row.Current = run
-			}
-		} else {
-			if row.Last == nil {
-				row.Last = run
-			}
-			if row.LastFailure == nil && (run.State == "failed" || run.State == "interrupted") {
-				row.LastFailure = run
-			}
+		if row := byName[run.Trigger]; row != nil {
+			row.includeRun(run)
 		}
 	}
 	return rows, nil
+}
+
+func (row *Trigger) includeRun(run *Record) {
+	if run.pending() {
+		row.Waiting++
+	} else if run.inProgress() {
+		if row.Current == nil {
+			row.Current = run
+		}
+	} else {
+		if row.Last == nil {
+			row.Last = run
+		}
+		if row.LastFailure == nil && (run.State == "failed" || run.State == "interrupted") {
+			row.LastFailure = run
+		}
+	}
 }
 
 func (b *backend) addTrigger(p *Project, flow Workflow) (string, error) {
@@ -494,16 +538,87 @@ func (b *backend) addTrigger(p *Project, flow Workflow) (string, error) {
 	if err := os.MkdirAll(filepath.Join(p.dir, "triggers"), 0755); err != nil {
 		return "", err
 	}
-	raw, err := jsonData(any(flow))
-	var data []byte
-	if err == nil {
-		data, err = yaml.Marshal(raw)
+	path, err := p.triggerFile(name)
+	if err != nil {
+		return "", err
 	}
+	_, err = writeTrigger(path, flow, nil)
 	if err == nil {
-		path, _ := p.triggerFile(name)
-		err = writeFile(path, data, 0644, false)
+		b.watcher.notifyRuns()
 	}
 	return name, err
+}
+
+func writeTrigger(path string, flow Workflow, beforeRename func() error) (string, error) {
+	raw, err := jsonData(any(flow))
+	if err != nil {
+		return "", err
+	}
+	data, err := yaml.Marshal(raw)
+	if err != nil {
+		return "", err
+	}
+	// Stage the complete replacement before checking the on-disk version.
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".inode-")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(tmp.Name())
+	if err = tmp.Chmod(0644); err == nil {
+		_, err = tmp.Write(data)
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil && beforeRename != nil {
+		err = beforeRename()
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), path)
+	}
+	return version(data), err
+}
+
+func (b *backend) saveTrigger(p *Project, name, basedOn string, flow Workflow) (Trigger, error) {
+	s := b.triggers
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	path, err := p.triggerFile(name)
+	if err != nil {
+		return Trigger{}, err
+	}
+	if s.on[name] || s.active[name] != nil {
+		return Trigger{}, fmt.Errorf("trigger %q is on; turn it off before editing", name)
+	}
+	current, err := definitionVersion(path)
+	conflict := kindError{"conflict", fmt.Errorf("trigger %q changed on disk; refresh before saving", name)}
+	if os.IsNotExist(err) || err == nil && (basedOn == "" || current != basedOn) {
+		return Trigger{}, conflict
+	}
+	if err != nil {
+		return Trigger{}, err
+	}
+	flow.Doc = strings.TrimSpace(flow.Doc)
+	if _, _, err := p.triggerPlan(name, &flow); err != nil {
+		return Trigger{}, err
+	}
+	runs, err := b.runSummaries(p)
+	if err != nil {
+		return Trigger{}, err
+	}
+	row := Trigger{Name: name, State: "off", Workflow: &flow}
+	for i := range runs {
+		if runs[i].Trigger == name {
+			row.includeRun(&runs[i])
+		}
+	}
+	row.Version, err = writeTrigger(path, flow, func() error {
+		return b.recheckDefinition(path, basedOn, conflict)
+	})
+	if err == nil && row.Version != current {
+		b.watcher.notifyRuns()
+	}
+	return row, err
 }
 
 func (b *backend) setTrigger(p *Project, name string, on bool) error {
@@ -524,20 +639,25 @@ func (s *triggerService) switchOn(p *Project, name string, on bool) error {
 		}
 		return s.activate(p, name)
 	}
-	if err := s.state(name, false); err != nil {
+	changed := s.on[name] || s.active[name] != nil
+	err = s.state(name, false)
+	if !fileReplaced(err) {
 		return err
 	}
 	if entry := s.active[name]; entry != nil {
 		entry.cancel()
 		delete(s.active, name)
 	}
-	return nil
+	if changed {
+		s.backend.watcher.notifyRuns()
+	}
+	return err
 }
 
 func (s *triggerService) clear(p *Project, name string, syncDir func(string) error) error {
 	b := s.backend
 	var err error
-	removed := false
+	removed, cleared := false, false
 	b.mu.Lock()
 	var pending []string
 	for id, active := range b.active {
@@ -559,6 +679,10 @@ func (s *triggerService) clear(p *Project, name string, syncDir func(string) err
 		delete(b.active, id)
 		delete(b.runs, id)
 		b.mu.Unlock()
+		cleared = true
+	}
+	if cleared {
+		b.watcher.notifyRuns()
 	}
 	if removed {
 		err = errors.Join(err, syncDir(filepath.Join(p.dir, ".inode", "runs")))
@@ -580,7 +704,9 @@ func (b *backend) removeTrigger(p *Project, name string) error {
 		return err
 	}
 	path, _ := p.triggerFile(name)
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+	if err := os.Remove(path); err == nil {
+		b.watcher.notifyRuns()
+	} else if !os.IsNotExist(err) {
 		return err
 	}
 	return s.clear(p, name, syncDirectory)

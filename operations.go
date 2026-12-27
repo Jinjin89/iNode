@@ -25,6 +25,7 @@ var Operations = map[string]operation{
 	"show":            {call: (*Project).Describe},
 	"check":           {call: (*Project).Check},
 	"fits":            {call: (*Project).Fits},
+	"workflow remove": {call: (*backend).removeWorkflow, write: true},
 	"save":            {call: (*Project).Save, write: true},
 	"run":             {call: (*backend).runNode},
 	"runs":            {call: (*backend).listRuns, noCatalog: true},
@@ -53,6 +54,7 @@ var Operations = map[string]operation{
 		return b.secretChanged(name, p.RemoveSecret(name))
 	}, write: true, noCatalog: true},
 	"stop":           {call: (*backend).stop, early: true},
+	"trigger save":   {call: (*backend).saveTrigger, write: true},
 	"trigger add":    {call: (*backend).addTrigger, write: true},
 	"trigger list":   {call: (*backend).triggerList, noCatalog: true},
 	"trigger on":     {call: func(b *backend, p *Project, name string) error { return b.setTrigger(p, name, true) }},
@@ -108,7 +110,12 @@ func (p parameters) invoke(name string, args []json.RawMessage) error {
 		return fmt.Errorf("%s needs %d arguments", name, n)
 	}
 	op := Operations[name]
-	if op.write {
+	// Keep the catalog snapshot valid until a run or listener is registered.
+	admitting := name == "run" || name == "run part" || name == "runs again" || name == "runs from" || name == "trigger on"
+	if admitting {
+		p.backend.catalog.RLock()
+		defer p.backend.catalog.RUnlock()
+	} else if op.write {
 		p.backend.catalog.Lock()
 		defer p.backend.catalog.Unlock()
 	}
@@ -121,7 +128,7 @@ func (p parameters) invoke(name string, args []json.RawMessage) error {
 			var err error
 			if op.noCatalog {
 				project = &Project{dir: p.backend.dir, publish: p.backend.publish}
-			} else if op.write {
+			} else if op.write || admitting {
 				project, err = p.backend.openProject()
 			} else {
 				project, err = p.backend.project()

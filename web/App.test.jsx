@@ -56,35 +56,31 @@ vi.mock('react', () => ({
 }));
 vi.mock('./Canvas', () => ({
   Canvas: props => { harness.canvasProps = props; return null; },
-  DiagnosticAction: ({ message, onSecrets, onPlugins }) => {
-    const target = message ? diagnosticAction(message) : undefined;
-    if (target === 'Secrets' && onSecrets) return { type: 'button', props: { children: 'Open Secrets', onClick: onSecrets } };
-    if (target === 'Plugins' && onPlugins) return { type: 'button', props: { children: 'Open Plugins', onClick: onPlugins } };
-    return null;
-  },
-  Dialog: () => null,
   Field: () => null,
   Messages: () => null,
+  useCheckDelay: () => [false, vi.fn()],
   hasUnwiredOutputs: vi.fn(() => false),
+  useProposal: (workflow, edit, _s, rev) => {
+    harness.proposalRevision = rev;
+    harness.cancelProposal = vi.fn();
+    return [null, build => edit(build(workflow).workflow), null, harness.cancelProposal];
+  },
+}));
+vi.mock('./ui', async original => ({
+  ...await original(),
   owner: () => null,
   ownsPage: () => true,
   press: fn => fn(),
-  useCheckDelay: () => [false, vi.fn()],
   useReply: (operation, args, receive, fail) => {
     if (operation) {
       harness.replies.push([operation, ...args]);
       harness.replyHandlers.push([operation, receive, fail]);
     }
   },
-  useProposal: (workflow, edit, _s, rev) => {
-    harness.proposalRevision = rev;
-    harness.cancelProposal = vi.fn();
-    return [null, build => edit(build(workflow).workflow), null, harness.cancelProposal];
-  },
   useShortcuts: handlers => { harness.shortcuts = handlers; },
 }));
 vi.mock('./client', () => ({
-  op: { 'plugins inspect': 'plugins inspect', search: 'search', add: 'add', plugins: 'plugins', help: 'help', nodes: 'nodes', runs: 'runs', show: 'show', save: 'save', check: 'check', run: 'run', 'run part': 'run part', 'runs follow': 'runs follow', 'runs show': 'runs show', 'runs from': 'runs from', 'runs again': 'runs again', 'runs stop': 'runs stop', watch: 'watch', 'secret list': 'secret list', 'trigger list': 'trigger list', 'trigger add': 'trigger add', 'trigger on': 'trigger on', 'trigger off': 'trigger off', 'trigger clear': 'trigger clear', 'trigger remove': 'trigger remove' },
+  op: { 'workflow remove': 'workflow remove', 'trigger save': 'trigger save', 'plugins inspect': 'plugins inspect', search: 'search', add: 'add', plugins: 'plugins', help: 'help', nodes: 'nodes', runs: 'runs', show: 'show', save: 'save', check: 'check', run: 'run', 'run part': 'run part', 'runs follow': 'runs follow', 'runs show': 'runs show', 'runs from': 'runs from', 'runs again': 'runs again', 'runs stop': 'runs stop', watch: 'watch', 'secret list': 'secret list', 'trigger list': 'trigger list', 'trigger add': 'trigger add', 'trigger on': 'trigger on', 'trigger off': 'trigger off', 'trigger clear': 'trigger clear', 'trigger remove': 'trigger remove' },
   call: (operation, ...args) => {
     harness.calls.push([operation, ...args]);
     return harness.callImpl(operation, ...args);
@@ -103,7 +99,8 @@ vi.mock('./Icon', () => ({ Icon: () => null }));
 
 import { Plugins, PluginInspection, inspectSourceWith } from './Plugins';
 import { App } from './App';
-import { Canvas, DiagnosticAction, hasUnwiredOutputs } from './Canvas';
+import { Canvas, hasUnwiredOutputs } from './Canvas';
+import { DiagnosticAction } from './ui';
 import { When } from './When';
 import { Runs } from './Runs';
 import { Secrets } from './Secrets';
@@ -869,23 +866,19 @@ it('shows empty Run outputs hint only on finished workflow runs with no declared
   // Open a finished empty-output workflow run -> shows hint.
   harness.canvasProps.onOpenRun('r-empty');
   renderApp();
-  // Seed record slot directly to simulate finished workflow run vs standalone vs failed.
-  harness.slots[3] = { id: 'r-empty', node: 'w', state: 'done', workflow: wf, inputs: {}, outputs: {}, steps: {} };
-  renderApp();
+  followRecord({ id: 'r-empty', node: 'w', state: 'done', workflow: wf, inputs: {}, outputs: {}, steps: {} });
   const outputs = () => findProps(harness.rendered, el => el.type === 'details' && el.props.className === 'report run-outputs');
   expect(outputs().open).toBe(false);
   expect(findProps(outputs().children, el => el.type === 'summary').children).toBe('Run outputs · None declared (showing last step)');
   expect(findProps(harness.rendered, el => el.props?.className === 'empty-outputs')).toBeTruthy();
 
   // Standalone node run (no workflow) -> does not show hint.
-  harness.slots[3] = { id: 'r-empty', node: 'noop', state: 'done', inputs: {}, outputs: {} };
-  renderApp();
+  followRecord({ id: 'r-empty', node: 'noop', state: 'done', inputs: {}, outputs: {} });
   expect(outputs().open).toBe(true);
   expect(findProps(harness.rendered, el => el.props?.className === 'empty-outputs')).toBeNull();
 
   // Failed workflow run -> does not show hint, and missing-plugin error renders Open Plugins button.
-  harness.slots[3] = { id: 'r-empty', node: 'w', state: 'failed', workflow: wf, inputs: {}, outputs: {}, error: 'plugin "openai" is listed but not installed; Add the plugin again' };
-  renderApp();
+  followRecord({ id: 'r-empty', node: 'w', state: 'failed', workflow: wf, inputs: {}, outputs: {}, error: 'plugin "openai" is listed but not installed; Add the plugin again' });
   expect(findProps(harness.rendered, el => el.props?.className === 'empty-outputs')).toBeNull();
   expect(findProps(harness.rendered, el => el.type === DiagnosticAction && DiagnosticAction(el.props)?.props?.children === 'Open Plugins')).toBeTruthy();
 });
@@ -1259,6 +1252,54 @@ it('retains drafts outside removable/morphed Field widgets, blocks Save/Run unti
   expect(findProps(harness.rendered, el => el.props?.className === 'save-state')?.children).toBe('Saved');
 });
 
+it('separates run pushes from catalog changes and refreshes both after a watch reconnect', async () => {
+  vi.useFakeTimers();
+  try {
+    let push, disconnect, runs = 7;
+    harness.callImpl = op => (async function* () {
+      if (op === 'nodes' || op === 'runs') yield [];
+      if (op === 'watch') {
+        yield { revision: 'same', runs };
+        while (true) yield await new Promise((resolve, reject) => { push = resolve; disconnect = reject; });
+      }
+    })();
+    renderApp();
+    await flush(10);
+    const catalog = harness.canvasProps.catalog;
+    const initial = harness.canvasProps.revision;
+    button('Runs').onClick();
+    renderApp();
+    const first = screenProps(Runs).runsRevision;
+    harness.calls = [];
+    push({ revision: 'same', runs: ++runs });
+    await flush();
+    const second = screenProps(Runs).runsRevision;
+    expect(second).not.toBe(first);
+    button('When').onClick();
+    renderApp();
+    expect(screenProps(When)).toMatchObject({ revision: initial, runsRevision: second });
+    button('Canvas').onClick();
+    renderApp();
+    expect(harness.canvasProps.catalog).toBe(catalog);
+    expect(harness.canvasProps.revision).toBe(initial);
+    expect(harness.calls).not.toContainEqual(['nodes']);
+    disconnect(new Error('offline'));
+    await flush();
+    await vi.advanceTimersByTimeAsync(1500);
+    await flush();
+    expect(harness.calls.filter(([op]) => op === 'nodes')).toHaveLength(1);
+    const reconnected = harness.canvasProps.revision;
+    expect(reconnected).not.toBe(initial);
+    button('When').onClick();
+    renderApp();
+    expect(screenProps(When).runsRevision).not.toBe(second);
+    expect(screenProps(When).revision).toBe(reconnected);
+    button('Plugins').onClick();
+    renderApp();
+    expect(screenProps(Plugins).revision).toBe(reconnected);
+  } finally { vi.useRealTimers(); }
+});
+
 it('propagates revision to When and Secrets and refreshes them on revision change (#J)', async () => {
   let pushWatch;
   harness.callImpl = operation => (async function* () {
@@ -1282,18 +1323,12 @@ it('propagates revision to When and Secrets and refreshes them on revision chang
   await flush(6);
   expect(findProps(harness.rendered, el => el.type === Secrets)?.revision).toBe('rev2');
 
-  // Verify real Secrets and When register revision-dependent useReply callbacks.
   const { Secrets: RealSecrets } = await vi.importActual('./Secrets');
   const { When: RealWhen } = await vi.importActual('./When');
   const secSlots = [];
-  harness.replyHandlers = [];
-  runIn(secSlots, () => RealSecrets({ perform: fn => fn(), pending: [], ask: () => {}, fail: () => {}, revision: 'r1' }));
-  const firstSecretCb = harness.replyHandlers.find(([opName]) => opName === 'secret list')?.[1];
-  harness.replyHandlers = [];
-  runIn(secSlots, () => RealSecrets({ perform: fn => fn(), pending: [], ask: () => {}, fail: () => {}, revision: 'r2' }));
-  const secondSecretCb = harness.replyHandlers.find(([opName]) => opName === 'secret list')?.[1];
-  expect(typeof firstSecretCb).toBe('function');
-  expect(secondSecretCb).not.toBe(firstSecretCb);
+  harness.calls = [];
+  for (const revision of ['r1', 'r2']) runIn(secSlots, () => RealSecrets({ pending: [], fail: vi.fn(), revision }));
+  expect(harness.calls).toEqual([['secret list'], ['secret list']]);
 
   const whenSlots = [];
   runIn(whenSlots, () => RealWhen({ catalog: [], onSave: () => {}, perform: fn => fn(), pending: [], ask: () => {}, fail: () => {}, showRun: () => {}, showRuns: () => {}, revision: 'r1' }));
@@ -1754,6 +1789,56 @@ it('rechecks required run inputs after blur and submits the corrected value once
   expect(harness.calls.some(([op]) => op === 'run')).toBe(false);
   await submit(2);
   expect(harness.calls.filter(([op]) => op === 'run')).toEqual([['run', 'w', { count: 2 }, 'w', 'v1']]);
+});
+
+it('removes the exact confirmed double-suffix file and tracks that workflow until completion', async () => {
+  const delayed = Promise.withResolvers();
+  const node = { name: 'x.flow', version: 'identical', workflow: {} };
+  harness.callImpl = op => (async function* () {
+    if (op === 'nodes') yield [node, { ...node, name: 'x' }];
+    if (op === 'workflow remove') await delayed.promise;
+  })();
+  renderApp();
+  await flush(8);
+  harness.canvasProps.onRemoveWorkflow(node);
+  renderApp();
+  expect(JSON.stringify(findProps(harness.rendered, el => el.props?.label === 'Remove workflow?'))).toContain('x.flow.flow');
+  button('Remove workflow').onClick();
+  renderApp();
+  expect(harness.calls).toContainEqual(['workflow remove', 'x.flow.flow', 'identical']);
+  expect(harness.canvasProps.removingWorkflows).toContain('workflow remove:x.flow');
+  delayed.resolve();
+  await flush(10);
+  expect(harness.canvasProps.removingWorkflows).not.toContain('workflow remove:x.flow');
+});
+
+it.each(['removed', 'conflict', 'referenced'])('confirms workflow removal against its catalog version (%s)', async outcome => {
+  const workflow = { steps: { read: { use: 'noop' } } };
+  const node = { name: 'saved', version: 'v1', workflow };
+  const diagnostic = outcome === 'conflict' ? 'saved changed on disk' : 'trigger daily uses saved';
+  let nodes = [node];
+  harness.callImpl = op => (async function* () {
+    if (op === 'show') yield node;
+    if (op === 'nodes') yield nodes;
+    if (op === 'workflow remove') {
+      if (outcome !== 'removed') throw Object.assign(new Error(diagnostic), { kind: outcome });
+      nodes = [];
+    }
+  })();
+  await openSaved(workflow);
+  harness.canvasProps.onRemoveWorkflow(node);
+  renderApp();
+  expect(findProps(harness.rendered, el => el.props?.label === 'Remove workflow?')).toBeTruthy();
+  expect(harness.calls).toEqual([]);
+  button('Remove workflow').onClick();
+  await flush(10);
+  expect(harness.calls[0]).toEqual(['workflow remove', 'saved.flow', 'v1']);
+  expect(harness.calls.some(([op]) => op === 'nodes')).toBe(outcome !== 'referenced');
+  expect(harness.canvasProps.workflow).toEqual(workflow);
+  if (outcome === 'removed') {
+    expect(harness.canvasProps.catalog).toEqual([]);
+    expect(JSON.stringify(findProps(harness.rendered, el => el.props?.className === 'notice disk-change'))).toContain('was removed on disk');
+  } else expect(findProps(harness.rendered, el => el.props?.role === 'alert').children[0].props.children[0]).toBe(diagnostic);
 });
 
 it.each(['v1', undefined])('only offers confirmed repair for a broken workflow with a version (%s)', async version => {
@@ -3563,6 +3648,139 @@ it('opens an empty trigger list once, keeps event data in the field header and r
   expect(byLabel('Node to run').value).toBe('');
 });
 
+it.each(['away', 'remounted', 'showing a stale snapshot'])('guards a removed trigger when removal finishes while When is %s', async timing => {
+  const { When: RealWhen, triggerDraft } = await vi.importActual('./When');
+  const workflow = triggerDraft('notify');
+  workflow.steps.event.use = 'timer';
+  const row = { name: 'daily', workflow, version: 'v1', state: 'off' };
+  const delayed = Promise.withResolvers();
+  harness.callImpl = async function* (operation) {
+    if (operation === 'trigger remove') await delayed.promise;
+  };
+  const complete = async () => { delayed.resolve(); await flush(8); renderApp(); };
+  let slots = [];
+  const draw = () => runIn(slots, () => RealWhen(screenProps(When)));
+  const list = () => harness.replyHandlers.findLast(([op]) => op === 'trigger list')[1];
+  const edit = () => findProps(draw(), el => el.props?.children === 'Edit');
+  renderApp();
+  await flush(8);
+  button('When').onClick();
+  renderApp();
+  draw();
+  const original = list();
+  original([row]);
+  renderApp();
+  const staleEdit = edit();
+  findProps(draw(), el => el.props?.children === 'Remove').onClick();
+  renderApp();
+  button('Remove trigger').onClick();
+  renderApp();
+  expect(screenProps(When).pending).toContain('trigger remove:daily');
+  screenProps(When).showSecrets();
+  renderApp();
+  expect(screenProps(Secrets)).toBeTruthy();
+  if (timing === 'away') await complete();
+  button('When').onClick();
+  renderApp();
+  slots = [];
+  draw();
+  const stale = timing === 'away' ? original : list();
+  if (timing === 'showing a stale snapshot') {
+    stale([row]);
+    expect(edit().disabled).toBe(true);
+  }
+  if (timing !== 'away') await complete();
+  expect(edit()).toBeNull();
+  const fresh = list();
+  stale([row]);
+  expect(edit()).toBeNull();
+  staleEdit.onClick();
+  renderApp();
+  expect(screenProps(When).editing).toBeNull();
+  fresh([{ ...row, version: 'v2' }]);
+  expect(edit().disabled).toBe(false);
+  edit().onClick();
+  renderApp();
+  expect(screenProps(When).editing).toMatchObject({ name: 'daily', version: 'v2' });
+});
+
+it.each([undefined, 'trigger changed on disk', 'Failed to fetch'])('clears only the trigger list error on retry (newer action error %s)', async newer => {
+  const { useReply } = await vi.importActual('./ui');
+  renderApp();
+  await flush(8);
+  button('When').onClick();
+  renderApp();
+  const { fail, perform } = screenProps(When);
+  const alert = () => findProps(harness.rendered, el => el.props?.role === 'alert')?.children[0].props.children[0];
+  const receive = vi.fn();
+  let offline = true;
+  harness.callImpl = async function* (operation) {
+    if (operation !== 'trigger list') return;
+    if (offline) throw new Error('Failed to fetch');
+    yield [];
+  };
+  vi.useFakeTimers();
+  try {
+    runIn([], () => useReply('trigger list', [], receive, fail, true));
+    await vi.advanceTimersByTimeAsync(10);
+    renderApp();
+    expect(alert()).toBe('Failed to fetch');
+    if (newer) await perform(async () => { throw new Error(newer); }, 'trigger save');
+    offline = false;
+    await vi.advanceTimersByTimeAsync(1500);
+    renderApp();
+    expect(receive).toHaveBeenCalledExactlyOnceWith([]);
+    expect(alert()).toBe(newer);
+  } finally { vi.useRealTimers(); }
+});
+
+it.each([false, true])('keeps the trigger edit target through Secrets and reconciles its save (continued typing %s)', async typing => {
+  const { When: RealWhen, triggerDraft } = await vi.importActual('./When');
+  const workflow = triggerDraft('notify');
+  workflow.steps.event.use = 'timer';
+  const delayed = Promise.withResolvers();
+  harness.callImpl = op => (async function* () { if (op === 'trigger save') yield delayed.promise; })();
+  renderApp();
+  await flush(8);
+  button('When').onClick();
+  renderApp();
+  const draw = slots => runIn(slots, () => RealWhen(screenProps(When)));
+  const initial = [];
+  draw(initial);
+  harness.replyHandlers.findLast(([op]) => op === 'trigger list')[1]([{ name: 'daily', workflow, version: 'v1', state: 'off' }]);
+  renderApp();
+  findProps(draw(initial), el => el.props?.children === 'Edit').onClick();
+  renderApp();
+  screenProps(When).showSecrets();
+  renderApp();
+  button('When').onClick();
+  renderApp();
+  const reopened = [];
+  const form = findProps(draw(reopened), el => el.type === 'form');
+  expect(findProps(form.children, el => el.props?.children === 'Save trigger')).toBeTruthy();
+  form.onSubmit({ preventDefault() {}, currentTarget: { checkValidity: () => true } });
+  harness.replyHandlers.findLast(([op]) => op === 'check')[1](emptyReport);
+  draw(reopened);
+  renderApp();
+  if (typing) {
+    findProps(draw(reopened), el => el.props?.['aria-label'] === 'Trigger note').onChange({ target: { value: 'Still typing' } });
+    renderApp();
+  }
+  const saved = { ...workflow, doc: 'Normalized' };
+  delayed.resolve({ version: 'v2', workflow: saved });
+  await flush(8);
+  expect(harness.calls).toContainEqual(['trigger save', 'daily', 'v1', workflow]);
+  if (typing) {
+    expect(screenProps(When).editing).toMatchObject({ name: 'daily', version: 'v2', original: content(saved) });
+    expect(screenProps(When).draft.doc).toBe('Still typing');
+    expect(screenProps(When).composerOpen).toBe(true);
+    return;
+  }
+  expect(screenProps(When).editing).toBeNull();
+  expect(screenProps(When).composerOpen).toBe(false);
+  expect(screenProps(When).draft).toEqual(triggerDraft());
+});
+
 it('groups trigger cards, keeps the last failure and confirms replacing a note-only draft', async () => {
   const { When: RealWhen, triggerDraft } = await vi.importActual('./When');
   const slots = [], ask = vi.fn(), showRuns = vi.fn(), showRun = vi.fn();
@@ -4019,7 +4237,7 @@ it('sends a saved full run to When once without validating the hidden editor', a
 });
 
 it('opens Secrets with the missing name and clears the preset on normal navigation', async () => {
-  const { DiagnosticAction: Action } = await vi.importActual('./Canvas');
+  const { DiagnosticAction: Action } = await vi.importActual('./ui');
   renderApp();
   harness.canvasProps.onDraftChange('draft', { text: '{bad', detached: true });
   renderApp();

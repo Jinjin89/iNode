@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { Canvas, DiagnosticAction, Dialog, Field, hasUnwiredOutputs, owner, ownsPage, press, useReply, useShortcuts } from './Canvas';
+import { Canvas, Field, hasUnwiredOutputs } from './Canvas';
+import { DiagnosticAction, Dialog, invalidateSecrets, owner, ownsPage, press, useErrorMessage, useReply, useShortcuts } from './ui';
 import { call, op } from './client';
 import { boundaryCards, parseBoundaryCard, content, draftTarget, emptyReport, firstMissingRequiredInput, formatPartError, handle, history, inputValues, isCorruptRun, isPartInputError, findShortcuts, keysText, problemTarget, runMessages, runTrail, runWorkflow, set, shortcut, tip, type, upstreamInputs, upstreamSteps, workflowDescription } from './model';
-import { hasTriggerDraft, triggerDraft, When } from './When';
+import { hasTriggerDraft, triggerDraft, useTriggerMutations, When } from './When';
 import { Secrets } from './Secrets';
 import { Runs } from './Runs';
 import { Duration, Value } from './Value';
@@ -106,7 +107,11 @@ export function App() {
   const [partTarget, setPartTarget] = useState(null);
   const [stepRun, setStepRun] = useState(null);
   const [checked, setChecked] = useState({ document: null, revision: '', report: emptyReport });
-  const [revision, setRevision] = useState('');
+  const [projectRevision, setRevision] = useState('');
+  const [runsRev, setRunsRev] = useState(0);
+  const [reconnectSeq, setReconnectSeq] = useState(0);
+  const revision = reconnectSeq ? projectRevision + ':' + reconnectSeq : projectRevision;
+  const runsRevision = runsRev + ':' + reconnectSeq;
   const [diskChange, setDiskChange] = useState(null);
   const [dismissedDiskVersion, setDismissedDiskVersion] = useState('');
   const [runError, setRunError] = useState('');
@@ -116,7 +121,7 @@ export function App() {
   const [pendingSource, setPendingSource] = useState(null);
   const [preview, setPreview] = useState(null);
   const [returnRun, setReturnRun] = useState(null);
-  const [error, setError] = useState('');
+  const [error, setError] = useErrorMessage();
   const [pending, setPending] = useState([]);
   const [confirmation, setConfirmation] = useState(null);
   const confirmationRef = useRef(null);
@@ -136,10 +141,12 @@ export function App() {
   const [whenPreset, setWhenPreset] = useState(null), [secretPreset, setSecretPreset] = useState(null);
   const [whenDraft, setWhenDraft] = useState(triggerDraft);
   const [whenFieldDrafts, setWhenFieldDrafts] = useState({});
+  const [whenEditing, setWhenEditing] = useState(null);
+  const triggerMutations = useTriggerMutations();
   const [whenComposerOpen, setWhenComposerOpen] = useState(null);
   const whenDraftRef = useRef(null);
-  if (whenDraftRef.current?.draft !== whenDraft || whenDraftRef.current.fields !== whenFieldDrafts || whenDraftRef.current.open !== whenComposerOpen) {
-    whenDraftRef.current = { draft: whenDraft, fields: whenFieldDrafts, open: whenComposerOpen };
+  if (whenDraftRef.current?.draft !== whenDraft || whenDraftRef.current.fields !== whenFieldDrafts || whenDraftRef.current.open !== whenComposerOpen || whenDraftRef.current.editing !== whenEditing) {
+    whenDraftRef.current = { draft: whenDraft, fields: whenFieldDrafts, open: whenComposerOpen, editing: whenEditing };
   }
   const presetSeq = useRef(0);
   const previewSeq = useRef(0);
@@ -421,37 +428,33 @@ export function App() {
     });
   };
   const validWorkflowNode = (node, name) => !!node && !node.problem && node.name === name && !!node.workflow && !!node.version;
-  const open = async (name, back, focusStep) => {
+  const loadWorkflow = async (name, { back, focusStep, reload = false } = {}) => {
+    const startKey = reload ? latest.current.opened.key : null;
     const startNav = ++navSeq.current, startDoc = docId.current, startCatalog = latestCatalog.current;
+    const stale = () => navSeq.current !== startNav || docId.current !== startDoc
+      || reload && latest.current.opened.key !== startKey;
+    let node, showError;
     try {
-      for await (const node of call(op.show, name)) {
-        if (navSeq.current !== startNav || docId.current !== startDoc) return;
-        if (validWorkflowNode(node, name)) {
-          confirmReplace(node, { back, focusStep, startNav, startDoc, startCatalog });
-          return;
-        }
-        if (latest.current.opened.name === name && latest.current.opened.version) {
-          setDiskChange({ name, version: '', kind: node ? 'broken' : 'deleted' });
-          return;
-        }
-        throw new Error(`"${name}" is not an editable workflow.`);
-      }
-    } catch (showError) {
-      if (navSeq.current !== startNav || docId.current !== startDoc) return;
-      let fallback;
-      for await (const nodes of call(op.nodes)) {
-        if (navSeq.current !== startNav || docId.current !== startDoc) return;
-        fallback = nodes.find(node => validWorkflowNode(node, name));
-      }
-      if (navSeq.current !== startNav || docId.current !== startDoc) return;
-      if (fallback) { confirmReplace(fallback, { back, focusStep, startNav, startDoc, startCatalog }); return; }
-      if (latest.current.opened.name === name && latest.current.opened.version) {
+      for await (node of call(op.show, name)) {}
+    } catch (error) { showError = error; }
+    if (stale()) return;
+    // A cycle can prevent show from describing an otherwise editable workflow.
+    if (showError || !node || !validWorkflowNode(node, name) && !reload && latest.current.opened.name !== name) {
+      try {
+        for await (const nodes of call(op.nodes)) node = nodes.find(item => item.name === name);
+      } catch (error) {
+        if (stale()) return;
+        if (!reload) throw error;
         setDiskChange({ name, version: '', kind: 'broken' });
         return;
       }
-      if (docId.current === startDoc && latestCatalog.current !== startCatalog) reconcileOpen(latestCatalog.current);
-      throw showError;
     }
+    if (stale()) return;
+    if (validWorkflowNode(node, name)) {
+      confirmReplace(node, { back, focusStep, startNav, startDoc, startCatalog, startKey, requireDiskChange: reload });
+    } else if (latest.current.opened.name === name && latest.current.opened.version) {
+      setDiskChange({ name, version: '', kind: node ? 'broken' : 'deleted' });
+    } else throw showError || new Error('"' + name + '" is not an editable workflow.');
   };
   const inspectWorkflow = name => perform(async () => {
     if (startingRun) return;
@@ -474,37 +477,6 @@ export function App() {
     if (enterInputs || loadingInputs) cancelInputs();
     setInspectedNode(null);
   };
-  const reloadFromDisk = name => perform(async () => {
-    const startKey = latest.current.opened.key;
-    const startNav = ++navSeq.current, startDoc = docId.current, startCatalog = latestCatalog.current;
-    let loaded, failKind;
-    try {
-      let node;
-      for await (node of call(op.show, name)) {}
-      if (latest.current.opened.key !== startKey || navSeq.current !== startNav || docId.current !== startDoc) return;
-      if (validWorkflowNode(node, name)) loaded = node;
-      else if (node && !node.workflow) failKind = 'broken';
-    } catch {}
-    if (latest.current.opened.key !== startKey || navSeq.current !== startNav || docId.current !== startDoc) return;
-    if (!loaded && !failKind) {
-      try {
-        let nodes = [];
-        for await (nodes of call(op.nodes)) {}
-        if (latest.current.opened.key !== startKey || navSeq.current !== startNav || docId.current !== startDoc) return;
-        const fallback = nodes.find(item => validWorkflowNode(item, name));
-        if (fallback) loaded = fallback;
-        else failKind = nodes.some(item => item.name === name) ? 'broken' : 'deleted';
-      } catch {
-        failKind = 'broken';
-      }
-    }
-    if (latest.current.opened.key !== startKey || navSeq.current !== startNav || docId.current !== startDoc) return;
-    if (!loaded) {
-      if (latest.current.opened.name === name) setDiskChange({ name, version: '', kind: failKind || 'deleted' });
-      return;
-    }
-    confirmReplace(loaded, { startNav, startDoc, startCatalog, startKey, requireDiskChange: true });
-  }, 'open');
   const reconcileOpen = nodes => {
     const cur = latest.current;
     if (saveInFlight.current || !cur.opened.name || !cur.opened.version) return;
@@ -565,18 +537,27 @@ export function App() {
   }, [refreshCatalog]);
   useEffect(() => {
     if (!op.watch) return;
-    let active = true, stream, timer, lastRev = null;
+    let active = true, stream, timer, lastRev = null, lastRuns = null;
     const connect = async () => {
-      stream = call(op.watch);
+      let first = true;
       try {
+        stream = call(op.watch);
         for await (const event of stream) {
           if (!active) return;
           const nextRev = event?.revision || '';
-          if (lastRev === null || nextRev !== lastRev) {
+          const runs = event?.runs ?? 0;
+          if (runs !== lastRuns) {
+            lastRuns = runs;
+            setRunsRev(runs);
+          }
+          if (first && lastRev !== null) setReconnectSeq(seq => seq + 1);
+          if (first || nextRev !== lastRev) {
+            invalidateSecrets();
             lastRev = nextRev;
             setRevision(nextRev);
             refreshCatalog(true);
           }
+          first = false;
         }
       } catch {}
       if (active) timer = setTimeout(connect, 1500);
@@ -914,7 +895,7 @@ export function App() {
     const step = trail.at(-1)?.path[innerEntry?.path.length ?? 0]
       || Object.keys(target.steps || {}).find(key => ['failed', 'interrupted'].includes(target.steps[key]?.state));
     if (innerTarget || !record.unsaved && catalog.some(node => node.name === record.node && node.version && !node.problem)) {
-      return perform(() => open(target.node, back, step), 'open');
+      return perform(() => loadWorkflow(target.node, { back, focusStep: step }), 'open');
     }
     leave(() => replace({ name: '', version: '', workflow: record.workflow }, back, step));
   };
@@ -1061,10 +1042,21 @@ export function App() {
     redo: () => { if (idle() && !enterInputs) press(() => dispatch({ type: 'redo' })); else return false; },
     help: () => { if (!ownsPage()) return false; setKeys(true); },
   });
+  const removeWorkflow = ({ name, version }) => ask('Remove workflow?', 'Remove “' + name + '.flow” from this project? This cannot be undone.',
+    'Remove workflow', () => perform(async () => {
+      try {
+        for await (const _ of call(op['workflow remove'], name + '.flow', version)) {}
+      } catch (error) {
+        if (error?.kind === 'conflict') refreshCatalog(true);
+        throw error;
+      }
+      await refreshCatalog(true);
+    }, 'workflow remove:' + name));
   const catalogActions = {
+    onRemoveWorkflow: removeWorkflow, removingWorkflows: pending,
     runInputsOpen: !runId && enterInputs, canvasCovered: !runId && enterInputs && narrow,
     availablePlugins, onAddPlugin: addPluginFromCanvas, onInspect: inspectWorkflow, onRunNode: runStandaloneNode,
-    onOpen: name => perform(() => open(name), 'open'), opening: pending.includes('open'),
+    onOpen: name => perform(() => loadWorkflow(name), 'open'), opening: pending.includes('open'),
   };
   const cancelInputLookup = () => {
     const { startingRun, loadingInputs, runRequest, standaloneNode } = latest.current;
@@ -1094,9 +1086,13 @@ export function App() {
     </div>;
   })}</div>;
   const visit = navSeq.current, composer = whenDraftRef.current;
-  const addedTrigger = submitted => {
-    // The request may finish after leaving When, reopening the form or editing a field.
-    if (whenDraftRef.current !== composer || composer.draft !== submitted || (latest.current.screen === 'When' && navSeq.current !== visit)) return false;
+  const finishedTrigger = (submitted, removed) => {
+    // The composer outlives the When screen. Never reset a later editing session.
+    if (removed) {
+      if (!composer.editing || whenDraftRef.current.editing?.session !== composer.editing.session) return false;
+    } else if (whenDraftRef.current !== composer || composer.draft !== submitted
+      || !composer.editing && latest.current.screen === 'When' && navSeq.current !== visit) return false;
+    setWhenEditing(null);
     setWhenDraft(triggerDraft());
     setWhenFieldDrafts({});
     setWhenComposerOpen(false);
@@ -1141,7 +1137,7 @@ export function App() {
         </> : inspectedNode ? <>
           <div><small>Plugin workflow · Read-only</small><strong>{inspectedNode.name}</strong></div>
           <button className="primary" disabled={pending.includes('save')} onClick={() => saveAs(() => inspectedNode.workflow, async savedName => {
-            await open(savedName);
+            await loadWorkflow(savedName);
             return true;
           })}>Save a copy</button>
           <button title={tip('close', 'Back to editing')} onClick={closeInspection}>Back to editing</button>
@@ -1196,7 +1192,7 @@ export function App() {
             : diskBanner.kind === 'deleted' ? `${diskBanner.name} was removed on disk.`
             : `${diskBanner.name} on disk has errors and could not be loaded.`}</span>
           <div className="row">
-            {diskBanner.kind === 'changed' ? <button type="button" onClick={() => reloadFromDisk(diskBanner.name)}>Reload from disk</button>
+            {diskBanner.kind === 'changed' ? <button type="button" onClick={() => perform(() => loadWorkflow(diskBanner.name, { reload: true }), 'open')}>Reload from disk</button>
               : <button type="button" onClick={() => saveAs()}>Save as</button>}
             <button type="button" className="quiet" onClick={() => setDismissedDiskVersion(diskKey(diskBanner))}>Dismiss</button>
           </div>
@@ -1210,7 +1206,7 @@ export function App() {
             inspectedNode && !runId ? <Canvas key={'inspect:' + inspectedNode.name} workflow={inspectedNode.workflow} workflowName={inspectedNode.name} catalog={catalog} readOnlyMode="plugin" revision={revision} {...catalogActions} /> :
             <Canvas key={runId && (!fromEditor || runPath.length) ? runId + JSON.stringify(runPath) : opened.key} workflowName={runId ? '' : opened.name || ''} workflow={fromEditor && !runPath.length && !record?.step ? { ...viewed, view: workflow.view } : viewed} catalog={catalog}
               livePickRef={livePickRef} editorSelectionRef={editorSelectionRef}
-              onEdit={runId ? undefined : setWorkflow} record={shown} stepRun={runId || stepRunHidden ? undefined : stepRun} onDismissStepRun={dismissStepRun} onOpenRun={openFullRun} openRunDisabled={startingRun} onRetryFollow={retryFollow}
+              onEdit={runId ? undefined : setWorkflow} record={shown} runId={runId} runPath={runPath} stepRun={runId || stepRunHidden ? undefined : stepRun} onDismissStepRun={dismissStepRun} onOpenRun={openFullRun} openRunDisabled={startingRun} onRetryFollow={retryFollow}
               onStopLiveRun={stopLiveRun} stoppingLiveRun={stoppingLiveRun} onTriggerFromRun={openTriggerFromRun}
               onRunPart={runId ? undefined : runTo} runningPart={launchLocked} runPartTitle={liveActive ? runReason : undefined}
               revision={revision} drafts={runId ? undefined : drafts} onDraftChange={runId ? undefined : updateDraft} onManageSecrets={openSecrets} onOpenPlugins={() => navigate('Plugins')} onCatalogChanged={refreshCatalog}
@@ -1222,7 +1218,7 @@ export function App() {
             <summary>{emptyOutputs ? 'Run outputs · None declared (showing last step)' : 'Run outputs'}</summary>
             {emptyOutputs
               ? <p className="empty-outputs">No workflow outputs declared. Showing the last finished step above — use Give this back while editing to return outputs from this workflow.</p>
-              : <Value value={shown.outputs ?? undefined} port={{ fields: workflowDescription(report)?.outputs }} />}
+              : <Value runId={runId} scope={[runPath, 'outputs']} value={shown.outputs ?? undefined} port={{ fields: workflowDescription(report)?.outputs }} />}
           </details>}
           {!runId && enterInputs && <form id="run-inputs" key={runPromptKey} className="run-panel" noValidate onKeyDown={inputKeyDown} onSubmit={event => {
             if (event.target !== event.currentTarget) return;
@@ -1255,15 +1251,15 @@ export function App() {
           </form>}
         </div>
       </section>
-    </div> : screen === 'Runs' ? <Runs showRun={(id, origin) => {
+    </div> : screen === 'Runs' ? <Runs runsRevision={runsRevision} showRun={(id, origin) => {
       if (latest.current.screen === 'Runs' && visit === navSeq.current) showRun(id, null, origin || { kind: 'runs' });
     }} fail={setError}
       perform={perform} pending={pending} ask={ask} filters={runFilters} onFiltersChange={setRunFilters} /> : screen === 'When' ?
-      <When catalog={catalog} showSecrets={openSecrets} onSave={saveAs} perform={perform} pending={pending} ask={ask} fail={setError}
-        draft={whenDraft} setDraft={setWhenDraft} composerOpen={whenComposerOpen} setComposerOpen={setWhenComposerOpen}
+      <When mutations={triggerMutations} runsRevision={runsRevision} catalog={catalog} showSecrets={openSecrets} onSave={saveAs} perform={perform} pending={pending} ask={ask} fail={setError}
+        draft={whenDraft} setDraft={setWhenDraft} editing={whenEditing} setEditing={setWhenEditing} composerOpen={whenComposerOpen} setComposerOpen={setWhenComposerOpen}
         drafts={whenFieldDrafts} onDraftChange={(id, entry) => setWhenFieldDrafts(previous => changeDraft(previous, id, entry))}
         clearDrafts={step => setWhenFieldDrafts(previous => step ? Object.fromEntries(Object.entries(previous).filter(([, entry]) => entry.rootStep !== step)) : {})}
-        onAdded={addedTrigger}
+        onFinished={finishedTrigger}
         preset={whenPreset} onPresetApplied={() => setWhenPreset(null)} showRun={id => showRun(id, null, { kind: 'when' })}
         showRuns={name => { setRunFilters({ node: '', state: '', trigger: name }); setScreen('Runs'); }} revision={revision} /> : screen === 'Secrets' ?
       <Secrets presetName={secretPreset?.name} presetId={secretPreset?.id} perform={perform} pending={pending} ask={ask} fail={setError} revision={revision} /> :

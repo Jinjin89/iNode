@@ -20,6 +20,7 @@ import (
 
 type WatchEvent struct {
 	Revision string `json:"revision"`
+	Runs     uint64 `json:"runs"`
 }
 
 type watchState struct {
@@ -33,6 +34,7 @@ type projectWatcher struct {
 	ctx      context.Context
 	mu       sync.Mutex
 	revision string
+	runs     uint64
 	running  bool
 	subs     map[chan WatchEvent]struct{}
 	stop     chan struct{}
@@ -63,7 +65,7 @@ func (w *projectWatcher) subscribe() (chan WatchEvent, WatchEvent, bool) {
 		w.done = make(chan struct{})
 		go w.loop(w.stop, w.done, state)
 	}
-	event := WatchEvent{Revision: w.revision}
+	event := WatchEvent{Revision: w.revision, Runs: w.runs}
 	w.subs[ch] = struct{}{}
 	w.mu.Unlock()
 	return ch, event, true
@@ -121,23 +123,32 @@ func (w *projectWatcher) loop(stop <-chan struct{}, done chan struct{}, state wa
 		}
 		if rev != w.revision {
 			w.revision = rev
-			event := WatchEvent{Revision: rev}
-			for sub := range w.subs {
-				select {
-				case sub <- event:
-				default:
-					select {
-					case <-sub:
-					default:
-					}
-					select {
-					case sub <- event:
-					default:
-					}
-				}
-			}
+			w.broadcastLocked(WatchEvent{Revision: rev, Runs: w.runs})
 		}
 		w.mu.Unlock()
+	}
+}
+
+func (w *projectWatcher) broadcastLocked(event WatchEvent) {
+	for sub := range w.subs {
+		// All sends hold mu, so draining the single slot guarantees space.
+		select {
+		case <-sub:
+		default:
+		}
+		sub <- event
+	}
+}
+
+func (w *projectWatcher) notifyRuns() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.runs++
+	if w.running && len(w.subs) > 0 {
+		w.broadcastLocked(WatchEvent{Revision: w.revision, Runs: w.runs})
 	}
 }
 
@@ -393,7 +404,7 @@ func projectRevisionState(dir string, host *pluginHost, state *watchState) strin
 			}
 		}
 
-		// 1. Root workflows, nodes, triggers, trigger state, and plugin listing.
+		// 1. Root workflows, nodes, triggers, and plugin listing.
 		hashDirSuffix(dirRoot, "flow", ".flow")
 		if nodesDir, err := dirRoot.openSubdir("nodes"); err == nil {
 			hashDirSuffix(nodesDir, "node", ".node")
@@ -402,11 +413,6 @@ func projectRevisionState(dir string, host *pluginHost, state *watchState) strin
 		if triggersDir, err := dirRoot.openSubdir("triggers"); err == nil {
 			hashDirSuffix(triggersDir, "trigger", ".flow")
 			triggersDir.close()
-		}
-		if inodeDir != nil {
-			hashFile(inodeDir, "triggers.json", "triggers.json", true)
-		} else {
-			writeWatchRecord("triggers.json", "absent")
 		}
 
 		// Parse the same bytes we hashed. For large registries, verify the

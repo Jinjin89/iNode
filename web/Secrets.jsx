@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { Dialog, useReply } from './Canvas';
+import { useEffect, useRef, useState } from 'react';
+import { Dialog, useSecretNames, addSecretName, removeSecretName } from './ui';
 import { call, op } from './client';
 
 export function NewSecretDialog({ existingNames = [], initialName = '', onCreated, onClose }) {
@@ -27,6 +27,7 @@ export function NewSecretDialog({ existingNames = [], initialName = '', onCreate
       return;
     }
     setValue('');
+    addSecretName(name);
     onCreated?.(name);
     onClose();
   };
@@ -42,12 +43,8 @@ export function NewSecretDialog({ existingNames = [], initialName = '', onCreate
 }
 
 export function Secrets({ perform, pending, ask, fail, revision = '', presetName = '', presetId = 0 }) {
-  const [names, setNames] = useState([]);
+  const names = useSecretNames(revision, fail);
   const [dialog, setDialog] = useState(null), lastPreset = useRef(0);
-  const [version, setVersion] = useState(0);
-  const refresh = () => setVersion(current => current + 1);
-  const receiveNames = useCallback(list => setNames(list), [revision, version]);
-  useReply(op['secret list'], [], receiveNames, fail);
   useEffect(() => {
     if (!presetId || presetId === lastPreset.current || !presetName) return;
     lastPreset.current = presetId;
@@ -56,7 +53,7 @@ export function Secrets({ perform, pending, ask, fail, revision = '', presetName
   const store = () => setDialog({ initialName: '' });
   const remove = name => ask('Remove secret?', 'Remove secret “' + name + '”? Nodes using it will report that it is missing.', 'Remove secret', () => perform(async () => {
     for await (const _ of call(op['secret remove'], name)) {}
-    refresh();
+    removeSecretName(name);
   }, 'secret:' + name));
   return <section className="secrets">
     <header className="page-head">
@@ -79,6 +76,6 @@ export function Secrets({ perform, pending, ask, fail, revision = '', presetName
         </li>;
       })}</ul>
     </section>}
-    {dialog && <NewSecretDialog key={dialog.id} existingNames={names} initialName={dialog.initialName} onCreated={refresh} onClose={() => setDialog(null)} />}
+    {dialog && <NewSecretDialog key={dialog.id} existingNames={names} initialName={dialog.initialName} onClose={() => setDialog(null)} />}
   </section>;
 }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Dialog, Field, owner, useReply, useShortcuts } from './Canvas';
+import { Field } from './Canvas';
+import { Dialog, owner, useReply, useShortcuts } from './ui';
 import { call, op } from './client';
 import { commandText } from './model';
 
@@ -69,14 +70,10 @@ export function inspectSourceWith({ source, perform, ask, setDraft, setSourceErr
   }, 'plugin inspect:' + seq);
 }
 
-export function pluginChangeHandler({ perform, setLog, onCatalogChanged, onRows }) {
+export function pluginChangeHandler({ perform, setLog, onCatalogChanged }) {
   return (operation, value, confirmed) => perform(async () => {
     try { for await (const text of call(operation, value)) setLog(previous => previous + text); }
-    finally {
-      try {
-        if (onRows) for await (const rows of call(op.plugins)) onRows(rows);
-      } finally { await onCatalogChanged?.(true); }
-    }
+    finally { await onCatalogChanged?.(true); }
   }, confirmed ? 'plugin add:' + confirmed.name : 'plugin:' + value);
 }
 
@@ -88,15 +85,13 @@ function pluginState(plugin) {
 export function Plugins({ sources, catalog, onCatalogChanged, revision = '', perform, pending, ask, canConfirm, fail, log, setLog, draft, setDraft, showSecrets }) {
   const [rows, setRows] = useState([]), [source, setSource] = useState(''), [sourceError, setSourceError] = useState('');
   const [addOpen, setAddOpen] = useState(false), search = useRef(null);
-  const [query, setQuery] = useState(''), [settledQuery, setSettledQuery] = useState(''), [available, setAvailable] = useState([]), [searchError, setSearchError] = useState(''), [searchTick, setSearchTick] = useState(0);
+  const [query, setQuery] = useState(''), [settledQuery, setSettledQuery] = useState(''), [available, setAvailable] = useState([]), [searchError, setSearchError] = useState('');
   useEffect(() => { const timer = setTimeout(() => setSettledQuery(query), 200); return () => clearTimeout(timer); }, [query]);
-  const receiveAvailable = useCallback(entries => setAvailable(entries || []), [revision, searchTick]);
-  useReply(op.plugins, [], setRows, fail, 1000);
+  const receiveAvailable = useCallback(entries => setAvailable(entries || []), [revision]);
+  const receivePlugins = useCallback(rows => setRows(rows), [revision]);
+  useReply(op.plugins, [], receivePlugins, fail, true);
   useReply(op.search, [settledQuery], receiveAvailable, setSearchError);
-  const change = pluginChangeHandler({ perform, setLog, onCatalogChanged, onRows: rows => {
-    setRows(rows);
-    setSearchTick(value => value + 1);
-  } });
+  const change = pluginChangeHandler({ perform, setLog, onCatalogChanged });
   const inspecting = pending.some(name => name.startsWith('plugin inspect'));
   const adding = pending.some(name => name.startsWith('plugin add:'));
   const inspectSource = source => inspectSourceWith({

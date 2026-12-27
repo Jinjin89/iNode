@@ -73,7 +73,7 @@ A step can also list other steps in `after`. It then waits for them to succeed w
 2. In a workflow run, every step runs once, as soon as everything it references or comes after is ready. Independent steps may run in parallel.
 3. There are no cycles, including through saved workflows and boxes. Repetition happens inside `map` and `repeat`.
 4. When a step fails, no new steps start in that run, steps already started are left to finish, and then the run fails naming the step. A failed child run is returned to its caller as an error. If the caller does not handle it, the caller fails too.
-5. A run records the workflow and each step’s inputs and outputs. Removing a finished run keeps its stored files and any runs derived from it. Active runs and queued trigger events cannot be removed.
+5. A run records the workflow and each step’s inputs and outputs. You can remove finished or damaged records while keeping stored files and derived runs. Active runs and queued trigger events are protected.
 
 **Run again** always starts a fresh run. Nothing is reused or recovered automatically. If the backend stops during a run, the run is marked interrupted with outcome unknown and is never replayed by itself.
 
@@ -91,7 +91,7 @@ Each event starts its own ordinary run. The behaviour is fixed and the same for 
 - A failed run does not stop the trigger. The failure shows in the run list and on the trigger.
 - Times missed while iNode was not running are skipped and reported once.
 - An accepted event is a run from that moment: it is stored as a run that is waiting, and the waiting runs of a trigger are its queue. After a restart, a run that had not started still runs once; a run that had started is marked interrupted and is not started again. Events may arrive twice. What happens before acceptance depends on where the event comes from.
-- Switching a trigger off stops new events, lets the current run finish, and keeps waiting events for when it is switched on again. The user can clear them.
+- Switching a trigger off stops new events and lets the current run finish. You can edit it while off. Waiting events stay queued until you switch it on again or clear them.
 
 Triggers are plain files beside the workflows. An optional `doc` note (`inode trigger add --doc …`) gives the trigger its display title. Each machine remembers which triggers are on. Copied projects start with all triggers off. Enabled triggers start when the backend’s catalog is ready.
 
@@ -107,7 +107,7 @@ One backend runs per project folder. Browser and command line share capabilities
 
 A plugin is a folder of `.flow` workflows and `nodes/*.node` files with a `plugin` manifest naming its version, description, claimed access, optional setup/program and secret bindings. Programs follow the argument rules below, run from their installed folder with a limited environment, and are disclosed before installation.
 
-Each plugin can keep one program, started on installation and alongside others at backend startup until removal, replacement or shutdown. It shows `starting` until it describes its nodes or fails. Described ordinary nodes join file nodes as `plugin.name`, using the same ports and effect mark, without a `run` field.
+Each plugin can keep one program, launched at installation and backend startup. It shows `starting` until it describes its nodes or fails. When a secret bound to its environment changes, the process stops accepting calls and exits once pending calls finish. Described nodes join file nodes as `plugin.name`, with the same ports and effect mark, without a `run` field.
 
 The program keeps reading while runs execute; ids match out-of-order replies. Three messages cross the boundary:
 
@@ -120,7 +120,7 @@ Run replies may return paths to closed files inside their private folder or stor
 Exit or unreadable stdout fails pending runs with outcome unknown and makes checks report the plugin unavailable with its reason. Add again to recover; nothing is replayed automatically. Callbacks, child calls, shared state, live handles and plugin triggers remain unbuilt.
 
 - **Discover:** `search` lists local plugin folders in the project and built-in offline starters (such as `starter:openai`), without a hosted service.
-- **Install:** explicitly confirm claimed access; plugins are trusted code, not enforced permissions. Sources can be names, git URLs or local folders. Add again replaces the plugin; separate processes and environments isolate dependencies.
+- **Install.** Review the source and claimed access, then confirm the inspected revision. Plugins are trusted code with separate environments for dependencies. Adding again replaces the plugin. A failed install restores the previous installation but cannot undo outside effects of setup.
 - **Use:** projects list plugins and versions; opening reports missing ones without installing.
 
 **Adapters**, in order of value. MCP and OpenAPI project schemas into named ports, without full source-schema validation:

@@ -93,7 +93,7 @@ nav { display: flex; gap: var(--space-2); }
 .node-actions { position: absolute; right: var(--space-1); top: var(--space-1); display: flex; gap: 2px; padding: 2px; background: var(--surface-hover); border-radius: var(--radius-dialog); }
 .node-list .node-open, .catalog-plugins button { padding: var(--space-1) 6px; font-size: var(--text-sm); }
 .node-list .node-open { background: var(--surface); border-radius: var(--radius-dialog); font-size: 12px; }
-.node-list .node-open:enabled:hover { border-color: var(--accent); background: var(--accent-soft); }
+.node-list .node-open:not(.danger-text):enabled:hover { border-color: var(--accent); background: var(--accent-soft); }
 .catalog-plugins { margin-top: var(--space-3); padding-top: var(--space-2); border-top: 1px solid var(--border); }
 .catalog-plugins summary, .box-picker-group { padding: var(--space-2); margin: 0; color: var(--muted); font-size: var(--text-sm); font-weight: 600; }
 .catalog-plugins summary, summary.box-picker-group { cursor: pointer; }
@@ -555,9 +555,10 @@ button.danger-text:enabled:hover { background: var(--danger-soft); border-color:
 
 /* Trigger composer and rules */
 .trigger-composer { padding: var(--space-5); margin-bottom: var(--space-6); }
+.trigger-composer > header { margin-bottom: var(--space-3); flex-wrap: wrap; }
 .trigger-composer > label { color: var(--muted); font-size: var(--text-sm); font-weight: 550; }
 .trigger-note-input { display: block; width: 100%; margin-top: var(--space-1); color: var(--ink); font-weight: normal; font-size: var(--text-base); }
-.trigger-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr)); gap: var(--space-4); margin-block: var(--space-5); }
+.trigger-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr)); gap: var(--space-4); margin: var(--space-5) 0; min-width: 0; padding: 0; border: 0; }
 .trigger-steps > section { min-width: 0; padding: var(--space-4); background: var(--surface-soft); border-radius: var(--radius); }
 .trigger-steps h3 { margin-bottom: var(--space-2); }
 .trigger-steps > section > select { width: 100%; }

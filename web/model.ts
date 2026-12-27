@@ -19,7 +19,7 @@ export type Description = { name?: string; doc?: string; trigger?: boolean; inpu
 export type Source = { run: string; step: string; inputs: Record<string, string[]> };
 export type Run = { id?: string; node: string; step?: string; unsaved?: boolean; trigger?: string; source?: Source; created?: string; started?: string; finished?: string; state: string; inputs: Values | null; outputs: Values | null; steps?: Record<string, Run>; workflow?: Workflow; error?: string };
 export type RunGroup = { key: string; label: string; runs: Run[]; collapsed?: boolean; latestState?: string };
-export type TriggerRow = { name: string; workflow?: Workflow; state: string; current?: Run; waiting: number; last?: Run; last_failure?: Run; error?: string };
+export type TriggerRow = { name: string; version?: string; workflow?: Workflow; state: string; current?: Run; waiting: number; last?: Run; last_failure?: Run; error?: string };
 export type Problem = { step: string; input: string; message: string };
 export type Reference = { step: string; input: string; from: string[]; path: Path; bad?: boolean; unchecked?: boolean };
 export type Report = { problems: Problem[]; unchecked: Problem[]; references: Reference[]; nodes: Record<string, Description> };
@@ -1189,55 +1189,81 @@ export function neighbour(nodes: { id: string; position: { x: number; y: number 
   return nodes.filter(node => (node.position[axis] - origin[axis]) * sign > 0).sort((a, b) => distance(a) - distance(b))[0]?.id;
 }
 
-export function layout(
-  ids: string[], edges: { source: string; target: string }[],
-  stored: Record<string, { x: number; y: number }> = {},
-  sizes: Record<string, { width?: number; height?: number }> = {}, width = 0,
-) {
+type Link = { source: string; target: string };
+type Positions = Record<string, { x: number; y: number }>;
+type Sizes = Record<string, { width?: number; height?: number }>;
+
+function indexEdges<T extends Link>(edges: T[]) {
+  const incoming = new Map<string, T[]>(), outgoing = new Map<string, T[]>();
+  for (const edge of edges) {
+    if (!incoming.has(edge.target)) incoming.set(edge.target, []);
+    if (!outgoing.has(edge.source)) outgoing.set(edge.source, []);
+    incoming.get(edge.target)!.push(edge);
+    outgoing.get(edge.source)!.push(edge);
+  }
+  return { incoming, outgoing };
+}
+
+export function layout(ids: string[], edges: Link[], stored: Positions = {}, sizes: Sizes = {}, width = 0) {
+  return prepareLayout(ids, indexEdges(edges), sizes, width)(stored);
+}
+
+function prepareLayout(ids: string[], { incoming, outgoing }: ReturnType<typeof indexEdges>, sizes: Sizes, width: number) {
   const input = handle(['inputs']), output = handle(['outputs']);
   const { width: cardWidth, gap, column } = cardGeometry;
   const nodeWidth = (id: string) => sizes[id]?.width || cardWidth;
   const height = (id: string) => sizes[id]?.height || cardGeometry.header + cardGeometry.name + 2 * (cardGeometry.row + cardGeometry.border);
   const boundaries = new Map(ids.map(id => [id, parseBoundaryCard(id)]));
   const steps = ids.filter(id => !boundaries.get(id));
-  const stepEdges = edges.filter(edge => steps.includes(edge.source) && steps.includes(edge.target));
-  const depth = (id: string, seen: string[] = []): number => seen.includes(id) ? 0 : Math.max(1, ...stepEdges
-    .filter(edge => edge.target === id)
-    .map(edge => 1 + depth(edge.source, [...seen, id])));
+  const stepIds = new Set(steps), visiting = new Set<string>(), depths = new Map<string, number>();
+  const depth = (id: string): number => {
+    if (depths.has(id)) return depths.get(id)!;
+    if (visiting.has(id)) return 0;
+    visiting.add(id);
+    let result = 1;
+    for (const { source } of incoming.get(id) || []) if (stepIds.has(source)) result = Math.max(result, 1 + depth(source));
+    visiting.delete(id);
+    depths.set(id, result);
+    return result;
+  };
   const columns = Object.fromEntries(steps.map(id => [id, depth(id)]));
   const maxCol = Math.max(0, ...Object.values(columns)) + 1;
   columns[input] = 0; columns[output] = maxCol;
   for (const [id, card] of boundaries) {
     if (!card || card.primary) continue;
     if (card.kind === 'inputs') {
-      const consumers = edges.filter(edge => edge.source === id && steps.includes(edge.target));
+      const consumers = (outgoing.get(id) || []).filter(edge => stepIds.has(edge.target));
       columns[id] = consumers.length ? Math.max(0, Math.min(...consumers.map(edge => columns[edge.target])) - 1) : 0;
     } else {
-      const producers = edges.filter(edge => edge.target === id && steps.includes(edge.source));
+      const producers = (incoming.get(id) || []).filter(edge => stepIds.has(edge.source));
       columns[id] = producers.length ? Math.min(maxCol, Math.max(...producers.map(edge => columns[edge.source])) + 1) : maxCol;
     }
   }
-  const positions = Object.fromEntries(ids.filter(id => stored[id]).map(id => [id, stored[id]]));
-  const pinned = steps.filter(id => stored[id]);
-  const left = stored[input]?.x ?? Math.min(0, ...pinned.map(id => stored[id].x - (cardWidth + column)));
-  const colWidth = Array<number>(maxCol + 1).fill(cardWidth), colX = [left];
+  const ordered = [...ids].sort((a, b) => columns[a] - columns[b]);
+  const colWidth = Array<number>(maxCol + 1).fill(cardWidth);
   for (const id of ids) colWidth[columns[id]] = Math.max(colWidth[columns[id]], nodeWidth(id));
-  for (let c = 1; c <= maxCol; c++) colX[c] = colX[c - 1] + colWidth[c - 1] + column;
-  const right = Math.max(colX[maxCol], ...pinned.map(id => stored[id].x + nodeWidth(id) + column), steps.length ? 0 : width - cardWidth);
-  for (const id of [...ids].sort((a, b) => columns[a] - columns[b])) {
-    if (stored[id]) continue;
-    const x = columns[id] === maxCol ? right : colX[columns[id]];
-    let y = 0, collision;
-    while ((collision = ids.find(other => positions[other]
-      && x < positions[other].x + nodeWidth(other) + gap
-      && x + nodeWidth(id) + gap > positions[other].x
-      && y < positions[other].y + height(other) + gap
-      && y + height(id) + gap > positions[other].y))) {
-      y = positions[collision].y + height(collision) + gap;
+  return (stored: Positions = {}) => {
+    const positions = Object.fromEntries(ids.filter(id => stored[id]).map(id => [id, stored[id]]));
+    const pinned = steps.filter(id => stored[id]);
+    const left = stored[input]?.x ?? Math.min(0, ...pinned.map(id => stored[id].x - (cardWidth + column)));
+    const colX = [left];
+    for (let c = 1; c <= maxCol; c++) colX[c] = colX[c - 1] + colWidth[c - 1] + column;
+    const right = Math.max(colX[maxCol], ...pinned.map(id => stored[id].x + nodeWidth(id) + column), steps.length ? 0 : width - cardWidth);
+    for (const id of ordered) {
+      if (stored[id]) continue;
+      const x = columns[id] === maxCol ? right : colX[columns[id]];
+      let y = 0, collision;
+      while ((collision = ids.find(other => positions[other]
+        && x < positions[other].x + nodeWidth(other) + gap
+        && x + nodeWidth(id) + gap > positions[other].x
+        && y < positions[other].y + height(other) + gap
+        && y + height(id) + gap > positions[other].y))) {
+        y = positions[collision].y + height(collision) + gap;
+      }
+      positions[id] = { x, y };
     }
-    positions[id] = { x, y };
-  }
-  return { positions, depths: columns };
+    return { positions, depths: columns };
+  };
 }
 
 function boundaryTarget(workflow: Workflow, kind: Boundary, key: string): NavigationTarget | undefined {
@@ -1312,10 +1338,14 @@ export function wiredSubInputs(stepName: string, portName: string, rawValue: any
 
 export type EdgeRouting = { colSpan: number; skipLane: number; laneY: number; obstacleTop: number; obstacleBottom: number };
 
-export function graph(workflow: Workflow, catalog: Description[], record?: Run, report: Report = emptyReport, scope = '(inline)', width = 0,
-  bounds?: Record<string, { width?: number; height?: number }>) {
+export function graph(workflow: Workflow, catalog: Description[], record?: Run, report: Report = emptyReport, scope = '(inline)', width = 0, bounds?: Sizes) {
+  return prepareGraph(workflow, catalog, record, report, scope, width, bounds)(workflow.view?.positions);
+}
+
+// Card ownership, sockets and dependencies are independent of stored drag positions.
+export function prepareGraph(workflow: Workflow, catalog: Description[], record?: Run, report: Report = emptyReport, scope = '(inline)', width = 0, bounds?: Sizes) {
   const records = record?.workflow ? record.steps || {} : record ? { node: record } : {};
-  const refs = activeReferences(workflow, report), activeReport = { ...report, references: refs };
+  const refs = activeReferences(workflow, report);
   const steps = Object.entries(workflow.steps || {}).filter(([, step]) => isObject(step));
   const inputCards = boundaryCards(workflow, 'inputs'), outputCards = boundaryCards(workflow, 'outputs');
   const owners = (cards: BoundaryCard[]) => new Map(cards.flatMap(card => card.ports.map(name => [name, card.nodeId] as const)));
@@ -1327,13 +1357,13 @@ export function graph(workflow: Workflow, catalog: Description[], record?: Run, 
         ? workflowDescription(report)?.inputs?.[name] ?? workflow.inputs![name] : workflow.outputs![name]])),
     },
   });
-  const edges: { id: string; source: string; target: string; sourceHandle: string; targetHandle: string; className: string; from?: string[] }[] = [];
+  const edges: { id: string; source: string; target: string; sourceHandle: string; targetHandle: string; className: string; ref?: Reference }[] = [];
   for (const ref of refs) {
     edges.push({
       id: handle(ref.path),
       source: ref.from[0] === 'inputs' ? inputCardByPort.get(ref.from[1]) ?? handle(['inputs']) : handle(['steps', ref.from[0]]),
       target: ref.path[0] === 'outputs' ? outputCardByPort.get(String(ref.path[1])) ?? handle(['outputs']) : handle(['steps', ref.path[1]]),
-      sourceHandle: handle(ref.from.slice(0, 2)), targetHandle: handle(ref.path), from: ref.from,
+      sourceHandle: handle(ref.from.slice(0, 2)), targetHandle: handle(ref.path), ref,
       className: !record && ref.bad ? 'bad' : !record && ref.unchecked ? 'unchecked' : '',
     });
   }
@@ -1345,14 +1375,18 @@ export function graph(workflow: Workflow, catalog: Description[], record?: Run, 
       className: 'after' + (!record && problems(report, scope + '/' + id, 'after').length ? ' bad' : ''),
     }));
   }
+  const index = indexEdges(edges);
   const nodes = [
     ...inputCards.map(cardNode),
     ...steps.map(([name, step]) => {
       const info = report.nodes[JSON.stringify(['steps', name])] || describe(records[name]?.workflow || step.use, catalog);
       const returned = records[name]?.outputs;
       const outputs: Record<string, Port> = { ...Object.fromEntries(Object.keys(returned || {}).map(key => [key, 'any'])), ...outputPorts(info) };
-      for (const edge of edges.filter(edge => edge.source === handle(['steps', name]) && edge.className.split(' ')[0] !== 'after')) {
-        const output = parseHandle(edge.sourceHandle)[1];
+      const id = handle(['steps', name]);
+      const references = (index.incoming.get(id) || []).flatMap(edge => edge.ref || []);
+      const activeReport = { ...report, references };
+      for (const edge of index.outgoing.get(id) || []) {
+        const output = edge.ref?.from[1];
         if (output !== undefined) outputs[output] ||= 'any';
       }
       const ordered = orderStepInputs({
@@ -1360,7 +1394,7 @@ export function graph(workflow: Workflow, catalog: Description[], record?: Run, 
         ...inputs(step.use, step.in, catalog), ...info.inputs,
       });
       const subInputs = Object.fromEntries(ordered.map(([key, port]) => [key, wiredSubInputs(name, key, step.in?.[key], activeReport, 4, port)]));
-      return { id: handle(['steps', name]), type: 'step', position: { x: 0, y: 0 }, data: {
+      return { id, type: 'step', position: { x: 0, y: 0 }, data: {
         kind: 'step', name, step, info, outputs, record: records[name], inputs: Object.fromEntries(ordered), subInputs,
       } };
     }),
@@ -1403,47 +1437,12 @@ export function graph(workflow: Workflow, catalog: Description[], record?: Run, 
     }
     return [id, { width: bounds?.[id]?.width ?? cardGeometry.width, height: bounds?.[id]?.height ?? height + cardGeometry.border }];
   }));
-  const { positions, depths } = layout(nodes.map(node => node.id), edges, workflow.view?.positions, sizes, width);
-  const cards = new Map(nodes.map(({ id, data }) => [id, {
-    data, col: depths[id], expanded: !!bounds?.[id], left: positions[id].x, right: positions[id].x + sizes[id].width,
-    top: positions[id].y, bottom: positions[id].y + sizes[id].height,
-  }]));
-  const topLanes: [number, number][][] = [], bottomLanes: [number, number][][] = [];
-  const socketY = (id: string, socket: string) => positions[id].y + ((!bounds?.[id] ? offsets.get(socket) : undefined) ?? sizes[id].height / 2);
-  const routing = (source: string, target: string, sourceHandle: string, targetHandle: string): EdgeRouting => {
-    const src = cards.get(source), dst = cards.get(target);
-    const colSpan = (dst?.col ?? 0) - (src?.col ?? 0);
-    const direct = { colSpan, skipLane: 0, laneY: 0, obstacleTop: 0, obstacleBottom: 0 };
-    if (!src || !dst || colSpan <= 1 || dst.left <= src.right) return direct;
-    const srcY = socketY(source, sourceHandle), dstY = socketY(target, targetHandle);
-    const bandTop = Math.min(src.expanded ? src.top : srcY - 8, dst.expanded ? dst.top : dstY - 8);
-    const bandBottom = Math.max(src.expanded ? src.bottom : srcY + 8, dst.expanded ? dst.bottom : dstY + 8);
-    const between = [...cards.values()].filter(card => src.col < card.col && card.col < dst.col
-      && card.right > src.right && card.left < dst.left);
-    const blocked = between.filter(card => card.bottom > bandTop && card.top < bandBottom);
-    if (!blocked.length) return direct;
-    let obstacleTop = Math.min(...blocked.map(card => card.top)), obstacleBottom = Math.max(...blocked.map(card => card.bottom));
-    // Favor the upper lane for inputs within one lane spacing of the midpoint.
-    const spacing = 14, middle = (obstacleTop + obstacleBottom) / 2;
-    const above = (srcY + dstY) / 2 <= middle + (src.data.kind === 'inputs' ? spacing : 0);
-    const lanes = above ? topLanes : bottomLanes;
-    let index = 0;
-    while (lanes[index]?.some(([a, b]) => a < dst.col && src.col < b)) index++;
-    (lanes[index] ??= []).push([src.col, dst.col]);
-    const offset = 18 + index * spacing;
-    let laneY = above ? obstacleTop - offset : obstacleBottom + offset;
-    // A detour may meet a second card stacked outside the original socket band.
-    let hit;
-    while ((hit = between.find(card => card.top - 12 <= laneY && laneY <= card.bottom + 12))) {
-      if (above) obstacleTop = Math.min(obstacleTop, hit.top);
-      else obstacleBottom = Math.max(obstacleBottom, hit.bottom);
-      laneY = above ? obstacleTop - offset : obstacleBottom + offset;
-    }
-    return { colSpan, skipLane: above ? index + 1 : -(index + 1), laneY, obstacleTop, obstacleBottom };
-  };
-  return { nodes: nodes.map(node => ({ ...node, measured: sizes[node.id], style: { ...sizes[node.id], '--depth': depths[node.id] }, position: positions[node.id] })), edges: edges.map(({ from, ...edge }) => {
-    const source = cards.get(edge.source)?.data;
-    const target = cards.get(edge.target)?.data;
+  const position = prepareLayout(nodes.map(node => node.id), index, sizes, width);
+  const byId = new Map(nodes.map(node => [node.id, node.data]));
+  const wires = edges.map(({ ref, ...edge }) => {
+    const from = ref?.from;
+    const source = byId.get(edge.source);
+    const target = byId.get(edge.target);
     const ports = source && ('outputs' in source ? source.outputs : source.ports);
     const parentPort = ports?.[String(parseHandle(edge.sourceHandle)[1])];
     const sub = from && from.length >= 3 ? objectFields(parentPort).find(([field]) => field === String(from[2])) : undefined;
@@ -1451,11 +1450,55 @@ export function graph(workflow: Workflow, catalog: Description[], record?: Run, 
     const sourceHandle = sub && from ? handle(from.slice(0, 3)) : edge.sourceHandle;
     const item = subTargets.get(edge.targetHandle);
     if (item) item.kind = kind(port) ?? item.kind;
-    return { ...edge, sourceHandle, data: { ...routing(edge.source, edge.target, sourceHandle, edge.targetHandle), from },
+    return { ...edge, sourceHandle, from,
       style: { '--type-color': `var(--type-${kind(port) || 'any'}, var(--type-any))` },
       className: edge.className + (target?.kind === 'step' && target.record?.state === 'running' ? ' running' : '')
         + (source?.record?.state === 'done' ? ' settled' : '') };
-  }) };
+  });
+  return (stored?: Positions) => {
+    const { positions, depths } = position(stored);
+    const cards = new Map(nodes.map(({ id, data }) => [id, {
+      data, col: depths[id], expanded: !!bounds?.[id], left: positions[id].x, right: positions[id].x + sizes[id].width,
+      top: positions[id].y, bottom: positions[id].y + sizes[id].height,
+    }]));
+    const topLanes: [number, number][][] = [], bottomLanes: [number, number][][] = [];
+    const socketY = (id: string, socket: string) => positions[id].y + ((!bounds?.[id] ? offsets.get(socket) : undefined) ?? sizes[id].height / 2);
+    const routing = (source: string, target: string, sourceHandle: string, targetHandle: string): EdgeRouting => {
+      const src = cards.get(source), dst = cards.get(target);
+      const colSpan = (dst?.col ?? 0) - (src?.col ?? 0);
+      const direct = { colSpan, skipLane: 0, laneY: 0, obstacleTop: 0, obstacleBottom: 0 };
+      if (!src || !dst || colSpan <= 1 || dst.left <= src.right) return direct;
+      const srcY = socketY(source, sourceHandle), dstY = socketY(target, targetHandle);
+      const bandTop = Math.min(src.expanded ? src.top : srcY - 8, dst.expanded ? dst.top : dstY - 8);
+      const bandBottom = Math.max(src.expanded ? src.bottom : srcY + 8, dst.expanded ? dst.bottom : dstY + 8);
+      const between = [...cards.values()].filter(card => src.col < card.col && card.col < dst.col
+        && card.right > src.right && card.left < dst.left);
+      const blocked = between.filter(card => card.bottom > bandTop && card.top < bandBottom);
+      if (!blocked.length) return direct;
+      let obstacleTop = Math.min(...blocked.map(card => card.top)), obstacleBottom = Math.max(...blocked.map(card => card.bottom));
+      // Favor the upper lane for inputs within one lane spacing of the midpoint.
+      const spacing = 14, middle = (obstacleTop + obstacleBottom) / 2;
+      const above = (srcY + dstY) / 2 <= middle + (src.data.kind === 'inputs' ? spacing : 0);
+      const lanes = above ? topLanes : bottomLanes;
+      let index = 0;
+      while (lanes[index]?.some(([a, b]) => a < dst.col && src.col < b)) index++;
+      (lanes[index] ??= []).push([src.col, dst.col]);
+      const offset = 18 + index * spacing;
+      let laneY = above ? obstacleTop - offset : obstacleBottom + offset;
+      // A detour may meet a second card stacked outside the original socket band.
+      let hit;
+      while ((hit = between.find(card => card.top - 12 <= laneY && laneY <= card.bottom + 12))) {
+        if (above) obstacleTop = Math.min(obstacleTop, hit.top);
+        else obstacleBottom = Math.max(obstacleBottom, hit.bottom);
+        laneY = above ? obstacleTop - offset : obstacleBottom + offset;
+      }
+      return { colSpan, skipLane: above ? index + 1 : -(index + 1), laneY, obstacleTop, obstacleBottom };
+    };
+    return {
+      nodes: nodes.map(node => ({ ...node, measured: sizes[node.id], style: { ...sizes[node.id], '--depth': depths[node.id] }, position: positions[node.id] })),
+      edges: wires.map(({ from, ...edge }) => ({ ...edge, data: { ...routing(edge.source, edge.target, edge.sourceHandle, edge.targetHandle), from } })),
+    };
+  };
 }
 
 export function runWorkflow(run: Run, catalog: Description[]): Workflow {

@@ -32,13 +32,16 @@ type backend struct {
 	triggers *triggerService
 	host     *pluginHost
 	watcher  *projectWatcher
+
+	beforeDefinitionChange func() // test hook before the final disk check
 }
 
 type activeRun struct {
-	cancel  context.CancelFunc
-	summary Record
-	frame   json.RawMessage
-	changed chan struct{}
+	workflows map[string]bool
+	cancel    context.CancelFunc
+	summary   Record
+	frame     json.RawMessage
+	changed   chan struct{}
 }
 
 type kindError struct {
@@ -298,6 +301,11 @@ func (b *backend) launch(e *execution) (string, error) {
 			e.update(e.root, err, false, func() { e.root.Finished = time.Now().UTC() })
 		}
 	}
+	workflows, err := e.project.workflowRefs(e.step)
+	if err != nil {
+		failLaunch(err)
+		return "", err
+	}
 	b.mu.Lock()
 	if err := b.ctx.Err(); err != nil {
 		b.mu.Unlock()
@@ -306,7 +314,8 @@ func (b *backend) launch(e *execution) (string, error) {
 	}
 	b.wg.Add(1)
 	runCtx, cancel := context.WithCancel(b.ctx)
-	b.active[e.root.ID].cancel = cancel
+	active := b.active[e.root.ID]
+	active.cancel, active.workflows = cancel, workflows
 	b.mu.Unlock()
 	if err := e.start(e.step, e.root); err != nil {
 		cancel()
@@ -322,18 +331,56 @@ func (b *backend) launch(e *execution) (string, error) {
 	return e.root.ID, nil
 }
 
-func (b *backend) evictMissingRun(id string) {
+// The trigger lock prevents dispatch, stop and clear while we reread the
+// queue. Release b.mu before disk access so running steps can still publish.
+func (b *backend) checkRunReferences(p *Project, name string) error {
+	var pending []Record
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.runs != nil && b.active[id] == nil {
+	for id, active := range b.active {
+		r := active.summary
+		if r.Node == name || active.workflows[name] {
+			b.mu.Unlock()
+			return fmt.Errorf("workflow %q is used by %s run %q; finish, stop or clear it first", name, r.State, id)
+		}
+		if r.pending() {
+			pending = append(pending, r)
+		}
+	}
+	b.mu.Unlock()
+	for _, summary := range pending {
+		r, err := p.ShowRun(summary.ID)
+		if err != nil {
+			return fmt.Errorf("cannot verify references in waiting run %q: %w", summary.ID, err)
+		}
+		if !r.pending() || r.Trigger != summary.Trigger {
+			return fmt.Errorf("queued run %q changed on disk", summary.ID)
+		}
+		refs, err := p.workflowRefs(r.pendingStep())
+		if err != nil {
+			return fmt.Errorf("cannot verify references in waiting run %q: %w", summary.ID, err)
+		}
+		if refs[name] {
+			return fmt.Errorf("workflow %q is used by waiting run %q; stop or clear it first", name, summary.ID)
+		}
+	}
+	return nil
+}
+
+func (b *backend) evictMissingRun(id string) bool {
+	b.mu.Lock()
+	_, exists := b.runs[id]
+	evict := exists && b.active[id] == nil
+	if evict {
 		delete(b.runs, id)
 	}
+	b.mu.Unlock()
+	return evict
 }
 
 func (b *backend) showRun(p *Project, id string) (*Record, error) {
 	record, err := p.ShowRun(id)
-	if errors.Is(err, os.ErrNotExist) {
-		b.evictMissingRun(id)
+	if errors.Is(err, os.ErrNotExist) && b.evictMissingRun(id) {
+		b.watcher.notifyRuns()
 	}
 	return record, err
 }
@@ -472,19 +519,30 @@ func (b *backend) removeRuns(p *Project, ids []string) error {
 			return fmt.Errorf("cannot remove %s run %q; stop or clear waiting events first", record.State, id)
 		}
 	}
-	for i, id := range unique {
+	return b.unlinkRuns(p, unique)
+}
+
+func (b *backend) unlinkRuns(p *Project, ids []string) error {
+	changed := false
+	defer func() {
+		if changed {
+			b.watcher.notifyRuns()
+		}
+	}()
+	for i, id := range ids {
 		path := p.runFile(id)
 		err := os.Remove(path)
 		switch {
 		case err == nil:
 			b.evictMissingRun(id)
+			changed = true
 			err = syncDirectory(filepath.Dir(path))
 		case errors.Is(err, os.ErrNotExist):
-			b.evictMissingRun(id)
+			changed = b.evictMissingRun(id) || changed
 			err = missingRun(id)
 		}
 		if err != nil {
-			return fmt.Errorf("removed %d of %d runs before error on %q (that file may already be gone): %w", i, len(unique), id, err)
+			return fmt.Errorf("removed %d of %d runs before error on %q (that file may already be gone): %w", i, len(ids), id, err)
 		}
 	}
 	return nil
@@ -523,9 +581,11 @@ func (b *backend) stopPending(record *Record, save func(*Record, bool) (json.Raw
 
 func (b *backend) publish(r Record, frame json.RawMessage) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	prev, existed := b.runs[r.ID]
 	if b.runs != nil {
 		b.runs[r.ID] = r
+	} else if active := b.active[r.ID]; active != nil {
+		prev, existed = active.summary, true
 	}
 	if b.active[r.ID] == nil && r.inProgress() {
 		b.active[r.ID] = &activeRun{changed: make(chan struct{})}
@@ -537,6 +597,10 @@ func (b *backend) publish(r Record, frame json.RawMessage) {
 		if !r.inProgress() {
 			delete(b.active, r.ID)
 		}
+	}
+	b.mu.Unlock()
+	if !existed || prev.State != r.State || !prev.Started.Equal(r.Started) || !prev.Finished.Equal(r.Finished) || prev.Error != r.Error {
+		b.watcher.notifyRuns()
 	}
 }
 
