@@ -19,7 +19,7 @@ export function useReply(operation, args, receive, fail, interval = 0) {
       if (!current || page?.hidden) return;
       const reply = stream = call(operation, ...args);
       try { for await (const value of reply) if (current && stream === reply) receive(value); }
-      catch (error) { if (current && stream === reply) fail(error.message); }
+      catch (error) { if (current && stream === reply) fail(error.message, error); }
       if (current && stream === reply && interval && !page?.hidden) timer = setTimeout(read, interval);
     };
     const stop = () => {

@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -25,6 +26,7 @@ type backend struct {
 	mu       sync.Mutex
 	catalog  sync.RWMutex
 	active   map[string]*activeRun
+	runs     map[string]Record
 	wg       sync.WaitGroup
 	requests sync.WaitGroup
 	triggers *triggerService
@@ -36,6 +38,30 @@ type activeRun struct {
 	cancel  context.CancelFunc
 	record  *Record
 	changed chan struct{}
+}
+
+type kindError struct {
+	kind string
+	error
+}
+
+func (e kindError) Unwrap() error { return e.error }
+
+func errorReply(err error) reply {
+	message := err.Error()
+	line := reply{Error: &message}
+	var classified kindError
+	if errors.As(err, &classified) {
+		line.Kind = classified.kind
+	}
+	var problems Problems
+	var problem Problem
+	if errors.As(err, &problems) {
+		line.Problems = problems
+	} else if errors.As(err, &problem) {
+		line.Problems = []Problem{problem}
+	}
+	return line
 }
 
 func Serve(ctx context.Context, dir string) error {
@@ -96,6 +122,10 @@ func Serve(ctx context.Context, dir string) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	b := &backend{dir: dir, ctx: ctx, cancel: cancel, offline: make(chan struct{}), active: map[string]*activeRun{}}
+	b.runs = make(map[string]Record, len(runs))
+	for i := range runs {
+		b.runs[runs[i].ID] = runSummary(&runs[i])
+	}
 	b.host = &pluginHost{ctx: ctx, processes: map[string]*pluginProcess{}}
 	b.watcher = newProjectWatcher(ctx, dir, b.host)
 	defer b.host.close()
@@ -123,14 +153,14 @@ func Serve(ctx context.Context, dir string) error {
 			}
 			return line(reply{Value: data})
 		}
-		fail := func(status int, message string) {
+		fail := func(status int, err error) {
 			if !sent {
 				w.WriteHeader(status)
 			}
-			line(reply{Error: &message})
+			line(errorReply(err))
 		}
 		if r.Host != client.Address || r.Header.Get("Origin") != "" && r.Header.Get("Origin") != "http://"+client.Address {
-			fail(http.StatusForbidden, "request refused")
+			fail(http.StatusForbidden, errors.New("request refused"))
 			return
 		}
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
@@ -139,11 +169,11 @@ func Serve(ctx context.Context, dir string) error {
 			return
 		}
 		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+client.Credential)) != 1 {
-			fail(http.StatusForbidden, "request refused")
+			fail(http.StatusForbidden, errors.New("request refused"))
 			return
 		}
 		if r.Method != http.MethodPost || r.URL.Path != "/" {
-			fail(http.StatusMethodNotAllowed, "POST a JSON operation to /")
+			fail(http.StatusMethodNotAllowed, errors.New("POST a JSON operation to /"))
 			return
 		}
 		var args []json.RawMessage
@@ -181,7 +211,7 @@ func Serve(ctx context.Context, dir string) error {
 			err = (parameters{ctx: r.Context(), backend: b, send: send}).invoke(name, args[1:])
 		}
 		if err != nil {
-			fail(http.StatusBadRequest, err.Error())
+			fail(http.StatusBadRequest, err)
 		} else if !sent {
 			w.WriteHeader(http.StatusNoContent)
 			http.NewResponseController(w).Flush()
@@ -226,18 +256,25 @@ func interrupt(r *Record) {
 	r.fail(context.Canceled)
 	r.Finished = time.Now().UTC()
 	for _, child := range r.Steps {
-		if child.State == "running" {
+		if child != nil && child.State == "running" {
 			interrupt(child)
 		}
 	}
 }
 
-func (b *backend) runNode(p *Project, use Definition, inputs Values, name, basedOn string) (string, error) {
+func (p *Project) checkRunVersion(use Definition, basedOn string) error {
 	if basedOn != "" && use.Workflow == nil {
 		target := strings.TrimSuffix(use.Name, ".flow")
 		if node := p.lookup(target); node.Workflow == nil || node.Version != basedOn {
-			return "", fmt.Errorf("workflow %q changed on disk; open it again before running", use.Name)
+			return kindError{"conflict", fmt.Errorf("workflow %q changed on disk; open it again before running", use.Name)}
 		}
+	}
+	return nil
+}
+
+func (b *backend) runNode(p *Project, use Definition, inputs Values, name, basedOn string) (string, error) {
+	if err := p.checkRunVersion(use, basedOn); err != nil {
+		return "", err
 	}
 	return b.startRun(p, newRun(use, inputs, name))
 }
@@ -253,12 +290,17 @@ func (b *backend) startRun(p *Project, queued *Record) (string, error) {
 }
 
 func (b *backend) launch(e *execution) (string, error) {
+	failLaunch := func(err error) {
+		// No worker will finish a run whose start was renamed before sync failed.
+		// Leave events that are still queued available for dispatch.
+		if e.root.inProgress() && !e.root.pending() {
+			e.update(e.root, err, false, func() { e.root.Finished = time.Now().UTC() })
+		}
+	}
 	b.mu.Lock()
 	if err := b.ctx.Err(); err != nil {
 		b.mu.Unlock()
-		if !e.root.pending() {
-			e.update(e.root, err, false, func() { e.root.Finished = time.Now().UTC() })
-		}
+		failLaunch(err)
 		return "", err
 	}
 	b.wg.Add(1)
@@ -267,6 +309,7 @@ func (b *backend) launch(e *execution) (string, error) {
 	b.mu.Unlock()
 	if err := e.start(e.step, e.root); err != nil {
 		cancel()
+		failLaunch(err)
 		b.wg.Done()
 		return "", err
 	}
@@ -278,8 +321,24 @@ func (b *backend) launch(e *execution) (string, error) {
 	return e.root.ID, nil
 }
 
-func (b *backend) again(p *Project, id string) (string, error) {
+func (b *backend) evictMissingRun(id string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.runs != nil && b.active[id] == nil {
+		delete(b.runs, id)
+	}
+}
+
+func (b *backend) showRun(p *Project, id string) (*Record, error) {
 	record, err := p.ShowRun(id)
+	if errors.Is(err, os.ErrNotExist) {
+		b.evictMissingRun(id)
+	}
+	return record, err
+}
+
+func (b *backend) again(p *Project, id string) (string, error) {
+	record, err := b.showRun(p, id)
 	if err != nil {
 		return "", err
 	}
@@ -296,7 +355,7 @@ func (b *backend) again(p *Project, id string) (string, error) {
 }
 
 func (b *backend) from(p *Project, id, step string, start bool) (any, error) {
-	past, err := p.ShowRun(id)
+	past, err := b.showRun(p, id)
 	if err != nil {
 		return nil, err
 	}
@@ -310,12 +369,12 @@ func (b *backend) from(p *Project, id, step string, start bool) (any, error) {
 }
 
 func (b *backend) runPart(p *Project, use Definition, step string, inputs Values, name, basedOn string) (string, error) {
+	if err := p.checkRunVersion(use, basedOn); err != nil {
+		return "", err
+	}
 	use, original, err := p.resolveWorkflow(use)
 	if err != nil {
 		return "", err
-	}
-	if basedOn != "" && use.Workflow == nil && p.lookup(use.Name).Version != basedOn {
-		return "", fmt.Errorf("workflow %q changed on disk; open it again before running", use.Name)
 	}
 	var filtered Values
 	if inputs != nil {
@@ -347,6 +406,28 @@ func (b *backend) runPart(p *Project, use Definition, step string, inputs Values
 	return b.startRun(p, queued)
 }
 
+func (b *backend) runSummaries(p *Project) ([]Record, error) {
+	if b.runs == nil {
+		runs, err := p.Runs()
+		for i := range runs {
+			runs[i] = runSummary(&runs[i])
+		}
+		return runs, err
+	}
+	b.mu.Lock()
+	runs := make([]Record, 0, len(b.runs))
+	for _, summary := range b.runs {
+		runs = append(runs, summary)
+	}
+	b.mu.Unlock()
+	sortRuns(runs)
+	return runs, nil
+}
+
+func (b *backend) listRuns(p *Project) ([]Record, error) {
+	return b.runSummaries(p)
+}
+
 func (b *backend) removeRuns(p *Project, ids []string) error {
 	if len(ids) == 0 {
 		return fmt.Errorf("choose at least one run id from inode runs")
@@ -375,16 +456,33 @@ func (b *backend) removeRuns(p *Project, ids []string) error {
 		if active {
 			return fmt.Errorf("cannot remove active run %q; stop it first", id)
 		}
-		record, err := p.ShowRun(id)
+		record, err := b.showRun(p, id)
 		if err != nil {
-			return err
+			if errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			// A damaged record can still be removed by its filename.
+			if info, statErr := os.Lstat(p.runFile(id)); statErr != nil || info.IsDir() {
+				return err
+			}
+			continue
 		}
 		if record.inProgress() {
 			return fmt.Errorf("cannot remove %s run %q; stop or clear waiting events first", record.State, id)
 		}
 	}
 	for i, id := range unique {
-		if err := removeFile(p.runFile(id)); err != nil {
+		path := p.runFile(id)
+		err := os.Remove(path)
+		switch {
+		case err == nil:
+			b.evictMissingRun(id)
+			err = syncDirectory(filepath.Dir(path))
+		case errors.Is(err, os.ErrNotExist):
+			b.evictMissingRun(id)
+			err = missingRun(id)
+		}
+		if err != nil {
 			return fmt.Errorf("removed %d of %d runs before error on %q (that file may already be gone): %w", i, len(unique), id, err)
 		}
 	}
@@ -394,29 +492,40 @@ func (b *backend) removeRuns(p *Project, ids []string) error {
 func (b *backend) stopRun(p *Project, id string) error {
 	b.triggers.mu.Lock()
 	defer b.triggers.mu.Unlock()
-	record, err := p.ShowRun(id)
+	record, err := b.showRun(p, id)
 	if err != nil {
 		return err
 	}
 	if record.pending() {
-		e := execution{project: p, root: record}
-		err := e.update(record, context.Canceled, false, func() { record.Finished = time.Now().UTC() })
-		if err == context.Canceled {
-			return nil
-		}
-		return err
+		return b.stopPending(record, p.save)
 	}
 	b.mu.Lock()
 	run := b.active[id]
 	b.mu.Unlock()
-	if run != nil {
+	if run != nil && run.cancel != nil {
 		run.cancel()
-		return nil
 	}
 	return nil
 }
 
+// The trigger lock excludes dispatch. Only publish a stop that reached disk,
+// even if syncing the directory after rename failed.
+func (b *backend) stopPending(record *Record, save func(*Record, bool) error) error {
+	record.fail(context.Canceled)
+	record.Finished = time.Now().UTC()
+	err := save(record, true)
+	if fileReplaced(err) {
+		b.mu.Lock()
+		b.publish(record)
+		b.mu.Unlock()
+	}
+	return err
+}
+
 func (b *backend) publish(r *Record) {
+	if b.runs != nil {
+		b.runs[r.ID] = runSummary(r)
+	}
 	if b.active[r.ID] == nil && r.inProgress() {
 		b.active[r.ID] = &activeRun{changed: make(chan struct{})}
 	}
@@ -447,10 +556,11 @@ func (b *backend) followRun(ctx context.Context, p *Project, id string, send fun
 			var data json.RawMessage
 			data, err = json.Marshal(seen.record)
 			value = data
+			b.mu.Unlock()
 		} else {
-			value, err = p.ShowRun(id)
+			b.mu.Unlock()
+			value, err = b.showRun(p, id)
 		}
-		b.mu.Unlock()
 		if err != nil {
 			return err
 		}

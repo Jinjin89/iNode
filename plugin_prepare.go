@@ -218,6 +218,9 @@ func prepareSource(dir string, value any) (Prepared, error) {
 		input = Values{"source": value}
 	}
 	source, _ := input["source"].(string)
+	if strings.TrimSpace(source) == "" {
+		return Prepared{Input: maps.Clone(input)}, fmt.Errorf("supply a plugin folder, URL or command")
+	}
 	kind, _ := input["kind"].(string)
 	if isStarterSource(source) {
 		if kind != "" && kind != "plugin" {
@@ -234,6 +237,9 @@ func prepareSource(dir string, value any) (Prepared, error) {
 	result := Prepared{Input: maps.Clone(input)}
 	local := LocalPath(dir, source)
 	if info, _ := os.Stat(local); info != nil && info.IsDir() && (kind == "" || kind == "plugin") {
+		if _, err := localPluginDir(dir, local); err != nil {
+			return result, err
+		}
 		if kind == "plugin" || ambiguousPluginPath(local) {
 			result.Input["source"] = local
 			return result, nil
@@ -357,7 +363,7 @@ func (p Prepared) write() (string, []byte, error) {
 	}
 	dir := filepath.Dir(p.Directory)
 	name, _ := p.Manifest["name"].(string)
-	refuse := fmt.Errorf("choose an unused plugin folder; %q already exists", p.Directory)
+	refuse := kindError{"exists", fmt.Errorf("choose an unused plugin folder; %q already exists", p.Directory)}
 	if !isSingleName(name) || !portName(name) || p.Directory != filepath.Join(dir, name) ||
 		p.WorkingDir != "" && p.WorkingDir != filepath.Join(dir, ".inode", "plugins", name) {
 		return "", nil, refuse

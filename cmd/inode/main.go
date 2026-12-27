@@ -269,8 +269,11 @@ func command(ctx context.Context, args []string, out, diagnostic io.Writer) erro
 			if err == nil {
 				fmt.Fprintf(diagnostic, "Source run %s, step %s, finished %s (%s ago)\n", preview.Source.Run, preview.Source.Step, source.Finished.Format(time.RFC3339), time.Since(source.Finished).Round(time.Second))
 				fmt.Fprintf(diagnostic, "Start with: inode runs from %s %s --start\n", preview.Source.Run, preview.Source.Step)
-			} else if !strings.HasPrefix(err.Error(), fmt.Sprintf("run %q not found", preview.Source.Run)) {
-				return err
+			} else {
+				var callErr *inode.CallError
+				if !errors.As(err, &callErr) || callErr.Kind != "not_found" {
+					return err
+				}
 			}
 		}
 		encoder := json.NewEncoder(out)
@@ -500,6 +503,9 @@ func formatCommand(value any) string {
 
 func runNode(row any) any {
 	node := field("node")(row)
+	if node == "" && field("state")(row) == "corrupt" {
+		return "(corrupt)"
+	}
 	if step, ok := field("step")(row).(string); ok && step != "" {
 		return fmt.Sprintf("%s · %s", node, step)
 	}

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -22,9 +21,20 @@ type Client struct {
 }
 
 type reply struct {
-	Value json.RawMessage `json:"value,omitempty"`
-	Error *string         `json:"error,omitempty"`
+	Value    json.RawMessage `json:"value,omitempty"`
+	Error    *string         `json:"error,omitempty"`
+	Kind     string          `json:"kind,omitempty"`
+	Problems []Problem       `json:"problems,omitempty"`
 }
+
+// CallError is an error returned by the backend for an operation.
+type CallError struct {
+	Message  string    `json:"error"`
+	Kind     string    `json:"kind,omitempty"`
+	Problems []Problem `json:"problems,omitempty"`
+}
+
+func (e *CallError) Error() string { return e.Message }
 
 func backendFile(dir string) string { return filepath.Join(dir, ".inode", "backend") }
 
@@ -119,7 +129,7 @@ func (c *Client) Call(ctx context.Context, operation string, args []any, receive
 			return err
 		}
 		if line.Error != nil {
-			return errors.New(*line.Error)
+			return &CallError{Message: *line.Error, Kind: line.Kind, Problems: line.Problems}
 		}
 		if err := receive(line.Value); err != nil {
 			return err

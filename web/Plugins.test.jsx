@@ -412,7 +412,7 @@ it('keeps the dialog open after a failed write and allows retry', async () => {
 });
 
 it('requires confirmation when another client creates the same secret after the list loaded', async () => {
-  mockState.store.mockImplementationOnce(() => { throw new Error('secret "token" already exists'); });
+  mockState.store.mockImplementationOnce(() => { throw Object.assign(new Error('Name taken'), { kind: 'exists' }); });
   const { render, submit, onCreated, onClose } = secretDialog();
   await submit();
   expect(mockState.store).toHaveBeenCalledExactlyOnceWith('secret create', 'token', 'example');
@@ -426,7 +426,7 @@ it('requires confirmation when another client creates the same secret after the 
 });
 
 it('discards a conflict confirmation if the secret name changes', async () => {
-  mockState.store.mockImplementationOnce(() => { throw new Error('already exists'); });
+  mockState.store.mockImplementationOnce(() => { throw Object.assign(new Error('Name taken'), { kind: 'exists' }); });
   const { input, submit } = secretDialog();
   await submit();
   input('Secret name').onChange({ target: { value: 'other' } });

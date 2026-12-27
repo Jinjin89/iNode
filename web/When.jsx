@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { Field, Messages, owner, useProposal, useReply, useShortcuts } from './Canvas';
 import { call, op } from './client';
-import { brief, content, emptyReport, escapeStepLiterals, fileValue, groupTriggers, inputs, nodeName, problems, set, shortRunTime } from './model';
+import { brief, content, emptyReport, escapeStepLiterals, groupTriggers, inputs, nodeName, problems, set, shortRunTime } from './model';
 import { Duration } from './Value';
 
 export function triggerDraft(node = '', values = {}) {
@@ -55,8 +55,7 @@ export function When({ catalog, onSave, perform, pending = [], ask, fail, showRu
     if (!preset?.id || lastPreset.current === preset.id) return;
     lastPreset.current = preset.id;
     const nodeInputs = catalog.find(node => node.name === preset.node)?.inputs;
-    const values = Object.fromEntries(Object.entries(preset.inputs || {}).filter(([, value]) => !fileValue(value)));
-    load(triggerDraft(preset.node, escapeStepLiterals(values, nodeInputs)));
+    load(triggerDraft(preset.node, escapeStepLiterals(preset.inputs, nodeInputs)));
     onPresetApplied?.();
   }, [preset, onPresetApplied, catalog]);
   const chooseRow = row => {

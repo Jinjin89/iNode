@@ -247,11 +247,11 @@ func (p *Project) loadFlows(dir, prefix string) error {
 		return err
 	}
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".flow") {
+		name, ok := strings.CutSuffix(entry.Name(), ".flow")
+		if entry.IsDir() || !ok || name == "" {
 			continue
 		}
 		path := filepath.Join(dir, entry.Name())
-		name := strings.TrimSuffix(entry.Name(), ".flow")
 		var flow Workflow
 		data, err := os.ReadFile(path)
 		if err == nil {

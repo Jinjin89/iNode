@@ -27,8 +27,8 @@ var Operations = map[string]operation{
 	"fits":            {call: (*Project).Fits},
 	"save":            {call: (*Project).Save, write: true},
 	"run":             {call: (*backend).runNode},
-	"runs":            {call: (*Project).Runs, noCatalog: true},
-	"runs show":       {call: (*Project).ShowRun, noCatalog: true},
+	"runs":            {call: (*backend).listRuns, noCatalog: true},
+	"runs show":       {call: (*backend).showRun, noCatalog: true},
 	"runs remove":     {call: (*backend).removeRuns, noCatalog: true},
 	"runs again":      {call: (*backend).again},
 	"runs from":       {call: (*backend).from},
@@ -48,11 +48,11 @@ var Operations = map[string]operation{
 	"secret remove":   {call: (*Project).RemoveSecret, write: true},
 	"stop":            {call: (*backend).stop, early: true},
 	"trigger add":     {call: (*backend).addTrigger, write: true},
-	"trigger list":    {call: (*backend).triggerList},
+	"trigger list":    {call: (*backend).triggerList, noCatalog: true},
 	"trigger on":      {call: func(b *backend, p *Project, name string) error { return b.setTrigger(p, name, true) }},
-	"trigger off":     {call: func(b *backend, p *Project, name string) error { return b.setTrigger(p, name, false) }},
+	"trigger off":     {call: func(b *backend, p *Project, name string) error { return b.setTrigger(p, name, false) }, noCatalog: true},
 	"trigger clear":   {call: (*backend).clearTrigger, noCatalog: true},
-	"trigger remove":  {call: (*backend).removeTrigger, write: true},
+	"trigger remove":  {call: (*backend).removeTrigger, write: true, noCatalog: true},
 }
 
 type parameters struct {

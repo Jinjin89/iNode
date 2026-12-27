@@ -61,6 +61,245 @@ func waitTrigger(t *testing.T, client *Client, name string, ready func(Trigger) 
 	}
 }
 
+func TestTriggerMissingFile(t *testing.T) {
+	p := fileProject(t, map[string]string{".inode/triggers.json": `{"schedule.every-1":true,"schedule.every-2":true}`})
+	const name = "schedule.every-1"
+	for _, id := range []string{"waiting", "cancel"} {
+		if err := p.save(&Record{ID: id, State: "waiting", Trigger: name}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	client := runningBackend(t, p.dir)
+	rows := func() []Trigger {
+		t.Helper()
+		var list []Trigger
+		if err := json.Unmarshal(request(t, client, "trigger list")[0], &list); err != nil {
+			t.Fatal(err)
+		}
+		return list
+	}
+	if got := rows(); len(got) != 2 || got[0].Name != name || got[0].State != "on" || got[0].Workflow != nil ||
+		!strings.Contains(got[0].Error, "missing") || got[0].Waiting != 2 || got[1].Name != "schedule.every-2" {
+		t.Fatalf("missing triggers: %+v", got)
+	}
+	flow := triggerFlow("schedule.every", Values{"interval": 60.0}, "text.upper", Values{"text": "hi"})
+	added := addTestTrigger(t, client, flow)
+	if added != "schedule.every-3" {
+		t.Fatalf("reused remembered name: %s", added)
+	}
+	request(t, client, "trigger on", added)
+	path, _ := p.triggerFile(added)
+	if err := os.Rename(path, filepath.Join(p.dir, "triggers", "renamed.flow")); err != nil {
+		t.Fatal(err)
+	}
+	// An unreadable catalog must not prevent listing or disabling a watcher.
+	writeFiles(t, p.dir, map[string]string{"plugins": "["})
+	if got := rows(); len(got) != 4 || got[0].Name != "renamed" || got[3].Name != added || got[3].State != "on" || got[3].Error == "" {
+		t.Fatalf("renamed trigger: %+v", got)
+	}
+	request(t, client, "trigger off", added)
+	request(t, client, "trigger off", name)
+	if got := rows(); len(got) != 3 || got[1].Name != name || got[1].State != "off" || got[1].Waiting != 2 {
+		t.Fatalf("disabled with queue: %+v", got)
+	}
+	request(t, client, "runs stop", "cancel")
+	stopped, err := p.ShowRun("cancel")
+	if err != nil || stopped.State != "interrupted" || stopped.Finished.IsZero() || !stopped.Started.IsZero() {
+		t.Fatalf("stopped waiting event: %+v, %v", stopped, err)
+	}
+	if got := rows(); got[1].Waiting != 1 || got[1].Last == nil || got[1].Last.ID != "cancel" {
+		t.Fatalf("stop not published: %+v", got)
+	}
+	request(t, client, "trigger remove", name)
+	request(t, client, "trigger remove", "schedule.every-2")
+	if got := rows(); len(got) != 1 || got[0].Name != "renamed" {
+		t.Fatalf("removed triggers: %+v", got)
+	}
+	if _, err := p.ShowRun("waiting"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("pending run survived removal: %v", err)
+	}
+	var remaining []Record
+	if err := json.Unmarshal(request(t, client, "runs")[0], &remaining); err != nil || len(remaining) != 1 || remaining[0].ID != "cancel" {
+		t.Fatalf("remaining summaries: %+v, %v", remaining, err)
+	}
+	var on map[string]bool
+	if err := readYAML(filepath.Join(p.dir, ".inode", "triggers.json"), &on); err != nil || len(on) != 0 {
+		t.Fatalf("remembered switches: %v, %v", on, err)
+	}
+}
+
+func TestTriggerMissingWithListenerError(t *testing.T) {
+	p := project(t, nil)
+	b := &backend{triggers: &triggerService{active: map[string]*triggerActivation{"gone": {error: "listener stopped"}}}}
+	rows, err := b.triggerList(p)
+	if err != nil || len(rows) != 1 || !strings.Contains(rows[0].Error, "listener stopped") || !strings.Contains(rows[0].Error, "trigger file missing") {
+		t.Fatalf("missing listener diagnostics: %+v, %v", rows, err)
+	}
+}
+
+func TestTriggerAdmissionSyncError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		runPermissionProbe(t)
+		return
+	}
+	p := project(t, nil)
+	b := &backend{active: map[string]*activeRun{}, runs: map[string]Record{}}
+	b.triggers = &triggerService{backend: b}
+	p.mu, p.publish = &b.mu, b.publish
+	flow := triggerFlow("schedule.every", Values{"interval": 60.0}, "text.upper", Values{"text": "=event.time"})
+	plan, tree, err := p.triggerPlan("clock", &flow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Allow creating and renaming the file, but deny opening the directory for sync.
+	dir := filepath.Join(p.dir, ".inode", "runs")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0300); err != nil {
+		t.Fatal(err)
+	}
+	err = b.triggers.accept(t.Context(), p, "clock", plan, tree, Values{"time": "now"}, nil)
+	if chmodErr := os.Chmod(dir, 0700); chmodErr != nil {
+		t.Fatal(chmodErr)
+	}
+	var syncErr dirSyncError
+	if !errors.As(err, &syncErr) || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("expected directory sync failure: %v", err)
+	}
+	rows, err := b.triggerList(p)
+	if err != nil || len(rows) != 1 || rows[0].Waiting != 1 || len(b.active) != 1 {
+		t.Fatalf("lost waiting event: %+v, %v", rows, err)
+	}
+	pending, _ := b.triggers.nextEvent("clock")
+	if pending == nil {
+		t.Fatal("waiting event was retired")
+	}
+	if stored, err := p.ShowRun(pending.ID); err != nil || !stored.pending() {
+		t.Fatalf("stored event: %+v, %v", stored, err)
+	}
+	if err := b.clearTrigger(p, "clock"); err != nil || len(b.active) != 0 || len(b.runs) != 0 {
+		t.Fatalf("queue after clear: %+v, %v", b.runs, err)
+	}
+	if runs, err := reload(t, p).Runs(); err != nil || len(runs) != 0 {
+		t.Fatalf("cleared event survived restart: %+v, %v", runs, err)
+	}
+}
+
+func TestTriggerLaunchSyncError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		runPermissionProbe(t)
+		return
+	}
+	for _, failCleanup := range []bool{false, true} {
+		p := project(t, nil)
+		b := &backend{dir: p.dir, ctx: t.Context(), active: map[string]*activeRun{}, runs: map[string]Record{}}
+		s := &triggerService{backend: b}
+		b.triggers = s
+		p.mu, p.publish = &b.mu, b.publish
+		flow := triggerFlow("schedule.every", Values{"interval": 60.0}, "text.upper", Values{"text": "=event.time"})
+		plan, tree, err := p.triggerPlan("clock", &flow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, text := range []string{"first", "second"} {
+			if err := s.accept(t.Context(), p, "clock", plan, tree, Values{"time": text}, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		first, _ := s.nextEvent("clock")
+		e, err := p.begin(first)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Dir(p.runFile(first.ID))
+		if failCleanup {
+			// Deny the terminal write only after the running snapshot is visible.
+			p.publish = func(r *Record) {
+				b.publish(r)
+				if r.State == "running" {
+					if err := os.Chmod(dir, 0500); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		var frames []Record
+		err = b.followRun(ctx, p, first.ID, func(frame any) error {
+			var record Record
+			if err := json.Unmarshal(frame.(json.RawMessage), &record); err != nil {
+				return err
+			}
+			frames = append(frames, record)
+			if len(frames) == 1 {
+				if err := os.Chmod(dir, 0300); err != nil {
+					return err
+				}
+				_, launchErr := b.launch(e)
+				if err := os.Chmod(dir, 0700); err != nil {
+					return err
+				}
+				var syncErr dirSyncError
+				if !errors.As(launchErr, &syncErr) || !errors.Is(launchErr, os.ErrPermission) {
+					t.Fatalf("lost start sync error: %v", launchErr)
+				}
+			}
+			return nil
+		})
+		cancel()
+		if err != nil || len(frames) != 2 || !frames[0].pending() || frames[1].State != "failed" || frames[1].Finished.IsZero() ||
+			b.active[first.ID] != nil || b.runs[first.ID].State != "failed" {
+			t.Fatalf("failed launch (cleanup failure %v): %+v, %v", failCleanup, frames, err)
+		}
+		stored, err := p.ShowRun(first.ID)
+		if err != nil || (failCleanup && stored.State != "running") || (!failCleanup && (stored.State != "failed" || stored.Finished.IsZero())) {
+			t.Fatalf("stored launch (cleanup failure %v): %+v, %v", failCleanup, stored, err)
+		}
+		next, _ := s.nextEvent("clock")
+		if next == nil || next.Inputs["text"] != "second" {
+			t.Fatalf("next event blocked: %+v", next)
+		}
+		b.catalog.RLock()
+		s.mu.Lock()
+		err = s.startPending(next)
+		s.mu.Unlock()
+		b.catalog.RUnlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.wg.Wait()
+		if done, err := p.ShowRun(next.ID); err != nil || done.State != "done" || done.Outputs["text"] != "SECOND" {
+			t.Fatalf("next event: %+v, %v", done, err)
+		}
+	}
+}
+
+func TestTriggerClearAfterUnlink(t *testing.T) {
+	p := project(t, nil)
+	b := &backend{active: map[string]*activeRun{}, runs: map[string]Record{}}
+	b.triggers = &triggerService{backend: b}
+	run := &Record{ID: "queued", Trigger: "clock", State: "waiting"}
+	if err := p.save(run, true); err != nil {
+		t.Fatal(err)
+	}
+	syncErr := errors.New("sync failed")
+	// The first clear unlinks the file. The second finds it already gone.
+	for _, want := range []error{syncErr, nil} {
+		b.publish(run)
+		changed := b.active[run.ID].changed
+		err := b.triggers.clear(p, "clock", func(string) error { return syncErr })
+		if !errors.Is(err, want) || len(b.active) != 0 || len(b.runs) != 0 {
+			t.Fatalf("clear: %v, %v, %v", b.active, b.runs, err)
+		}
+		select {
+		case <-changed:
+		default:
+			t.Fatal("follower did not wake")
+		}
+	}
+}
+
 func TestTriggerClearWhileFollowing(t *testing.T) {
 	p := project(t, nil)
 	b := &backend{active: map[string]*activeRun{}}

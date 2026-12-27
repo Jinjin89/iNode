@@ -1,6 +1,7 @@
 package inode
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -92,7 +93,15 @@ func (e *execution) update(record *Record, err error, durable bool, change func(
 		record.fail(err)
 	}
 	if saveErr := e.project.save(e.root, durable); saveErr != nil {
-		record.fail(saveErr)
+		if !fileReplaced(saveErr) {
+			record.fail(saveErr)
+			// The initial save can fail before a run file has ever existed.
+			if record == e.root && record.Started.IsZero() {
+				if info, statErr := os.Stat(e.project.runFile(record.ID)); statErr != nil || !info.Mode().IsRegular() {
+					return saveErr
+				}
+			}
+		}
 		err = saveErr
 	}
 	if e.project.publish != nil {
@@ -136,6 +145,13 @@ func (p *Project) begin(queued *Record) (*execution, error) {
 	}
 	*step, err = p.acceptInputs(*step, bound.Values)
 	if err != nil {
+		if queued.Step != "" && !queued.Unsaved && queued.Node != "" {
+			err = scopeProblems(err, func(problem *Problem) {
+				if problem.Step != "" {
+					problem.Step = queued.Node + "/" + problem.Step
+				}
+			})
+		}
 		return nil, err
 	}
 	record := newRecord(step.plan)
@@ -411,25 +427,62 @@ func checkRunID(id string) error {
 	return nil
 }
 
+func missingRun(id string) error {
+	return kindError{"not_found", fmt.Errorf("run %q not found: %w", id, os.ErrNotExist)}
+}
+
 func (p *Project) ShowRun(id string) (*Record, error) {
 	if err := checkRunID(id); err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(p.runFile(id))
+	path := p.runFile(id)
+	info, err := os.Stat(path)
+	var data []byte
+	if err == nil {
+		if !info.Mode().IsRegular() {
+			return nil, kindError{"corrupt", fmt.Errorf("run file %q is not a regular file", id)}
+		}
+		data, err = os.ReadFile(path)
+	}
 	if os.IsNotExist(err) {
-		return nil, fmt.Errorf("run %q not found: %w", id, os.ErrNotExist)
+		return nil, missingRun(id)
 	}
 	if err != nil {
 		return nil, err
 	}
 	var record Record
 	if err := json.Unmarshal(data, &record); err != nil {
-		return nil, err
+		return nil, kindError{"corrupt", err}
 	}
 	if record.ID != id {
-		return nil, fmt.Errorf("run file %q contains mismatched id %q", id, record.ID)
+		return nil, kindError{"corrupt", fmt.Errorf("run file %q contains mismatched id %q", id, record.ID)}
+	}
+	if err := record.validateRecord(id, nil); err != nil {
+		return nil, kindError{"corrupt", err}
 	}
 	return &record, nil
+}
+
+func (r *Record) validateRecord(id string, path valuePath) error {
+	switch r.State {
+	case "waiting", "running":
+		if !r.Finished.IsZero() {
+			return fmt.Errorf("run file %q has a finish time for %s record %q", id, r.State, cmp.Or(path.String(), "root"))
+		}
+	case "done", "failed", "interrupted":
+	default:
+		return fmt.Errorf("run file %q contains invalid state %q at %q", id, r.State, cmp.Or(path.String(), "root"))
+	}
+	for name, child := range r.Steps {
+		next := append(path, name)
+		if child == nil {
+			return fmt.Errorf("run file %q contains null step %q", id, next.String())
+		}
+		if err := child.validateRecord(id, next); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (p *Project) Runs() ([]Record, error) {
@@ -445,21 +498,43 @@ func (p *Project) Runs() ([]Record, error) {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
 		}
-		run, err := p.ShowRun(strings.TrimSuffix(entry.Name(), ".json"))
+		id := strings.TrimSuffix(entry.Name(), ".json")
+		if checkRunID(id) != nil {
+			continue
+		}
+		run, err := p.ShowRun(id)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			run = &Record{ID: id, State: "corrupt", Error: err.Error()}
+			if info, statErr := entry.Info(); statErr == nil {
+				run.Created = info.ModTime().UTC()
+			}
 		}
 		runs = append(runs, *run)
 	}
-	created := func(r Record) time.Time {
-		if r.Created.IsZero() {
-			return r.Started
-		}
-		return r.Created
-	}
-	slices.SortFunc(runs, func(a, b Record) int { return created(b).Compare(created(a)) })
+	sortRuns(runs)
 	return runs, nil
+}
+
+func sortRuns(runs []Record) {
+	slices.SortFunc(runs, func(a, b Record) int {
+		order := cmp.Or(b.Created, b.Started).Compare(cmp.Or(a.Created, a.Started))
+		return cmp.Or(order, strings.Compare(a.ID, b.ID))
+	})
+}
+
+func runSummary(r *Record) Record {
+	summary := *r
+	summary.Inputs, summary.Outputs, summary.Steps, summary.Workflow = nil, nil, nil, nil
+	if r.Source != nil {
+		source := *r.Source
+		source.Inputs = maps.Clone(source.Inputs)
+		for key, path := range source.Inputs {
+			source.Inputs[key] = slices.Clone(path)
+		}
+		summary.Source = &source
+	}
+	return summary
 }

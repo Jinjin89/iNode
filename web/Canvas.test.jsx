@@ -287,6 +287,19 @@ it('reserves Enter for submit only in the run inputs form', () => {
   expect(blur).toHaveBeenCalledTimes(2);
 });
 
+it('clears previous errors before a read and passes the original error alongside its message', async () => {
+  const error = Object.assign(new Error('Gone'), { kind: 'not_found' });
+  const fail = vi.fn();
+  call.mockImplementationOnce(async function* () { throw error; });
+  const render = mount({ type: () => useReply('show', [], vi.fn(), fail) });
+  render();
+  const [cleanup] = render.runEffects(deps => deps?.[0] === 'show');
+  expect(fail).toHaveBeenCalledExactlyOnceWith('');
+  await Promise.resolve();
+  expect(fail).toHaveBeenLastCalledWith(error.message, error);
+  cleanup();
+});
+
 it('pauses polling in hidden tabs, refreshes immediately on return and cleans up on unmount', async () => {
   vi.stubGlobal('document', Object.assign(new EventTarget(), { hidden: true }));
   const receive = vi.fn(), fail = vi.fn();

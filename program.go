@@ -525,7 +525,8 @@ func (p *Project) loadNodes(dir, prefix string) error {
 		return err
 	}
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".node") {
+		name, ok := strings.CutSuffix(entry.Name(), ".node")
+		if entry.IsDir() || !ok || name == "" {
 			continue
 		}
 		var description struct {
@@ -548,7 +549,7 @@ func (p *Project) loadNodes(dir, prefix string) error {
 				err = fmt.Errorf("%s: %w", path, err)
 			}
 		}
-		p.register(prefix+strings.TrimSuffix(entry.Name(), ".node"), Node{
+		p.register(prefix+name, Node{
 			Doc: description.Doc, Inputs: description.Inputs, Outputs: description.Outputs,
 			NoOutsideEffect: description.NoOutsideEffect, problem: err,
 			run: func(ctx context.Context, inputs Values, _ Call) (Values, error) {

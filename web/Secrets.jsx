@@ -21,7 +21,7 @@ export function NewSecretDialog({ existingNames = [], initialName = '', onCreate
     try {
       for await (const _ of call(op[confirm ? 'secret set' : 'secret create'], name, value)) {}
     } catch (error) {
-      if (!confirm && /already exists/i.test(error.message)) setConflictName(name);
+      if (!confirm && error?.kind === 'exists') setConflictName(name);
       else setError(error.message);
       setPending(false);
       return;

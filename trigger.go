@@ -3,6 +3,7 @@ package inode
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -132,11 +133,13 @@ func (b *backend) openTriggers(p *Project, runs []Record) error {
 	}
 	p.mu, p.publish = &b.mu, b.publish
 	for i := range runs {
-		if runs[i].Created.After(s.last) {
+		if runs[i].State != "corrupt" && runs[i].Created.After(s.last) {
 			s.last = runs[i].Created
 		}
 		if runs[i].pending() {
-			b.publish(&runs[i])
+			// A waiting event must not retain the entire startup history.
+			pending := runs[i]
+			b.publish(&pending)
 		}
 	}
 	rows, err := p.triggerDefinitions()
@@ -357,6 +360,19 @@ func (s *triggerService) loop(ctx context.Context, entry *triggerActivation, nam
 	}
 }
 
+func (s *triggerService) remembered() map[string]bool {
+	names := map[string]bool{}
+	for name, on := range s.on {
+		if on {
+			names[name] = true
+		}
+	}
+	for name := range s.active {
+		names[name] = true
+	}
+	return names
+}
+
 func (b *backend) triggerList(p *Project) ([]Trigger, error) {
 	s := b.triggers
 	s.mu.Lock()
@@ -365,10 +381,23 @@ func (b *backend) triggerList(p *Project) ([]Trigger, error) {
 	if err != nil {
 		return nil, err
 	}
-	runs, err := p.Runs()
+	runs, err := b.runSummaries(p)
 	if err != nil {
 		return nil, err
 	}
+	missing := s.remembered()
+	for i := range runs {
+		if runs[i].Trigger != "" && runs[i].inProgress() {
+			missing[runs[i].Trigger] = true
+		}
+	}
+	for _, row := range rows {
+		delete(missing, row.Name)
+	}
+	for name := range missing {
+		rows = append(rows, Trigger{Name: name, State: "off", Error: "trigger file missing; turn off or remove this trigger"})
+	}
+	slices.SortFunc(rows, func(a, b Trigger) int { return strings.Compare(a.Name, b.Name) })
 	byName := make(map[string]*Trigger, len(rows))
 	for i := range rows {
 		row := &rows[i]
@@ -377,7 +406,10 @@ func (b *backend) triggerList(p *Project) ([]Trigger, error) {
 			row.State = "on"
 		}
 		if entry := s.active[row.Name]; entry != nil && entry.error != "" {
-			row.Error = entry.error
+			if row.Error != "" {
+				row.Error += "; "
+			}
+			row.Error += entry.error
 		}
 	}
 	for i := range runs {
@@ -416,11 +448,11 @@ func (b *backend) addTrigger(p *Project, flow Workflow) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	used := map[string]bool{}
+	used := s.remembered()
 	for _, row := range rows {
 		used[row.Name] = true
 	}
-	runs, err := p.Runs()
+	runs, err := b.runSummaries(p)
 	if err != nil {
 		return "", err
 	}
@@ -461,10 +493,10 @@ func (s *triggerService) switchOn(p *Project, name string, on bool) error {
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(path); err != nil {
-		return err
-	}
 	if on {
+		if _, err := os.Stat(path); err != nil {
+			return err
+		}
 		return s.activate(p, name)
 	}
 	if err := s.state(name, false); err != nil {
@@ -477,26 +509,35 @@ func (s *triggerService) switchOn(p *Project, name string, on bool) error {
 	return nil
 }
 
-func (s *triggerService) clear(p *Project, name string) error {
+func (s *triggerService) clear(p *Project, name string, syncDir func(string) error) error {
 	b := s.backend
+	var err error
+	removed := false
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	for id, active := range b.active {
 		if active.record.Trigger == name && active.record.pending() {
-			if err := removeFile(p.runFile(id)); err != nil {
-				return err
+			if removeErr := os.Remove(p.runFile(id)); removeErr == nil {
+				removed = true
+			} else if !os.IsNotExist(removeErr) {
+				err = removeErr
+				break
 			}
 			delete(b.active, id)
+			delete(b.runs, id)
 			close(active.changed)
 		}
 	}
-	return nil
+	b.mu.Unlock()
+	if removed {
+		err = errors.Join(err, syncDir(filepath.Join(p.dir, ".inode", "runs")))
+	}
+	return err
 }
 
 func (b *backend) clearTrigger(p *Project, name string) error {
 	b.triggers.mu.Lock()
 	defer b.triggers.mu.Unlock()
-	return b.triggers.clear(p, name)
+	return b.triggers.clear(p, name, syncDirectory)
 }
 
 func (b *backend) removeTrigger(p *Project, name string) error {
@@ -507,8 +548,8 @@ func (b *backend) removeTrigger(p *Project, name string) error {
 		return err
 	}
 	path, _ := p.triggerFile(name)
-	if err := os.Remove(path); err != nil {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	return s.clear(p, name)
+	return s.clear(p, name, syncDirectory)
 }

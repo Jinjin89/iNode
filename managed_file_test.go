@@ -199,14 +199,50 @@ func TestFileProblems(t *testing.T) {
 	}
 }
 
+func TestAcceptInputErrorScope(t *testing.T) {
+	// Checking can read the source, but acceptance cannot create the blob store.
+	p := fileProject(t, map[string]string{
+		"source.bin": "bytes", ".inode/files": "blocked",
+		"child.flow":  "steps: {save: {use: file.save, in: {file: source.bin, path: copy}}}",
+		"parent.flow": "steps: {inner: {use: child}}",
+	})
+	client := runningBackend(t, p.dir)
+	check := func(step, input, op string, args ...any) {
+		t.Helper()
+		err := client.Call(t.Context(), op, args, func(json.RawMessage) error { return nil })
+		var call *CallError
+		if !errors.As(err, &call) || len(call.Problems) != 1 || call.Problems[0].Step != step || call.Problems[0].Input != input ||
+			!strings.Contains(call.Problems[0].Message, ".inode/files") {
+			t.Fatalf("%s: expected %q %q, got %#v", op, step, input, err)
+		}
+	}
+	check("save", "file", "run", "child", Values{}, "", "")
+	check("inner/save", "file", "run", "parent", Values{}, "", "")
+	check("child/save", "file", "run part", "child", "save", Values{}, "", "")
+	tool := Values{"use": "file.save", "in": Values{"file": "source.bin"}}
+	check("", "do.in.file", "run", "map", Values{"over": []any{"copy"}, "do": tool}, "", "")
+}
+
 func TestFilePathMessages(t *testing.T) {
 	// Opening as an unprivileged process also checks the unreadable-file message
 	// on developer machines where the test suite runs as root.
-	if dir := os.Getenv("INODE_FILE_PERMISSION_PROBE"); dir != "" {
-		p := &Project{dir: dir}
+	if os.Getenv("INODE_FILE_PERMISSION_PROBE") != "" {
+		p := fileProject(t, map[string]string{".inode/runs/private.json": "{}"})
+		if err := os.WriteFile(filepath.Join(p.dir, "private.bin"), []byte("private"), 0000); err != nil {
+			t.Fatal(err)
+		}
 		_, err := p.files("private.bin", Type{Name: "file"}, checkFiles, "source")
-		if err == nil || !strings.Contains(err.Error(), `file "private.bin" cannot be read at `+filepath.Join(dir, "private.bin")+"; choose a file you have permission to read") {
+		if err == nil || !strings.Contains(err.Error(), `file "private.bin" cannot be read at `+filepath.Join(p.dir, "private.bin")+"; choose a file you have permission to read") {
 			t.Fatalf("unreadable file: %v", err)
+		}
+		if err := os.Chmod(p.runFile("private"), 0000); err != nil {
+			t.Fatal(err)
+		}
+		client := runningBackend(t, p.dir)
+		err = client.Call(t.Context(), "runs show", []any{"private"}, func(json.RawMessage) error { return nil })
+		var call *CallError
+		if !errors.As(err, &call) || call.Kind != "" || !strings.Contains(call.Message, "permission denied") {
+			t.Fatalf("unreadable run: %#v", err)
 		}
 		return
 	}
@@ -221,15 +257,17 @@ func TestFilePathMessages(t *testing.T) {
 			t.Fatalf("%s: %v", name, err)
 		}
 	}
+	runPermissionProbe(t)
+}
+
+func runPermissionProbe(t *testing.T) {
+	t.Helper()
 	dir, err := os.MkdirTemp("", "inode-unreadable-")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer os.RemoveAll(dir)
 	if err := os.Chmod(dir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "private.bin"), []byte("private"), 0000); err != nil {
 		t.Fatal(err)
 	}
 	executable, _ := os.Executable()
@@ -241,7 +279,7 @@ func TestFilePathMessages(t *testing.T) {
 	if err := os.WriteFile(probe, data, 0755); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.CommandContext(t.Context(), probe, "-test.run=^TestFilePathMessages$")
+	cmd := exec.CommandContext(t.Context(), probe, "-test.run=^"+t.Name()+"$")
 	cmd.Env = append(os.Environ(), "INODE_FILE_PERMISSION_PROBE="+dir)
 	if os.Geteuid() == 0 {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65534, Gid: 65534}}

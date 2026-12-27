@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -12,6 +13,16 @@ import (
 	"path/filepath"
 	"strings"
 )
+
+// A directory sync failure leaves the replacement visible but its durability uncertain.
+type dirSyncError struct{ error }
+
+func (e dirSyncError) Unwrap() error { return e.error }
+
+func fileReplaced(err error) bool {
+	var syncErr dirSyncError
+	return err == nil || errors.As(err, &syncErr)
+}
 
 func writeFile(path string, data []byte, mode os.FileMode, durable bool) error {
 	return writeStream(path, bytes.NewReader(data), mode, durable)
@@ -37,7 +48,9 @@ func writeStream(path string, data io.Reader, mode os.FileMode, durable bool) er
 		err = os.Rename(file.Name(), path)
 	}
 	if err == nil && durable {
-		err = syncDirectory(filepath.Dir(path))
+		if err := syncDirectory(filepath.Dir(path)); err != nil {
+			return dirSyncError{err}
+		}
 	}
 	return err
 }
@@ -152,7 +165,7 @@ func (p *Project) files(value any, want Type, mode fileMode, at ...string) (any,
 	return walk(value, want, valuePath(at), func(value any, want Type, path valuePath) (any, error) {
 		if node, ok := value.(*Step); ok && mode == takeFiles {
 			accepted, err := p.acceptInputs(*node, node.In)
-			return &accepted, err
+			return &accepted, captureError(err, path)
 		}
 		if !fileLike(value) && want.Name != "file" {
 			return value, nil
@@ -180,6 +193,9 @@ func (p *Project) files(value any, want Type, mode fileMode, at ...string) (any,
 		if err == nil {
 			var info os.FileInfo
 			info, err = os.Lstat(p.blob(ref))
+			if os.IsNotExist(err) {
+				err = fmt.Errorf("stored file %q is missing", ref.Name)
+			}
 			if err == nil && (!info.Mode().IsRegular() || info.Size() != ref.Size) {
 				err = fmt.Errorf("stored bytes do not match the file reference")
 			}
@@ -188,6 +204,33 @@ func (p *Project) files(value any, want Type, mode fileMode, at ...string) (any,
 			return nil, Problem{Input: path.String(), Message: fmt.Sprintf("invalid file reference: %v; copy a reference from a run in this project", err)}
 		}
 		return ref, nil
+	})
+}
+
+func scopeProblems(err error, scope func(*Problem)) error {
+	var problem Problem
+	var problems Problems
+	if errors.As(err, &problem) {
+		scope(&problem)
+		return problem
+	}
+	if errors.As(err, &problems) {
+		for i := range problems {
+			scope(&problems[i])
+		}
+		return problems
+	}
+	return err
+}
+
+func captureError(err error, path valuePath) error {
+	if err == nil {
+		return nil
+	}
+	return scopeProblems(err, func(problem *Problem) {
+		if problem.Step == "" {
+			problem.Input = path.child("in", problem.Input).String()
+		}
 	})
 }
 
@@ -217,7 +260,7 @@ func (p *Project) acceptInputs(node Step, inputs Values) (Step, error) {
 		values, err := walk(inputs, typeOf(plan.Inputs.tree()), nil, func(value any, want Type, path valuePath) (any, error) {
 			if box, ok := value.(*Step); ok {
 				pinned, err := snapshot(*box, expressions)
-				return &pinned, err
+				return &pinned, captureError(err, path)
 			}
 			if !fileLike(value) && want.Name != "file" {
 				return value, nil
@@ -242,7 +285,13 @@ func (p *Project) acceptInputs(node Step, inputs Values) (Step, error) {
 			for id, child := range flow.Steps {
 				flow.Steps[id], err = snapshot(child, true)
 				if err != nil {
-					return node, fmt.Errorf("step %q: %w", id, err)
+					return node, scopeProblems(err, func(problem *Problem) {
+						if problem.Step == "" {
+							problem.Step = id
+						} else {
+							problem.Step = id + "/" + problem.Step
+						}
+					})
 				}
 			}
 			plan.Workflow = &flow

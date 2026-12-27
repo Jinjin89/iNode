@@ -52,7 +52,7 @@ func (p *Project) writeSecret(name, value string, replace bool) error {
 	}
 	if err := os.Link(temp.Name(), path); err != nil {
 		if os.IsExist(err) {
-			return fmt.Errorf("secret %q already exists", name)
+			return kindError{"exists", fmt.Errorf("secret %q already exists", name)}
 		}
 		return err
 	}

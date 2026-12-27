@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cleanupRunIds, escapeLiteralFallback, groupRunsByDate, groupRunsByWorkflow, groupTriggers, isMissingRunError, isPendingTriggerRun, isTerminalRun, portAt, renameObjectKey, runCounts, shortRunTime, tableColumns } from './model';
+import { cleanupRunIds, escapeLiteralFallback, groupRunsByDate, groupRunsByWorkflow, groupTriggers, isCorruptRun, isPendingTriggerRun, isTerminalRun, portAt, renameObjectKey, runCounts, shortRunTime, tableColumns } from './model';
 import { activeReferences, brief, describe as describeNode, inputs as stepInputs, orderStepInputs, shortSource, validInlineWorkflow, valueAt, wiredSubInputs } from './model';
 import { cardDropOptions, diagnosticSecretName, draftTarget, escapeStepLiterals, removeOrPromoteBoundaryCard, splice, upstreamScope } from './model';
 import { exposedOutputName, firstMissingRequiredInput, problemTarget, referenceTarget } from './model';
@@ -787,8 +787,8 @@ describe('document to graph', () => {
     const result = graph(flow, [], { node: 'tiny', state: 'done', inputs: { text: 'hi' }, outputs: {}, workflow: flow, steps: { a: { node: 'text.upper', state: 'done', inputs: { text: 'hi' }, outputs: { text: 'HI' } } } }, report);
     const a = result.nodes.find(node => node.id === handle(['steps', 'a']))!;
     expect(a.position).toEqual({ x: 7, y: 9 });
-    expect('record' in a.data && a.data.record?.outputs.text).toBe('HI');
-    expect('record' in result.nodes[0].data && result.nodes[0].data.record?.inputs.text).toBe('hi');
+    expect('record' in a.data && a.data.record?.outputs?.text).toBe('HI');
+    expect('record' in result.nodes[0].data && result.nodes[0].data.record?.inputs?.text).toBe('hi');
     expect('outputs' in a.data && a.data.outputs).toEqual({ text: 'any' });
     expect(flow).toEqual(set(tiny, ['view', 'positions', handle(['steps', 'a'])], { x: 7, y: 9 }));
     expect(runWorkflow({ node: 'text.upper', state: 'done', inputs: { text: 'hi' }, outputs: { text: 'HI' } }, catalog).steps?.node.use).toBe('text.upper');
@@ -938,27 +938,38 @@ describe('running and values', () => {
     expect(inputValues(workflow)).toEqual({});
     expect(inputValues({}, values)).toEqual({});
   });
-  it('places the backend message beside the named input without changing its words', () => {
-    const messages = ['input "text": supply text', 'input "data.count": needs number', 'input "a\\\"b": missing', 'step "flow/z", input "text": missing', 'unknown node: open the workflow'];
-    expect(runMessages(messages.join('\n'), ['text', 'data', 'a"b'])).toEqual(messages.map((message, i) => ({ message, input: ['text', 'data', 'a"b', undefined, undefined][i] })));
+  it('matches only structured workflow input problems to their exact or enclosing ports', () => {
+    const inputs = ['text', 'data', 'tools', 'team/tools', 'a"b'];
+    const problems = ['text', 'data.count', 'tools.0.use', 'team/tools.0.use', 'a"b'].map(input => ({
+      step: '', input, message: 'Invalid value',
+    }));
+    const error = { message: 'Run rejected', problems };
+    expect(runMessages(error, inputs)).toEqual(problems.map(({ input }, index) => ({
+      message: 'input ' + JSON.stringify(input) + ': Invalid value', input: inputs[index],
+    })));
+    expect(isPartInputError(error, inputs)).toBe(true);
+    expect(isPartInputError(error, [])).toBe(false);
+    expect(isPartInputError(error, ['text'])).toBe(false);
+    for (const problem of [
+      { step: 'flow/z', input: 'text', message: 'missing' },
+      { step: '', input: 'texts', message: 'unknown' },
+      { step: '', input: '', message: 'general' },
+    ]) {
+      const mixed = { ...error, problems: [...problems, problem] };
+      expect(runMessages(mixed, inputs).at(-1)?.input).toBeUndefined();
+      expect(isPartInputError(mixed, inputs)).toBe(false);
+    }
+    expect(runMessages({ ...error, problems: [{ step: 'flow/z', input: 'text', message: 'missing' }] }, inputs))
+      .toEqual([{ message: 'step "flow/z", input "text": missing', input: undefined }]);
+  });
+
+  it('keeps unstructured errors together without guessing ports from prose', () => {
+    const message = 'input "text": supply text\ninput "data.count": needs number';
+    for (const error of [message, new Error(message), { message, problems: [] }]) {
+      expect(runMessages(error, ['text', 'data'])).toEqual([{ message }]);
+      expect(isPartInputError(error, ['text', 'data'])).toBe(false);
+    }
     expect(runMessages('', ['text'])).toEqual([]);
-    expect(isPartInputError('input "text": supply text\ninput "data.count": needs number', ['text', 'data'])).toBe(true);
-    expect(isPartInputError('input "doc": file "missing.txt" was not found', ['doc'])).toBe(true);
-    expect(runMessages('input "use": file "missing.txt" does not exist', ['use'])).toEqual([{ message: 'input "use": file "missing.txt" does not exist', input: 'use' }]);
-    expect(isPartInputError('input "use": file "missing.txt" does not exist', ['use'])).toBe(true);
-    expect(runMessages('input "tools.0.use": unknown node "absent"', ['tools'])).toEqual([{ message: 'input "tools.0.use": unknown node "absent"', input: 'tools' }]);
-    expect(isPartInputError('input "tools.0.use": unknown node "absent"', ['tools'])).toBe(true);
-    expect(runMessages('input "team/tools.0.use": unknown node "absent"', ['team/tools'])).toEqual([{ message: 'input "team/tools.0.use": unknown node "absent"', input: 'team/tools' }]);
-    expect(isPartInputError('input "team/tools.0.use": unknown node "absent"', ['team/tools'])).toBe(true);
-    expect(runMessages('step "bad_step/z", input "use": unknown node "absent"', ['use'])).toEqual([{ message: 'step "bad_step/z", input "use": unknown node "absent"', input: undefined }]);
-    expect(isPartInputError('step "bad_step/z", input "use": unknown node "absent"', ['use'])).toBe(false);
-    expect(isPartInputError('workflow "w" changed on disk; open it again before running', ['doc'])).toBe(false);
-    expect(isPartInputError('step "flow/z", input "text": missing', ['text'])).toBe(false);
-    expect(isPartInputError('step "w/z", input "a": missing', ['a'])).toBe(false);
-    expect(isPartInputError('input "text": supply text\nstep "flow/z", input "text": missing', ['text'])).toBe(false);
-    expect(isPartInputError('input "other": missing', ['text'])).toBe(false);
-    expect(isPartInputError('input "text": missing', [])).toBe(false);
-    expect(isPartInputError('', ['text'])).toBe(false);
     expect(formatPartError('step "(inline)/z", input "text": missing')).toBe('step "z", input "text": missing');
     expect(formatPartError('(inline): cycle detected')).toBe('Workflow: cycle detected');
   });
@@ -1069,18 +1080,24 @@ describe('run history', () => {
     expect(shortRunTime('invalid', now)).toBe('');
   });
 
-  it('recognizes missing runs by the quoted run id and ignores unrelated errors', () => {
-    const message = 'run "gone" not found: file does not exist';
-    expect(isMissingRunError(message)).toBe(true);
-    expect(isMissingRunError('follow: ' + message, 'gone')).toBe(true);
-    expect(isMissingRunError('follow: ' + message)).toBe(false);
-    expect(isMissingRunError(message, 'other')).toBe(false);
-    expect(isMissingRunError('run "a\\"b" not found', 'a"b')).toBe(true);
-    for (const error of [undefined, 'network error', 'run "gone" NOT FOUND', 'open /not found/gone.json: permission denied']) {
-      expect(isMissingRunError(error)).toBe(false);
-      expect(isMissingRunError(error, 'gone')).toBe(false);
-    }
-    expect(isMissingRunError('run "gone" not founded')).toBe(false);
+  it('keeps damaged records visible and removable even without a valid timestamp', () => {
+    const broken = run('bad', 'corrupt', { node: '', created: today, inputs: null, outputs: null });
+    const missing = run('missing', 'corrupt', { node: '' });
+    const invalid = run('invalid', 'corrupt', { node: '', created: 'invalid' });
+    const rows = [broken, missing, invalid];
+    expect(rows.every(isCorruptRun)).toBe(true);
+    expect(rows.every(isTerminalRun)).toBe(true);
+    expect(runCounts(rows)).toEqual({ all: 3, active: 0, failed: 3, done: 0 });
+    for (const state of ['', 'failed']) expect(filterRuns(rows, '', state)).toEqual(rows);
+    expect(groupRunsByDate(rows, now)).toEqual([
+      { key: 'today', label: 'Today', runs: [broken] },
+      { key: 'earlier', label: 'Earlier', runs: [missing, invalid], collapsed: true },
+    ]);
+    expect(groupRunsByWorkflow(rows)).toEqual([
+      { key: 'Corrupt run records', label: 'Corrupt run records', latestState: 'corrupt', runs: rows },
+    ]);
+    expect(cleanupRunIds(rows, 'filtered', rows)).toEqual(['bad', 'missing', 'invalid']);
+    expect(cleanupRunIds(rows, 'unsaved', [])).toEqual([]);
   });
 });
 

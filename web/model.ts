@@ -17,7 +17,7 @@ export type FitsResult = { kind: 'box' | 'value' | 'after' | 'output'; expected?
 export const INPUT_TYPE_PRESETS = ['text', 'number', 'bool', 'secret', 'file', 'list of text', 'list of number', 'list of object', 'object', 'any'] as const;
 export type Description = { name?: string; doc?: string; trigger?: boolean; inputs?: Record<string, Port>; outputs?: Record<string, Port>; workflow?: Workflow; version?: string };
 export type Source = { run: string; step: string; inputs: Record<string, string[]> };
-export type Run = { id?: string; node: string; step?: string; unsaved?: boolean; trigger?: string; source?: Source; created?: string; started?: string; finished?: string; state: string; inputs: Values; outputs: Values; steps?: Record<string, Run>; workflow?: Workflow; error?: string };
+export type Run = { id?: string; node: string; step?: string; unsaved?: boolean; trigger?: string; source?: Source; created?: string; started?: string; finished?: string; state: string; inputs: Values | null; outputs: Values | null; steps?: Record<string, Run>; workflow?: Workflow; error?: string };
 export type RunGroup = { key: string; label: string; runs: Run[]; collapsed?: boolean; latestState?: string };
 export type TriggerRow = { name: string; workflow?: Workflow; state: string; current?: Run; waiting: number; last?: Run; last_failure?: Run; error?: string };
 export type Problem = { step: string; input: string; message: string };
@@ -205,14 +205,10 @@ export function tableColumns(value: any): string[] | null {
 }
 
 const isActiveRun = (run: Run) => run.state === 'running' || run.state === 'waiting';
-const isFailedRun = (run: Run) => run.state === 'failed' || run.state === 'interrupted';
+export const isCorruptRun = (run: Run): boolean => run.state === 'corrupt';
+export const isFailedRun = (run: Run) => run.state === 'failed' || run.state === 'interrupted' || isCorruptRun(run);
 export const isTerminalRun = (run: Run): boolean => run.state === 'done' || isFailedRun(run);
 export const isPendingTriggerRun = (run: Run): boolean => !!run.trigger && run.state === 'waiting' && !run.started;
-export function isMissingRunError(message?: string, id?: string): boolean {
-  return id !== undefined
-    ? (message || '').includes('run ' + JSON.stringify(id) + ' not found')
-    : /^run "[^"]*" not found\b/.test(message || '');
-}
 
 export function filterRuns(runs: Run[], node: string, state: string, trigger = ''): Run[] {
   return runs.filter(run => (!node || run.node === node) && (!trigger || run.trigger === trigger)
@@ -255,7 +251,7 @@ export function groupRunsByWorkflow(runs: Run[]): RunGroup[] {
   // The backend returns newest first, so first appearance determines group order and latest state.
   const groups = new Map<string, RunGroup>();
   for (const run of runs) {
-    const key = run.node || 'Unsaved workflow';
+    const key = isCorruptRun(run) ? 'Corrupt run records' : run.node || 'Unsaved workflow';
     if (!groups.has(key)) groups.set(key, { key, label: key, runs: [], latestState: run.state });
     groups.get(key)!.runs.push(run);
   }
@@ -399,20 +395,28 @@ export function firstMissingRequiredInput(inputs: Record<string, Port> | undefin
   return (order ?? Object.keys(inputs)).find(key => Object.hasOwn(inputs, key) && !isOptionalOrDefaulted(inputs[key]) && values?.[key] === undefined);
 }
 
-export function runMessages(message: string, inputs: string[]): { input?: string; message: string }[] {
-  return message.split('\n').filter(Boolean).map(message => ({
-    message,
-    input: message.trimStart().startsWith('step "') ? undefined : inputs.find(name => {
-      const quoted = JSON.stringify(name);
-      return message.includes('input ' + quoted + ':') || message.includes('input ' + quoted.slice(0, -1) + '.');
-    }),
-  }));
+type RunError = string | { message: string; problems?: Problem[] };
+
+function problemInput({ step, input }: Problem, inputs: string[]) {
+  if (!step && input) return inputs.find(name => input === name || input.startsWith(name + '.'));
 }
 
-export function isPartInputError(message: string, needed: string[]): boolean {
-  if (!needed.length) return false;
-  const lines = runMessages(message, needed);
-  return lines.length > 0 && lines.every(line => !!line.input);
+export function runMessages(error: RunError, inputs: string[]): { input?: string; message: string }[] {
+  if (typeof error !== 'string' && Array.isArray(error.problems) && error.problems.length) {
+    return error.problems.map(problem => {
+      const step = problem.step && 'step ' + JSON.stringify(problem.step);
+      const input = problem.input && 'input ' + JSON.stringify(problem.input);
+      const where = [step, input].filter(Boolean).join(', ');
+      return { input: problemInput(problem, inputs), message: where ? where + ': ' + problem.message : problem.message };
+    });
+  }
+  const message = typeof error === 'string' ? error : error.message;
+  return message ? [{ message }] : [];
+}
+
+export function isPartInputError(error: RunError, needed: string[]): boolean {
+  return needed.length > 0 && typeof error !== 'string' && Array.isArray(error.problems) && error.problems.length > 0
+    && error.problems.every(problem => problemInput(problem, needed) !== undefined);
 }
 
 export const formatPartError = (message: string): string =>

@@ -24,7 +24,7 @@ func (p *Project) Save(name, basedOn string, value json.RawMessage) (Node, error
 			return Node{}, existing.problem
 		}
 		if existing.Workflow == nil || existing.Version == "" || basedOn == "" {
-			return Node{}, fmt.Errorf("node %q already exists; choose another name", name)
+			return Node{}, kindError{"exists", fmt.Errorf("node %q already exists; choose another name", name)}
 		}
 	} else if !portName(name) || strings.ContainsFunc(name, unicode.IsSpace) {
 		return Node{}, fmt.Errorf("choose a workflow name without dots, equals signs, whitespace or path separators")
@@ -57,9 +57,9 @@ func (p *Project) Save(name, basedOn string, value json.RawMessage) (Node, error
 	}
 	if current != basedOn {
 		if basedOn == "" {
-			return Node{}, fmt.Errorf("node %q already exists; choose another name", name)
+			return Node{}, kindError{"exists", fmt.Errorf("node %q already exists; choose another name", name)}
 		}
-		return Node{}, fmt.Errorf("workflow %q changed on disk; open it again before saving", name)
+		return Node{}, kindError{"conflict", fmt.Errorf("workflow %q changed on disk; open it again before saving", name)}
 	}
 	if err := writeFile(path, data, 0644, false); err != nil {
 		return Node{}, err

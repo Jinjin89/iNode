@@ -206,7 +206,7 @@ func TestShowRunMismatchedID(t *testing.T) {
 	if run, err := p.ShowRun("old"); run != nil || err == nil || err.Error() != want {
 		t.Fatalf("show mismatched run: %+v, %v", run, err)
 	}
-	if runs, err := p.Runs(); len(runs) != 0 || err == nil || err.Error() != want {
+	if runs, err := p.Runs(); err != nil || len(runs) != 1 || runs[0].ID != "old" || runs[0].State != "corrupt" || runs[0].Error != want {
 		t.Fatalf("list mismatched run: %+v, %v", runs, err)
 	}
 }
@@ -229,8 +229,288 @@ func TestShowRunMissing(t *testing.T) {
 	if err := os.WriteFile(p.runFile("broken"), []byte("{"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.Runs(); err == nil || errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("broken record was treated as missing: %v", err)
+	if runs, err := p.Runs(); err != nil || len(runs) != 2 || runs[0].ID != "broken" || runs[0].State != "corrupt" || runs[0].Created.IsZero() {
+		t.Fatalf("broken record was treated as missing: %+v, %v", runs, err)
+	}
+}
+
+func TestCorruptRunStartup(t *testing.T) {
+	files := map[string]string{
+		".inode/runs/broken.json":   "{",
+		".inode/runs/wrong.json":    `{"id":"good","state":"done"}`,
+		".inode/runs/null.json":     `{"id":"null","state":"running","steps":{"x":null}}`,
+		".inode/runs/deep.json":     `{"id":"deep","state":"running","steps":{"x":{"state":"waiting","steps":{"y":null}}}}`,
+		".inode/runs/empty.json":    `{"id":"empty"}`,
+		".inode/runs/unknown.json":  `{"id":"unknown","state":"invented"}`,
+		".inode/runs/child.json":    `{"id":"child","state":"done","steps":{"x":{"state":"bogus"}}}`,
+		".inode/runs/finished.json": `{"id":"finished","state":"waiting","trigger":"clock","finished":"2026-01-01T00:00:00Z"}`,
+		".inode/runs/badchild.json": `{"id":"badchild","state":"done","steps":{"x":{"state":"running","finished":"2026-01-01T00:00:00Z"}}}`,
+		".inode/runs/good.json":     `{"id":"good","state":"running","node":"work"}`,
+	}
+	p := fileProject(t, files)
+	writeFiles(t, p.dir, map[string]string{".inode/runs/.json": "{}"})
+	if err := syscall.Mkfifo(p.runFile("fifo"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("fifo.json", p.runFile("alias")); err != nil {
+		t.Fatal(err)
+	}
+	client := runningBackend(t, p.dir)
+	var runs []Record
+	if err := json.Unmarshal(request(t, client, "runs")[0], &runs); err != nil || len(runs) != len(files)+2 {
+		t.Fatalf("startup: %+v, %v", runs, err)
+	}
+	if got := string(request(t, client, "trigger list")[0]); got != "[]" {
+		t.Fatalf("invalid waiting event was queued: %s", got)
+	}
+	var damaged []string
+	for _, run := range runs {
+		if run.ID == "good" {
+			if run.State != "interrupted" {
+				t.Fatalf("stale run: %+v", run)
+			}
+			continue
+		}
+		_, err := p.ShowRun(run.ID)
+		if err == nil || run.State != "corrupt" || run.Error != err.Error() || run.Node != "" || run.Created.IsZero() {
+			t.Fatalf("corrupt run: %+v, %v", run, err)
+		}
+		if run.ID == "deep" && !strings.Contains(run.Error, "x.y") {
+			t.Fatal(run.Error)
+		}
+		err = client.Call(t.Context(), "runs show", []any{run.ID}, func(json.RawMessage) error { return nil })
+		var call *CallError
+		if !errors.As(err, &call) || call.Kind != "corrupt" {
+			t.Fatalf("show %q: %#v", run.ID, err)
+		}
+		damaged = append(damaged, run.ID)
+	}
+	request(t, client, "runs remove", damaged)
+	if remaining, err := p.Runs(); err != nil || len(remaining) != 1 || remaining[0].ID != "good" {
+		t.Fatalf("remaining records: %+v, %v", remaining, err)
+	}
+	if err := json.Unmarshal(request(t, client, "runs")[0], &runs); err != nil || len(runs) != 1 || runs[0].ID != "good" {
+		t.Fatalf("remaining summaries: %+v, %v", runs, err)
+	}
+}
+
+func TestRunMissingEvictsSummary(t *testing.T) {
+	p := project(t, nil)
+	lookups := []struct {
+		op   string
+		args []any
+	}{
+		{"runs show", []any{"show"}}, {"runs follow", []any{"follow"}},
+		{"runs again", []any{"again"}}, {"runs stop", []any{"stop"}},
+		{"runs from", []any{"from", "a", false}}, {"runs remove", []any{[]string{"keep", "remove"}}},
+	}
+	for _, id := range []string{"show", "follow", "again", "stop", "from", "remove", "keep"} {
+		if err := p.save(&Record{ID: id, State: "done"}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	client := runningBackend(t, p.dir)
+	list := func() []Record {
+		t.Helper()
+		var runs []Record
+		if err := json.Unmarshal(request(t, client, "runs")[0], &runs); err != nil {
+			t.Fatal(err)
+		}
+		return runs
+	}
+	if len(list()) != len(lookups)+1 {
+		t.Fatal("missing startup summaries")
+	}
+	for i, lookup := range lookups {
+		id := strings.TrimPrefix(lookup.op, "runs ")
+		if err := os.Remove(p.runFile(id)); err != nil {
+			t.Fatal(err)
+		}
+		err := client.Call(t.Context(), lookup.op, lookup.args, func(json.RawMessage) error { return nil })
+		var call *CallError
+		if !errors.As(err, &call) || call.Kind != "not_found" {
+			t.Fatalf("%s: %#v", lookup.op, err)
+		}
+		if runs := list(); len(runs) != len(lookups)-i || slices.ContainsFunc(runs, func(r Record) bool { return r.ID == id }) {
+			t.Fatalf("%s left stale summaries: %+v", lookup.op, runs)
+		}
+	}
+	request(t, client, "runs remove", []string{"keep"})
+	if runs := list(); len(runs) != 0 {
+		t.Fatalf("remaining runs: %+v", runs)
+	}
+}
+
+func TestRunInitialSaveFailure(t *testing.T) {
+	p := fileProject(t, map[string]string{".inode/runs": "blocked"})
+	b := &backend{active: map[string]*activeRun{}, runs: map[string]Record{}}
+	p.mu, p.publish = &b.mu, b.publish
+	e, err := p.begin(newRun(Definition{Name: "text.upper"}, Values{"text": "hi"}, ""))
+	if err == nil || e == nil || len(b.runs) != 0 || len(b.active) != 0 {
+		t.Fatalf("failed first save: %v, %+v, %+v", err, b.runs, b.active)
+	}
+}
+
+func TestStopPendingSaveFailure(t *testing.T) {
+	for _, afterRename := range []bool{false, true} {
+		p := project(t, nil)
+		b := &backend{active: map[string]*activeRun{}, runs: map[string]Record{}}
+		b.triggers = &triggerService{backend: b}
+		waiting := &Record{ID: "event", State: "waiting", Trigger: "clock"}
+		if err := p.save(waiting, true); err != nil {
+			t.Fatal(err)
+		}
+		b.publish(waiting)
+		changed := b.active[waiting.ID].changed
+		record, err := p.ShowRun(waiting.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		failure := errors.New("sync failed")
+		path := p.runFile(waiting.ID)
+		err = b.stopPending(record, func(r *Record, durable bool) error {
+			if !durable || r.State != "interrupted" || !waiting.pending() {
+				t.Fatalf("stop mutated live event before durable save: %+v, %+v", r, waiting)
+			}
+			if afterRename {
+				if err := p.save(r, false); err != nil {
+					t.Fatal(err)
+				}
+				// Make a follow-up read unavailable until Stop has returned.
+				if err := os.Rename(path, path+".hidden"); err != nil {
+					t.Fatal(err)
+				}
+				return dirSyncError{failure}
+			}
+			return failure
+		})
+		if !errors.Is(err, failure) {
+			t.Fatalf("lost durability error: %v", err)
+		}
+		if afterRename {
+			if next, changed := b.triggers.nextEvent(waiting.Trigger); next != nil || changed != nil {
+				t.Fatalf("cancelled event still dispatchable: %+v", next)
+			}
+			if err := os.Rename(path+".hidden", path); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.stopRun(p, waiting.ID); err != nil {
+				t.Fatalf("retry while off: %v", err)
+			}
+		}
+		stored, err := p.ShowRun(waiting.ID)
+		if err != nil || b.runs[waiting.ID].State != stored.State || stored.pending() == afterRename {
+			t.Fatalf("after rename %v: %+v, %+v, %v", afterRename, stored, b.runs, err)
+		}
+		if afterRename {
+			if stored.State != "interrupted" || b.active[waiting.ID] != nil {
+				t.Fatalf("stop not reconciled: %+v", stored)
+			}
+			select {
+			case <-changed:
+			default:
+				t.Fatal("follower missed persisted stop")
+			}
+		} else {
+			if active := b.active[waiting.ID]; active == nil || active.changed != changed || !active.record.pending() {
+				t.Fatal("failed stop hid pending event")
+			}
+			if err := b.clearTrigger(p, waiting.Trigger); err != nil || len(b.runs) != 0 {
+				t.Fatalf("clear after failed stop: %v, %+v", err, b.runs)
+			}
+		}
+	}
+}
+
+func TestRunSummaries(t *testing.T) {
+	p := fileProject(t, map[string]string{"triggers/clock.flow": "steps: {}"})
+	r := Record{ID: "past", State: "done", Trigger: "clock", Node: "flow", Step: "s", Unsaved: true,
+		Inputs: Values{"x": "large input"}, Outputs: Values{"y": "large output"},
+		Steps: map[string]*Record{"s": {State: "done"}}, Workflow: &Workflow{Doc: "large definition"},
+		Source: &RunSource{Run: "previous", Step: "s", Inputs: map[string][]string{"x": {"s", "out"}}}}
+	if err := p.save(&r, false); err != nil {
+		t.Fatal(err)
+	}
+	summary := runSummary(&r)
+	summary.Source.Inputs["x"][0] = "edited"
+	if r.Source.Inputs["x"][0] != "s" {
+		t.Fatal("source aliases the original record")
+	}
+	client := runningBackend(t, p.dir)
+	check := func(row Record) {
+		t.Helper()
+		if row.ID != r.ID || row.Node != r.Node || row.Step != r.Step || !row.Unsaved || row.Source == nil || row.Source.Run != "previous" ||
+			row.Inputs != nil || row.Outputs != nil || row.Workflow != nil || row.Steps != nil {
+			t.Fatalf("summary: %+v", row)
+		}
+	}
+	var runs []Record
+	if err := json.Unmarshal(request(t, client, "runs")[0], &runs); err != nil || len(runs) != 1 {
+		t.Fatalf("runs: %+v, %v", runs, err)
+	}
+	check(runs[0])
+	var full Record
+	if err := json.Unmarshal(request(t, client, "runs show", r.ID)[0], &full); err != nil || full.Inputs["x"] != "large input" ||
+		full.Outputs["y"] != "large output" || full.Workflow == nil || full.Steps["s"] == nil {
+		t.Fatalf("show: %+v, %v", full, err)
+	}
+	// Listing uses the startup snapshot even if a file changes externally.
+	writeFiles(t, p.dir, map[string]string{".inode/runs/past.json": "{"})
+	var triggers []Trigger
+	if err := json.Unmarshal(request(t, client, "trigger list")[0], &triggers); err != nil || len(triggers) != 1 || triggers[0].Last == nil {
+		t.Fatalf("trigger list: %+v, %v", triggers, err)
+	}
+	check(*triggers[0].Last)
+	request(t, client, "runs remove", []string{r.ID})
+	if got := string(request(t, client, "runs")[0]); got != "[]" {
+		t.Fatalf("removed summary: %s", got)
+	}
+}
+
+func TestCallError(t *testing.T) {
+	p := fileProject(t, map[string]string{"sample.flow": "steps: {s: {use: text.upper, in: {text: hi}}}"})
+	client := runningBackend(t, p.dir)
+	check := func(kind, op string, args ...any) *CallError {
+		t.Helper()
+		err := client.Call(t.Context(), op, args, func(json.RawMessage) error { return nil })
+		var call *CallError
+		if !errors.As(err, &call) || call.Kind != kind || call.Message == "" || call.Error() != call.Message {
+			t.Fatalf("%s: expected kind %q, got %#v", op, kind, err)
+		}
+		return call
+	}
+	for _, name := range []string{"runs show", "runs follow", "runs stop", "runs again"} {
+		check("not_found", name, "gone")
+	}
+	check("not_found", "runs remove", []string{"gone"})
+	check("not_found", "runs from", "gone", "s", false)
+	check("conflict", "save", "sample", "stale", Workflow{})
+	check("conflict", "run", "sample", Values{}, "", "stale")
+	check("conflict", "run part", "sample", "s", Values{}, "", "stale")
+	check("exists", "save", "sample", "", Workflow{})
+	if err := os.Remove(filepath.Join(p.dir, "sample.flow")); err != nil {
+		t.Fatal(err)
+	}
+	check("conflict", "run part", "sample.flow", "s", Values{}, "", p.nodes["sample"].Version)
+	check("conflict", "run", "sample", Values{}, "", p.nodes["sample"].Version)
+	request(t, client, "secret create", "key", "first")
+	check("exists", "secret create", "key", "second")
+	if got := check("", "run", "text.upper", Values{}, "", ""); len(got.Problems) == 0 || got.Problems[0].Input != "text" {
+		t.Fatalf("missing problems: %+v", got)
+	}
+	if got := check("", "trigger on", "missing"); len(got.Problems) != 0 {
+		t.Fatalf("unrelated missing file: %+v", got)
+	}
+	ref := Values{"$file": "sha256:" + strings.Repeat("0", 64), "name": "lost.bin", "size": 5}
+	got := check("", "run", "file.save", Values{"file": ref, "path": "copy"}, "", "")
+	if len(got.Problems) == 0 || !strings.Contains(got.Message, `stored file "lost.bin" is missing`) || strings.Contains(got.Message, p.dir) {
+		t.Fatalf("missing blob: %+v", got)
+	}
+	issue := Problem{Input: "item", Message: "required"}
+	for _, err := range []error{issue, Problems{issue}} {
+		if got := errorReply(fmt.Errorf("wrapped: %w", err)); !slices.Equal(got.Problems, []Problem{issue}) {
+			t.Fatalf("wrapped issue: %+v", got)
+		}
 	}
 }
 
@@ -247,13 +527,16 @@ func TestRemoveRuns(t *testing.T) {
 		}
 	}
 	writeFiles(t, p.dir, map[string]string{
-		".inode/runs/wrong.json":  `{"id":"different","state":"done"}`,
-		".inode/runs/broken.json": "{",
+		".inode/runs/wrong.json":       `{"id":"different","state":"done"}`,
+		".inode/runs/broken.json":      "{",
+		".inode/runs/active.json":      "{",
+		".inode/runs/null.json":        `{"id":"null","steps":{"x":null}}`,
+		".inode/runs/folder.json/keep": "keep",
 	})
 	if err := b.removeRuns(p, nil); err == nil {
 		t.Fatal("accepted an empty batch")
 	}
-	for _, id := range []string{"", "../done", "sub/file", "gone", "active", "running", "waiting", "wrong", "broken"} {
+	for _, id := range []string{"", "../done", "sub/file", "gone", "active", "running", "waiting", "folder"} {
 		if err := b.removeRuns(p, []string{"done", id}); err == nil {
 			t.Fatalf("accepted %q", id)
 		}
@@ -261,10 +544,11 @@ func TestRemoveRuns(t *testing.T) {
 			t.Fatalf("removed first run before checking %q: %v", id, err)
 		}
 	}
-	if err := b.removeRuns(p, []string{"done", "failed", "done", "interrupted"}); err != nil {
+	ids := []string{"done", "failed", "done", "interrupted", "wrong", "broken", "null"}
+	if err := b.removeRuns(p, ids); err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []string{"done", "failed", "interrupted"} {
+	for _, id := range ids {
 		if _, err := p.ShowRun(id); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("%s survived removal: %v", id, err)
 		}
@@ -801,8 +1085,9 @@ func TestBackendStartupDefersTriggers(t *testing.T) {
 	}
 	writeFiles(t, p.dir, map[string]string{"in/one": "new"})
 	row := waitTrigger(t, client, "folder.new_file-1", func(row Trigger) bool { return row.Last != nil })
-	if row.State != "on" || row.Error != "" || row.Last.State != "done" || row.Last.Outputs["text"] != "one" {
-		t.Fatalf("persisted trigger did not start after initialization: %+v", row)
+	last, err := p.ShowRun(row.Last.ID)
+	if err != nil || row.State != "on" || row.Error != "" || row.Last.State != "done" || last.Outputs["text"] != "one" {
+		t.Fatalf("persisted trigger did not start after initialization: %+v, %+v, %v", row, last, err)
 	}
 	time.Sleep(3 * folderInterval)
 	request(t, client, "trigger off", "folder.new_file-1")

@@ -413,6 +413,48 @@ func TestFitsStandaloneSelf(t *testing.T) {
 	}
 }
 
+func TestFitsNodeDefaultCycles(t *testing.T) {
+	node := func(defaultName string) string {
+		return "doc: Apply a function\ninputs: {fn: {type: node() gives text, default: " + defaultName + "}}\noutputs: {text: text}\nrun: cat"
+	}
+	p := fileProject(t, map[string]string{
+		"nodes/.node": node(`""`),
+		".flow": `inputs: {fn: {type: node() gives text, default: ""}}
+outputs: {text: ok}`,
+		"nodes/self.node":  node("self"),
+		"nodes/one.node":   node("two"),
+		"nodes/two.node":   node("one"),
+		"nodes/mixed.node": node("flow"),
+		"flow.flow":        "inputs: {fn: {type: node() gives text, default: mixed}}\noutputs: {text: ok}",
+		"nodes/safe.node":  node("plain"),
+		"plain.flow":       "outputs: {text: ok}",
+		"caller.flow":      "steps: {s: {use: safe, in: {fn: {use: safe}}}}",
+	})
+	if _, exists := p.nodes[""]; exists {
+		t.Fatal("registered an empty file stem")
+	}
+	for _, name := range []string{"self", "one", "two", "mixed", "flow"} {
+		report := p.Check(Definition{Name: name})
+		if !strings.Contains(Problems(report.Problems).Error(), "calls itself") {
+			t.Fatalf("cycle for %s: %v", name, report.Problems)
+		}
+	}
+	if report := p.Check(Definition{Name: "caller"}); len(report.Problems) != 0 {
+		t.Fatalf("explicit nested call: %v", report.Problems)
+	}
+	result, err := p.Fits(Definition{Name: "safe"}, []string{"fn"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidateAt(t, result, "plain", "ready")
+	for _, c := range result.Candidates {
+		switch c.Name {
+		case "self", "one", "two", "mixed", "flow":
+			t.Fatalf("offered cyclic candidate %s", c.Name)
+		}
+	}
+}
+
 func TestFitsNestedDefaultCycles(t *testing.T) {
 	p := project(t, map[string]string{
 		"a": `inputs: {fn: {type: "node(node() gives text) gives text", default: {use: wrap}}}

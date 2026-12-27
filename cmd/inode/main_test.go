@@ -264,6 +264,9 @@ func TestCLIRunFiltersAndRemove(t *testing.T) {
 	if err := os.MkdirAll(".inode/runs", 0700); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(".inode/runs/broken.json", []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	for _, record := range []inode.Record{
 		{ID: "a", Node: "daily", Trigger: "morning", State: "done"},
 		{ID: "b", Node: "daily", Trigger: "morning", State: "failed"},
@@ -290,6 +293,9 @@ func TestCLIRunFiltersAndRemove(t *testing.T) {
 	if got := runs("--node", "daily", "--trigger", "morning", "--state", "done"); got != "a\tdaily\tdone\tmorning\n" {
 		t.Fatalf("filtered runs: %q", got)
 	}
+	if got := runs("--state=corrupt"); got != "broken\t(corrupt)\tcorrupt\t\n" {
+		t.Fatalf("corrupt run: %q", got)
+	}
 	if got := runs("--node=--daily", "--trigger="+trigger, "--state=done"); got != "e\t--daily · "+inode.SanitizeTerminal("a\tb")+"\tdone\t"+inode.SanitizeTerminal(trigger)+"\n" {
 		t.Fatalf("filtered and sanitized runs: %q", got)
 	}
@@ -298,7 +304,7 @@ func TestCLIRunFiltersAndRemove(t *testing.T) {
 			t.Fatalf("accepted %v", args)
 		}
 	}
-	runs("remove", "a", "b", "e")
+	runs("remove", "a", "b", "e", "broken")
 	if got := runs(); strings.Count(got, "\n") != 2 || !strings.HasPrefix(got, "c\t") || !strings.Contains(got, "\nd\t") {
 		t.Fatalf("remaining runs: %q", got)
 	}
@@ -491,11 +497,14 @@ func TestRunFromPreviewSourceRemoved(t *testing.T) {
 		case "runs from":
 			fmt.Fprintf(w, `{"value":{"source":{"run":%q,"step":"b"},"inputs":{"copy1":"HI"}}}`, args[1])
 		case "runs show":
-			message := `run "gone" not found: file does not exist`
-			if args[1] == "denied" {
-				message = "open /not found/denied.json: permission denied"
+			reply := inode.CallError{Message: `run "other" not found: file does not exist`}
+			switch args[1] {
+			case "gone":
+				reply.Message, reply.Kind = "source has disappeared", "not_found"
+			case "denied":
+				reply.Message = "open /not found/denied.json: permission denied"
 			}
-			json.NewEncoder(w).Encode(map[string]string{"error": message})
+			json.NewEncoder(w).Encode(reply)
 		default:
 			t.Errorf("unexpected operation: %v", args)
 		}

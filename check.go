@@ -79,9 +79,6 @@ func (c checker) prepare(use Definition, inputs Values) (*Step, binding, CheckRe
 		name = "(inline)"
 	}
 	c.root, c.scope = name, name
-	if c.active == nil {
-		c.active = map[string]bool{}
-	}
 	c.report = CheckReport{
 		Problems: []Problem{}, Unchecked: []Problem{}, References: []Reference{}, Nodes: map[string]Node{},
 	}
@@ -130,8 +127,13 @@ func (c *checker) compile(step *Step, location string, tree Values, path valuePa
 		node = Node{Name: "(inline)", Doc: flow.Doc, Inputs: flow.Inputs, Workflow: flow}
 	}
 	problem := node.problem
-	if node.Workflow != nil && name != "" && problem == nil && c.active[name] {
-		problem = fmt.Errorf("workflow %q calls itself; remove this workflow dependency", name)
+	named := step.Use.Workflow == nil
+	if named && problem == nil && c.active[name] {
+		if node.Workflow != nil {
+			problem = fmt.Errorf("workflow %q calls itself; remove this workflow dependency", name)
+		} else {
+			problem = fmt.Errorf("node %q calls itself in its defaults; remove this default dependency", name)
+		}
 	}
 	for output, port := range node.Outputs {
 		if port.Optional {
@@ -140,8 +142,11 @@ func (c *checker) compile(step *Step, location string, tree Values, path valuePa
 	}
 	p := &plan{Node: node, deps: map[string]map[string]bool{}}
 	p.Inputs = Ports{}
-	guardDefaults := node.Workflow != nil && step.Use.Workflow == nil && name != "" && problem == nil
+	guardDefaults := named && problem == nil
 	if guardDefaults {
+		if c.active == nil {
+			c.active = map[string]bool{}
+		}
 		c.active[name] = true
 	}
 	for input, port := range node.Inputs {
@@ -296,7 +301,7 @@ func (c *checker) compile(step *Step, location string, tree Values, path valuePa
 		}
 	}
 	if node.Workflow != nil {
-		if step.Use.Workflow == nil && name != "" {
+		if named {
 			c.active[name] = true
 			defer delete(c.active, name)
 		}

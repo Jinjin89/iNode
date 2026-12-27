@@ -77,6 +77,36 @@ const button = (tree, label) => find(tree, el => el.type === 'button' && renderT
 const labelled = (tree, label) => find(tree, el => el.props?.['aria-label'] === label);
 const row = (tree, id) => find(tree, el => el.props?.className?.split(' ').includes('run-row') && el.key === id);
 
+it.each(['Remove run bad', 'Current filter (1)'])('shows corrupt records without navigation or retry and allows %s', async action => {
+  const render = mount({}, [{ id: 'bad', node: '', state: 'corrupt', error: 'Invalid run data' }]);
+  const tree = render(), html = renderToStaticMarkup(tree);
+  expect(html).toContain('class="state corrupt">corrupt');
+  expect(html).toContain('Corrupt run record · bad');
+  expect(html).toContain('class="run-error-line" title="Invalid run data">Invalid run data');
+  expect(row(tree, 'bad').onClick).toBeUndefined();
+  expect(labelled(tree, 'Run again')).toBeUndefined();
+  expect(labelled(tree, 'Filter by workflow')).toBeUndefined();
+  expect(button(tree, 'All 1')['aria-pressed']).toBe(true);
+  button(tree, 'Failed 1').onClick();
+  expect(find(render(), el => el.key === 'date:earlier')).toBeDefined();
+  button(render(), 'Workflow').onClick();
+  expect(renderToStaticMarkup(render())).toContain('Corrupt run records');
+  if (action.startsWith('Remove')) labelled(render(), action).onClick();
+  else {
+    button(render(), 'Clean up…').onClick();
+    button(render(), action).onClick();
+  }
+  await ask.mock.lastCall[3]();
+  expect(call).toHaveBeenCalledExactlyOnceWith('runs remove', ['bad']);
+  expect(row(render(), 'bad')).toBeUndefined();
+});
+
+it('does not link to a corrupt source from a derived run', () => {
+  const render = mount({}, [fixture[4], { id: 'previous', state: 'corrupt', node: '', error: 'Malformed' }]);
+  expect(renderToStaticMarkup(render())).toContain('From fetch (corrupt)');
+  expect(button(render(), 'From fetch')).toBeUndefined();
+});
+
 it('groups active runs first, folds earlier runs and keeps partial steps out of workflow filter options', () => {
   const render = mount(), tree = render(), html = renderToStaticMarkup(tree);
   expect(html).toMatch(/Active<\/span>.*Earlier<\/span>/);

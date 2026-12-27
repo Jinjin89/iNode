@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"os/exec"
@@ -27,6 +28,89 @@ accesses: [Reads and writes its own greeting file.]
 setup: [python3, "setup count.py"]
 `, "setup count.py": "from pathlib import Path\nwith open('setup_count', 'a') as f: f.write('x')\nPath('nodes/greeting.txt').write_text('hi')\n"})
 	return dir
+}
+
+func TestPluginNestedDestinationIdentity(t *testing.T) {
+	local := t.TempDir()
+	writeFiles(t, local, map[string]string{"sub/mounted/marker": "must not be copied"})
+	mounted, err := os.Stat(filepath.Join(local, "sub", "mounted"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := os.Stat(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := os.DirFS(local).(fs.ReadLinkFS)
+	for _, src := range []pluginSourceFS{{source, mounted, other}, {source, other, mounted}} {
+		stage := t.TempDir()
+		if err := os.CopyFS(stage, src); err != errRecursivePlugin {
+			t.Fatalf("accepted nested destination: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(stage, "sub", "mounted", "marker")); !os.IsNotExist(err) {
+			t.Fatalf("descended into destination: %v", err)
+		}
+	}
+}
+
+func TestPluginAncestorIdentity(t *testing.T) {
+	p := fileProject(t, nil)
+	for _, dir := range []string{filepath.Dir(p.dir), p.dir, filepath.Join(p.dir, ".inode"), p.pluginDir("")} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		alias := filepath.Join(t.TempDir(), "alias")
+		if err := os.Symlink(dir, alias); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(alias)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := checkPluginAncestors(info, p.pluginDir("")); err != errRecursivePlugin {
+			t.Fatalf("accepted alias of %q: %v", dir, err)
+		}
+	}
+}
+
+func TestPluginRejectsRecursiveSources(t *testing.T) {
+	p := fileProject(t, nil)
+	reject := func(source string) {
+		t.Helper()
+		for _, install := range []bool{false, true} {
+			var err error
+			if install {
+				err = p.Add(t.Context(), source, io.Discard)
+			} else {
+				_, err = p.InspectPlugin(t.Context(), source)
+			}
+			if err == nil || !strings.Contains(err.Error(), "plugin folder") {
+				t.Fatalf("source %q, install %v: %v", source, install, err)
+			}
+		}
+	}
+	for _, source := range []string{"", " \t ", ".", ".."} {
+		reject(source)
+	}
+	if _, err := os.Stat(p.pluginDir("")); !os.IsNotExist(err) {
+		t.Fatalf("staged a recursive source: %v", err)
+	}
+	if err := os.MkdirAll(p.pluginDir(""), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{p.dir, filepath.Dir(p.dir), filepath.Join(p.dir, ".inode"), p.pluginDir("")} {
+		link := filepath.Join(t.TempDir(), "alias")
+		if err := os.Symlink(path, link); err != nil {
+			t.Fatal(err)
+		}
+		reject(link)
+		if _, _, err := p.fetchPlugin(t.Context(), link); err == nil || !strings.Contains(err.Error(), "plugin folder") {
+			t.Fatalf("staging alias of %q: %v", path, err)
+		}
+	}
+	if entries, err := os.ReadDir(p.pluginDir("")); err != nil || len(entries) != 0 {
+		t.Fatalf("staging leftovers: %v, %v", entries, err)
+	}
 }
 
 func TestInspectPlugin(t *testing.T) {

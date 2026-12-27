@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { owner, useReply, useShortcuts } from './Canvas';
 import { call, op } from './client';
-import { cleanupRunIds, filterRuns, groupRunsByDate, groupRunsByWorkflow, isPendingTriggerRun, isTerminalRun, runCounts, shortRunTime } from './model';
+import { cleanupRunIds, filterRuns, groupRunsByDate, groupRunsByWorkflow, isCorruptRun, isFailedRun, isPendingTriggerRun, isTerminalRun, runCounts, shortRunTime } from './model';
 import { Duration } from './Value';
 
 const emptyFilters = { node: '', state: '', trigger: '' };
@@ -31,7 +31,7 @@ export function Runs({ showRun, fail, perform, pending = [], ask, filters, onFil
   const change = onFiltersChange || setLocalFilters;
   const filter = patch => change({ node, state, trigger, ...patch });
   const filtered = !!(node || state || trigger);
-  const knownRunIds = new Set(runs.map(run => run.id));
+  const runsById = new Map(runs.map(run => [run.id, run]));
   const baseRows = filterRuns(runs, node, '', trigger), counts = runCounts(baseRows);
   const rows = state ? filterRuns(baseRows, '', state) : baseRows;
   const groups = groupBy === 'date' ? groupRunsByDate(rows) : groupRunsByWorkflow(rows);
@@ -59,10 +59,23 @@ export function Runs({ showRun, fail, perform, pending = [], ask, filters, onFil
         refresh();
       }, 'runs remove'));
   };
+  const origin = run => {
+    if (isCorruptRun(run)) return null;
+    if (!run.source) return run.trigger ? '⚡ ' + run.trigger : 'Manual';
+    const { run: id, step } = run.source;
+    const source = runsById.get(id);
+    if (!source || isCorruptRun(source)) {
+      return <span className="removed-tag" title={(source ? 'Corrupt' : 'Removed') + ' source run ' + id}>From {step} ({source ? 'corrupt' : 'removed'})</span>;
+    }
+    return <button type="button" className="quiet" title={'Source run ' + id + ' / ' + step} onClick={event => {
+      event.stopPropagation(); openRun(id);
+    }}>From {step}</button>;
+  };
   const runRow = run => {
+    const corrupt = isCorruptRun(run);
     const timestamp = run.created || run.started;
     const fullTime = timestamp ? new Date(timestamp).toLocaleString() : '';
-    const name = run.node || 'Unsaved workflow', title = run.step ? name + ' · ' + run.step : name;
+    const name = corrupt ? 'Corrupt run record' : run.node || 'Unsaved workflow', title = run.step ? name + ' · ' + run.step : name;
     const busy = pending.includes('run:' + run.id);
     const active = run.state === 'running' || run.state === 'waiting';
     const act = operation => perform(async () => {
@@ -70,31 +83,27 @@ export function Runs({ showRun, fail, perform, pending = [], ask, filters, onFil
       for await (const id of call(operation, run.id)) if (request === openSeq.current) openRun(id);
       if (operation === op['runs stop']) refresh();
     }, 'run:' + run.id);
-    return <li key={run.id} className={'run-row' + (active ? ' is-active' : '')} aria-busy={busy} onClick={() => openRun(run.id)}>
+    return <li key={run.id} className={'run-row' + (active ? ' is-active' : '')} aria-busy={busy}
+      style={corrupt ? { cursor: 'default' } : undefined} onClick={corrupt ? undefined : () => openRun(run.id)}>
       <span className={'state ' + run.state}>{run.state}</span>
       <div className="run-title">
-        <button type="button" className="quiet"><strong>{title}</strong></button>
+        {corrupt ? <strong>{title} · {run.id}</strong> : <button type="button" className="quiet"><strong>{title}</strong></button>}
         {run.step && <span className="row-chip">To step</span>}
         {run.unsaved && <span className="row-chip">Unsaved</span>}
       </div>
-      <span className="run-origin">{run.source ? knownRunIds.has(run.source.run)
-        ? <button type="button" className="quiet" title={'Source run ' + run.source.run + ' / ' + run.source.step} onClick={event => {
-          event.stopPropagation(); openRun(run.source.run);
-        }}>From {run.source.step}</button>
-        : <span className="removed-tag" title={'Removed source run ' + run.source.run}>From {run.source.step} (removed)</span>
-        : run.trigger ? '⚡ ' + run.trigger : 'Manual'}</span>
+      <span className="run-origin">{origin(run)}</span>
       <Duration record={run} />
       <time title={fullTime + ' · ' + run.id}>{shortRunTime(timestamp)}</time>
       <div className="row-actions" onClick={event => event.stopPropagation()}>
         {active ?
           <button type="button" className="quiet" disabled={busy} onClick={() => act(op['runs stop'])}>{isPendingTriggerRun(run) ? 'Cancel waiting event' : 'Stop'}</button>
           : isTerminalRun(run) && <>
-            <button type="button" className="quiet" disabled={busy || removing} title="Run again" aria-label="Run again" onClick={() => act(op['runs again'])}>↻</button>
+            {!corrupt && <button type="button" className="quiet" disabled={busy || removing} title="Run again" aria-label="Run again" onClick={() => act(op['runs again'])}>↻</button>}
             <button type="button" className="quiet danger-text" disabled={busy || removing} title="Remove run" aria-label={'Remove run ' + run.id}
               onClick={() => remove([run.id], title + ' · ' + run.id)}>×</button>
           </>}
       </div>
-      {run.error && (run.state === 'failed' || run.state === 'interrupted') && <p className="run-error-line" title={run.error}>{run.error}</p>}
+      {run.error && isFailedRun(run) && <p className="run-error-line" title={run.error}>{run.error}</p>}
     </li>;
   };
 

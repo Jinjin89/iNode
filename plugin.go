@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -248,6 +249,93 @@ func (p *Project) removePluginFiles(name string) error {
 	return removePluginTree(store, name)
 }
 
+// The store may not exist yet. Its two components below the resolved
+// project root cannot be redirects, even during plugin inspection.
+func localPluginDir(dir, local string) (string, error) {
+	if err := checkPluginStorage(dir); err != nil {
+		return "", err
+	}
+	root, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", err
+	}
+	source, err := filepath.EvalSymlinks(local)
+	if err != nil {
+		return "", err
+	}
+	store := filepath.Join(root, ".inode", "plugins")
+	rel, err := filepath.Rel(source, store)
+	if err != nil {
+		return "", err
+	}
+	if filepath.IsLocal(rel) {
+		return "", errRecursivePlugin
+	}
+	info, err := os.Stat(source)
+	if err != nil {
+		return "", err
+	}
+	if err := checkPluginAncestors(info, store); err != nil {
+		return "", err
+	}
+	return source, nil
+}
+
+var errRecursivePlugin = errors.New("choose a plugin folder that does not contain the project or its plugin store")
+
+// A bind mount or case-insensitive filesystem can give one directory two names.
+func checkPluginAncestors(source os.FileInfo, path string) error {
+	for {
+		info, err := os.Stat(path)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if err == nil && os.SameFile(source, info) {
+			return errRecursivePlugin
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return nil
+		}
+		path = parent
+	}
+}
+
+// Expose Open and symlink operations to CopyFS. Directory reads then go
+// through Open too, including mounts nested below an otherwise safe source.
+type pluginSourceFS struct {
+	fs.ReadLinkFS
+	store, stage os.FileInfo
+}
+
+func (src pluginSourceFS) Open(name string) (fs.File, error) {
+	f, err := src.ReadLinkFS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err == nil && info.IsDir() && (os.SameFile(info, src.store) || os.SameFile(info, src.stage)) {
+		err = errRecursivePlugin
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func copyPluginDir(local, stage string) error {
+	storeInfo, err := os.Stat(filepath.Dir(stage))
+	if err != nil {
+		return err
+	}
+	stageInfo, err := os.Stat(stage)
+	if err != nil {
+		return err
+	}
+	return os.CopyFS(stage, pluginSourceFS{os.DirFS(local).(fs.ReadLinkFS), storeInfo, stageInfo})
+}
+
 func (p *Project) fetchPlugin(ctx context.Context, source string) (Plugin, string, error) {
 	store, err := openPluginStorage(p.dir, "plugins", true)
 	if err != nil {
@@ -270,7 +358,10 @@ func (p *Project) fetchPlugin(ctx context.Context, source string) (Plugin, strin
 			source = EscapeLocalSource(filepath.ToSlash(source), false)
 		}
 		if err == nil {
-			err = os.CopyFS(stage, os.DirFS(local))
+			local, err = localPluginDir(p.dir, local)
+		}
+		if err == nil {
+			err = copyPluginDir(local, stage)
 		}
 	} else {
 		url, ref, _ := strings.Cut(source, "#")

@@ -482,7 +482,7 @@ button.connect-pending { color: var(--accent-solid); background: var(--accent-so
 .row input { flex: 1; min-width: 0; }
 .state { padding: var(--space-1) var(--space-2); background: var(--surface-hover); border-radius: var(--radius-sm); font-size: var(--text-sm); }
 .state.done { color: var(--success); background: var(--success-soft); }
-.state.failed, .state.interrupted { color: var(--danger); background: var(--danger-soft); }
+.state.failed, .state.interrupted, .state.corrupt { color: var(--danger); background: var(--danger-soft); }
 .state.running { color: var(--warning); background: var(--warning-soft); }
 .state.waiting { color: var(--muted); background: var(--accent-soft); }
 .state.removed { color: var(--muted); background: var(--surface-hover); }

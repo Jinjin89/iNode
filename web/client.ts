@@ -1,3 +1,11 @@
+import type { Problem } from './model';
+
+export class CallError extends Error {
+  constructor(message: string, readonly kind?: string, readonly problems?: Problem[]) {
+    super(message);
+  }
+}
+
 const names: string[] = JSON.parse(document.getElementById('operations')!.textContent!);
 export const op: Record<string, string> = Object.fromEntries(names.map(name => [name, name]));
 const fragment = location.hash.slice(1);
@@ -28,7 +36,7 @@ export function call(operation: string, ...args: any[]): AsyncGenerator<any> {
         while ((end = pending.indexOf('\n')) >= 0) {
           const line = JSON.parse(pending.slice(0, end));
           pending = pending.slice(end + 1);
-          if ('error' in line) throw new Error(line.error);
+          if ('error' in line) throw new CallError(line.error, line.kind, line.problems);
           yield line.value;
         }
         if (done) break;

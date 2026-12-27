@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'r
 import { flushSync } from 'react-dom';
 import { Canvas, DiagnosticAction, Dialog, Field, hasUnwiredOutputs, owner, ownsPage, press, useReply, useShortcuts } from './Canvas';
 import { call, op } from './client';
-import { boundaryCards, parseBoundaryCard, content, draftTarget, emptyReport, firstMissingRequiredInput, formatPartError, handle, history, inputValues, isMissingRunError, isPartInputError, findShortcuts, keysText, problemTarget, runMessages, runTrail, runWorkflow, set, shortcut, tip, type, upstreamInputs, upstreamSteps, workflowDescription } from './model';
+import { boundaryCards, parseBoundaryCard, content, draftTarget, emptyReport, firstMissingRequiredInput, formatPartError, handle, history, inputValues, isCorruptRun, isPartInputError, findShortcuts, keysText, problemTarget, runMessages, runTrail, runWorkflow, set, shortcut, tip, type, upstreamInputs, upstreamSteps, workflowDescription } from './model';
 import { hasTriggerDraft, triggerDraft, When } from './When';
 import { Secrets } from './Secrets';
 import { Runs } from './Runs';
@@ -13,25 +13,45 @@ import { Icon } from './Icon';
 
 function Source({ source, showRun, fail, disabled, onMissing, removed }) {
   const [record, setRecord] = useState(null);
-  const [missing, setMissing] = useState('');
-  const failed = useCallback(message => {
-    if (source && isMissingRunError(message, source.run)) {
-      setMissing(source.run);
-      onMissing?.(source.run);
-    } else { setMissing(''); fail(message); }
+  const [failure, setFailure] = useState(null);
+  const failed = useCallback((message, error) => {
+    if (source && (error?.kind === 'not_found' || error?.kind === 'corrupt')) {
+      setFailure({ id: source.run, kind: error.kind, message });
+      if (error.kind === 'not_found') onMissing?.(source.run);
+    } else { setFailure(null); fail(message); }
   }, [source?.run, fail, onMissing]);
   useReply(source && op['runs show'], [source?.run], setRecord, failed);
-  const unavailable = removed || missing === source?.run;
-  return source && <div className="toolbar">Source run {unavailable ? <span className="removed-tag">{source.run} (removed)</span>
+  const unavailable = failure?.id === source?.run ? failure : null;
+  return source && <div className="toolbar">Source run {removed || unavailable
+    ? <span className="removed-tag" title={unavailable?.message}>{source.run} ({unavailable?.kind === 'corrupt' ? 'corrupt' : 'removed'})</span>
     : <button className="quiet" disabled={disabled} onClick={() => showRun(source.run)}>{source.run}</button>}
-    <span>Step {source.step}{!unavailable && record?.id === source.run && <> · finished {new Date(record.finished).toLocaleString()} ({Math.floor((Date.now() - new Date(record.finished)) / 1000)} seconds ago)</>}</span>
+    <span>Step {source.step}{!removed && !unavailable && record?.id === source.run && <> · finished {new Date(record.finished).toLocaleString()} ({Math.floor((Date.now() - new Date(record.finished)) / 1000)} seconds ago)</>}</span>
   </div>;
 }
 
 const empty = { inputs: {}, steps: {}, outputs: {} };
 const editor = ':is(.canvas-layout[data-editable], .box-editor)';
 const screens = ['Canvas', 'Runs', 'When', 'Plugins', 'Secrets'];
-const savedManualRun = (rows, name) => rows.find(row => row.node === name && !row.step && !row.trigger && !row.unsaved);
+const savedManualRun = (rows, name) => rows.find(row => !isCorruptRun(row) && row.node === name && !row.step && !row.trigger && !row.unsaved);
+
+async function loadPreviousInputs(name, stale) {
+  let rows;
+  try {
+    for await (const result of call(op.runs)) rows = result;
+  } catch (error) { if (stale()) return; throw error; }
+  if (stale()) return;
+  const match = savedManualRun(rows || [], name);
+  if (!match) return {};
+  try {
+    let previous;
+    for await (const run of call(op['runs show'], match.id)) previous = run.inputs;
+    if (!stale()) return previous || {};
+  } catch (error) {
+    if (stale()) return;
+    if (error?.kind === 'not_found') return {};
+    throw error;
+  }
+}
 
 function changeDraft(previous, id, entry) {
   const value = typeof entry === 'function' ? entry(previous[id]) : entry;
@@ -66,8 +86,9 @@ export function App() {
   const [opened, setOpened] = useState({ name: '', version: '', workflow: empty, key: 0 });
   const [record, setRecord] = useState(null);
   const [runId, setRunId] = useState('');
-  const [missingRunId, setMissingRunId] = useState('');
-  const runMissing = !!runId && runId === missingRunId && !record;
+  const [followFailure, setFollowFailure] = useState(null);
+  const runFailure = !record && followFailure?.id === runId ? followFailure : null;
+  const runMissing = runFailure?.kind === 'not_found';
   const [inspectedNode, setInspectedNode] = useState(null);
   const [standaloneNode, setStandaloneNode] = useState(null);
   const [standaloneInputs, setStandaloneInputs] = useState({});
@@ -221,7 +242,7 @@ export function App() {
     setRunInputs(current => Object.fromEntries(Object.entries(current).filter(([name]) => !removed.includes(name))));
   }, [opened.key, workflow.inputs]);
   const historyInputs = previous => {
-    const inputs = inputValues(latest.current.workflow, previous?.inputs || {});
+    const inputs = inputValues(latest.current.workflow, previous);
     for (const name of clearedInputsRef.current) delete inputs[name];
     return inputs;
   };
@@ -571,13 +592,20 @@ export function App() {
   const retireRun = useCallback(id => {
     setStepRun(previous => previous?.id === id ? { ...previous, record: null, removed: true, followError: '', error: '' } : previous);
   }, []);
-  const failRun = useCallback(message => {
-    if (latest.current.runId !== runId) return;
-    if (isMissingRunError(message, runId)) {
+  const failRun = useCallback((message, error) => {
+    if (latest.current.runId !== runId || latest.current.screen !== 'Canvas') return;
+    if (!message && !error) { setFollowFailure(null); setError(''); return; }
+    if (error?.kind === 'not_found') {
       retireRun(runId);
       setRecord(null);
-      setMissingRunId(runId);
-    } else setError(message);
+    } else if (error?.kind === 'corrupt') {
+      setRecord(null);
+      setStepRun(previous => previous?.id === runId ? null : previous);
+    } else if (latest.current.record) {
+      setError(message);
+      return;
+    }
+    setFollowFailure({ id: runId, kind: error?.kind, message });
   }, [runId, retireRun]);
   useReply(runId && screen === 'Canvas' && op['runs follow'], [runId], setRecord, failRun);
   const receiveStepRun = useCallback(next => setStepRun(previous => {
@@ -586,8 +614,8 @@ export function App() {
     if (!previous.provisional) return updated;
     return { ...updated, provisional: false, step: next.step || '', snapshot: next.workflow ? content(next.workflow) : previous.snapshot };
   }), []);
-  const failStepRun = useCallback(message => {
-    if (stepRun?.id && isMissingRunError(message, stepRun.id)) retireRun(stepRun.id);
+  const failStepRun = useCallback((message, error) => {
+    if (stepRun?.id && error?.kind === 'not_found') retireRun(stepRun.id);
     else if (message) setStepRun(previous => previous && !previous.removed && previous.id === stepRun?.id ? { ...previous, followError: message } : previous);
   }, [stepRun?.id, followRetry, retireRun]);
   useReply(liveActive && screen === 'Canvas' && !runId ? op['runs follow'] : null, [stepRun?.id], receiveStepRun, failStepRun);
@@ -654,8 +682,8 @@ export function App() {
         }
       } catch (error) {
         if (isStale()) return;
-        if (/changed on disk/i.test(error.message)) refreshCatalog(true);
-        setPartTarget(null); showInputs(error.message);
+        if (error?.kind === 'conflict') refreshCatalog(true);
+        setPartTarget(null); showInputs(error);
       }
     });
   };
@@ -667,14 +695,14 @@ export function App() {
       }
     } catch (error) {
       if (seq !== runSeq.current) return;
-      if (/changed on disk/i.test(error.message)) {
+      if (error?.kind === 'conflict') {
         refreshCatalog(true);
         closeInputs();
         setError(error.message + ' Review the updated workflow before running it again.');
         return;
       }
       if (!Object.keys(node.inputs || {}).length) throw error;
-      showInputs(error.message);
+      showInputs(error);
     }
   });
   const rememberInvoker = invoker => {
@@ -693,11 +721,10 @@ export function App() {
         for await (const node of call(op.show, name)) {
           if (stale()) return;
           if (!Object.keys(node.inputs || {}).length) return startStandalone(node, {}, seq);
-          let previous;
-          for await (const rows of call(op.runs)) previous = savedManualRun(rows, name);
+          const previous = await loadPreviousInputs(name, stale);
           if (stale()) return;
           setRunId(''); setRecord(null);
-          setStandaloneInputs(inputValues(node, previous?.inputs));
+          setStandaloneInputs(inputValues(node, previous));
           setStandaloneNode(node); showInputs();
         }
       } catch (error) { if (!stale()) throw error; }
@@ -735,8 +762,9 @@ export function App() {
         }
       } catch (error) {
         if (isStale()) return;
+        if (error?.kind === 'conflict') refreshCatalog(true);
         const needed = upstreamInputs(curWorkflow, stepName, curReport);
-        if (isPartInputError(error.message, needed)) { setPartTarget(stepName); showInputs(error.message); }
+        if (isPartInputError(error, needed)) { setPartTarget(stepName); showInputs(error); }
         else {
           setEnterInputs(false); setPartTarget(null); setRunError('');
           setStepRunHidden(false);
@@ -780,11 +808,7 @@ export function App() {
     if (hasMissing) {
       perform(async () => {
         if (isStale()) return;
-        let previous;
-        if (curOpened.version) {
-          try { for await (const rows of call(op.runs)) previous = savedManualRun(rows, curOpened.name); }
-          catch (err) { if (isStale()) return; throw err; }
-        }
+        const previous = curOpened.version ? await loadPreviousInputs(curOpened.name, isStale) : {};
         if (isStale()) return;
         const upstream = Object.fromEntries(Object.entries(historyInputs(previous)).filter(([key]) => needed.includes(key)));
         setRunInputs(current => ({ ...upstream, ...inputValues(latest.current.workflow, current) }));
@@ -805,10 +829,7 @@ export function App() {
     if (!opened.version || prefilledKeyRef.current === opened.key) return prompt();
     const isStale = inputLookupStale(seq);
     return perform(async () => {
-      let previous;
-      try {
-        for await (const rows of call(op.runs)) previous = savedManualRun(rows, opened.name);
-      } catch (error) { if (isStale()) return; throw error; }
+      const previous = await loadPreviousInputs(opened.name, isStale);
       if (isStale()) return;
       prefilledKeyRef.current = opened.key;
       setRunInputs({ ...historyInputs(previous), ...inputValues(workflow, latest.current.runInputs) });
@@ -856,7 +877,7 @@ export function App() {
     closePreview(); setReturnRun(''); setPendingSource(null); setRunPath(initialPath);
     setFromEditor(editor === latest.current.opened.key); setReturnTo(origin);
     closeInputs(); setInspectedNode(null); setFocusRequest(null);
-    setMissingRunId('');
+    setFollowFailure(null);
     setRecord(previous => seedRecord || (previous?.id === id ? previous : null)); setRunId(id); setScreen('Canvas');
   };
   const openFullRun = (id, path = []) => {
@@ -864,10 +885,10 @@ export function App() {
     if (startingRun || stepRun?.removed && stepRun.id === id) return;
     showRun(id, opened.key, { kind: 'editor' }, path, stepRun?.id === id ? stepRun.record : null);
   };
-  const openSource = id => {
+  const openSource = (id, launched = false) => {
     // The previous run may have finished while its full record was open.
     if (fromEditor && record) receiveStepRun(record);
-    showRun(id, fromEditor ? opened.key : null, returnTo);
+    showRun(id, fromEditor ? opened.key : null, fromEditor ? { ...returnTo, launched } : returnTo);
   };
   const openInEditor = () => {
     if (pending.includes('open') || !record?.workflow) return;
@@ -882,15 +903,16 @@ export function App() {
     if (runMissing || returnTo?.kind === 'runs') setScreen('Runs');
     else if (returnTo?.kind === 'when') setScreen('When');
     else if (returnTo?.kind === 'inspect') setInspectedNode(returnTo.node);
-    if (!runMissing && fromEditor && runId && (!record || record.workflow)) {
+    const provisional = !record && returnTo?.launched && !runMissing && runFailure?.kind !== 'corrupt';
+    if (fromEditor && runId && (record?.workflow || provisional)) {
       if (stepRun?.id === runId) {
         if (record) receiveStepRun(record);
       } else if (!liveActive) {
         setStepRunHidden(false);
-        setStepRun({ id: runId, step: record?.step || '', snapshot: record ? content(record.workflow) : '', provisional: !record, record, error: '' });
+        setStepRun({ id: runId, step: record?.step || '', snapshot: record ? content(record.workflow) : '', provisional, record, error: '' });
       }
     }
-    setRunId(''); setRecord(null); setReturnTo(null); setRunPath([]); setFromEditor(false);
+    setRunId(''); setRecord(null); setFollowFailure(null); setReturnTo(null); setRunPath([]); setFromEditor(false);
   };
   const useValue = path => {
     setPendingSource(path);
@@ -903,7 +925,7 @@ export function App() {
     return perform(async () => {
       for await (const id of call(op['runs again'], record.id)) {
         if (nav !== navSeq.current || latest.current.screen !== 'Canvas' || latest.current.runId !== record.id) return;
-        openSource(id);
+        openSource(id, true);
       }
     }, 'again');
   };
@@ -920,7 +942,7 @@ export function App() {
       try {
         for await (const value of call(op['runs from'], sourceRunId, step, start)) {
           if (stale()) return;
-          if (start) openSource(value);
+          if (start) openSource(value, true);
           else if (value?.source?.run === sourceRunId) setPreview(value);
           else closePreview();
           return;
@@ -928,7 +950,7 @@ export function App() {
         if (!stale()) closePreview();
       } catch (error) {
         if (stale()) return;
-        if (start && isMissingRunError(error.message, sourceRunId)) return missingPreviewSource(sourceRunId);
+        if (start && error?.kind === 'not_found') return missingPreviewSource(sourceRunId);
         if (!start) closePreview();
         throw error;
       }
@@ -949,6 +971,7 @@ export function App() {
   const navigate = name => {
     if (!runId && !valid()) return false;
     closePreview();
+    if (name !== 'Canvas') setFollowFailure(null);
     navSeq.current++; setFocusRequest(null); setScreen(name);
     if (name === 'Secrets') setSecretPreset(null);
     return true;
@@ -1074,7 +1097,7 @@ export function App() {
                 {i > 0 && <span aria-hidden="true">›</span>}{i === trail.length - 1 ? <strong aria-current="page">{label}</strong>
                   : <button className="quiet" onClick={() => setRunPath(entry.path)}>{label}</button>}
               </span>;
-            })}</nav> : runMissing ? <strong className="removed-tag">Removed</strong> : <strong>Opening run…</strong>}
+            })}</nav> : runMissing ? <strong className="removed-tag">Removed</strong> : <strong>{runFailure ? 'Cannot open run' : 'Opening run…'}</strong>}
             {runPath.length > 0 && shown && <strong>{shown.step ? shown.node + ' · ' + shown.step : shown.node}</strong>}
             {shown && <small>{shown.started ? 'Started ' + new Date(shown.started).toLocaleString() : 'Not started'}</small>}</div>
           {shown && <span className={'state ' + shown.state}>{shown.state}</span>}
@@ -1157,7 +1180,9 @@ export function App() {
         {shown?.error && <div className="notice problem"><span>{shown.error}<DiagnosticAction message={shown.error} onSecrets={openSecrets} onPlugins={() => navigate('Plugins')} /></span></div>}
         <Source source={shown?.source} showRun={openSource} fail={setError} />
         <div className="work-stage">
-          {runMissing ? <p className="empty-state">Run {runId} has been removed.</p> : runId && !record && !fromEditor ? <p className="loading">Opening run…</p> :
+          {runMissing ? <p className="empty-state">Run {runId} has been removed.</p> :
+            runFailure ? <p className="notice problem" role="alert">{runFailure.kind === 'corrupt' ? `Run ${runId} is corrupt and cannot be opened. ${runFailure.message}` : runFailure.message}</p> :
+            runId && !record && !fromEditor ? <p className="loading">Opening run…</p> :
             inspectedNode && !runId ? <Canvas key={'inspect:' + inspectedNode.name} workflow={inspectedNode.workflow} workflowName={inspectedNode.name} catalog={catalog} readOnlyMode="plugin" revision={revision} {...catalogActions} /> :
             <Canvas key={runId && (!fromEditor || runPath.length) ? runId + JSON.stringify(runPath) : opened.key} workflowName={runId ? '' : opened.name || ''} workflow={fromEditor && !runPath.length && !record?.step ? { ...viewed, view: workflow.view } : viewed} catalog={catalog}
               livePickRef={livePickRef} editorSelectionRef={editorSelectionRef}
