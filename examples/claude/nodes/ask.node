@@ -1,0 +1,8 @@
+doc: Ask Claude Code a question, optionally giving it read-only access to a folder.
+inputs:
+  prompt: text
+  dir: {type: text, optional: true}
+  model: {type: text, optional: true}
+  effort: {type: text, optional: true}
+outputs: {text: text}
+run: [python3, -I, -B, agent.py, ask]

@@ -1,0 +1,8 @@
+doc: Ask Codex a question in its read-only sandbox, which prevents file writes. The dir input sets the working folder.
+inputs:
+  prompt: text
+  dir: {type: text, optional: true}
+  model: {type: text, optional: true}
+  effort: {type: text, optional: true}
+outputs: {text: text}
+run: [python3, -I, -B, agent.py, ask]

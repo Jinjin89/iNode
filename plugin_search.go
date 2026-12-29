@@ -10,10 +10,20 @@ import (
 	"strings"
 )
 
-//go:embed examples/openai/plugin examples/openai/summarize_page.flow examples/openai/nodes/ask.node examples/openai/nodes/chat.node examples/openai/nodes/chat.py
+//go:embed examples/agy/plugin examples/agy/review_folder.flow
+//go:embed examples/agy/nodes/ask.node examples/agy/nodes/extract.node examples/agy/nodes/edit.node examples/agy/nodes/agent.py examples/agy/nodes/agent_common.py
+//go:embed examples/claude/plugin examples/claude/review_folder.flow
+//go:embed examples/claude/nodes/ask.node examples/claude/nodes/extract.node examples/claude/nodes/edit.node examples/claude/nodes/agent.py examples/claude/nodes/agent_common.py
+//go:embed examples/codex/plugin examples/codex/review_folder.flow
+//go:embed examples/codex/nodes/ask.node examples/codex/nodes/extract.node examples/codex/nodes/edit.node examples/codex/nodes/agent.py examples/codex/nodes/agent_common.py
+//go:embed examples/openai/plugin examples/openai/summarize_page.flow
+//go:embed examples/openai/nodes/ask.node examples/openai/nodes/chat.node examples/openai/nodes/chat.py
 var starterFS embed.FS
 
 var starterPlugins = map[string]string{
+	"starter:agy":    "examples/agy",
+	"starter:claude": "examples/claude",
+	"starter:codex":  "examples/codex",
 	"starter:openai": "examples/openai",
 }
 

@@ -1,0 +1,9 @@
+doc: Extract a JSON object in Codex's read-only sandbox, which prevents file writes. The dir input sets the working folder. List each object's properties explicitly. Codex treats every property as required.
+inputs:
+  prompt: text
+  schema: object
+  dir: {type: text, optional: true}
+  model: {type: text, optional: true}
+  effort: {type: text, optional: true}
+outputs: {data: object}
+run: [python3, -I, -B, agent.py, extract]

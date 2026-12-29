@@ -321,6 +321,37 @@ func TestProgramEnvironment(t *testing.T) {
 	}
 }
 
+func TestProgramProjectDir(t *testing.T) {
+	p := fileProject(t, map[string]string{
+		"nodes/probe.py": "import json, os, sys\njson.dump({'dir': os.environ['INODE_PROJECT_DIR']}, sys.stdout)\n",
+		"nodes/plain.node": `doc: Read the project directory
+outputs: {dir: text}
+run: [python3, probe.py]`,
+		"nodes/staged.node": `doc: Read the project directory from a temporary work directory
+inputs: {src: file}
+outputs: {dir: text}
+run:
+  args: [python3, probe.py]
+  files: {input.txt: =inputs.src}`,
+		"nodes/bound.node": `doc: Override the project directory
+inputs: {override: text}
+outputs: {dir: text}
+run: {args: [python3, probe.py], env: {INODE_PROJECT_DIR: =inputs.override}}`,
+	})
+	check := func(name string, inputs Values, want string) {
+		t.Helper()
+		run, err := p.Start(t.Context(), name, inputs)
+		if err != nil || run.Outputs["dir"] != want {
+			t.Fatalf("%s INODE_PROJECT_DIR: %+v, %v; want %q", name, run, err, want)
+		}
+	}
+	check("plain", nil, p.dir)
+	check("staged", Values{"src": "nodes/probe.py"}, p.dir)
+	t.Setenv("INODE_PROJECT_DIR", "stale")
+	check("plain", nil, p.dir)
+	check("bound", Values{"override": "custom"}, "custom")
+}
+
 func TestProgramBoundOutputProblems(t *testing.T) {
 	for _, test := range []struct{ data, message string }{
 		{"two", "run.stdout: output \"count\" needs one JSON number value"},

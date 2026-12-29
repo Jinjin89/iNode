@@ -108,9 +108,11 @@ answer:
 
 - The model calls tools without asking, outside effects included: list only tools the user accepts it using freely. `tools` defaults to `[]`; optional `instructions` prepends a `system` message when non-empty.
 - Give each tool a unique name, a description and at least one output. Leave only plain-data inputs open. Fill secret, file and node inputs in the box. `inode check` validates fixed tool lists. Dynamic lists are checked at run time.
-- `model` expects `node(object{messages: list of object, tools: list of object}) gives object{text: text, calls: list of object}`. No model is built in. The OpenAI starter provides `openai.chat` for this box and `openai.ask` for single prompts. For `openai.chat`, `inode check` catches an unfilled `key`. Fill it with a stored secret name. Leave only `request: object` open for `agent` to supply. Its unspecified fields make the connection unchecked.
+- `model` expects `node(object{messages: list of object, tools: list of object}) gives object{text: text, calls: list of object}`. No model is built in. The OpenAI starter provides `openai.ask` for single prompts and `openai.chat` for `agent`'s `model` box. For `openai.chat`, `inode check` catches an unfilled `key`. Fill it with a stored secret name. Leave only `request: object` open for `agent` to supply. Its unspecified fields make the connection unchecked.
 - It receives `{messages, tools}`. A message is `{role, text}` with role `user`, `assistant`, `tool` or `system`; an assistant message carries its `calls`, a tool message the `id` of the call it answers. A tool is `{name, description, parameters}`, `parameters` being a JSON Schema of its input.
 - It returns `{text, calls}`, each call `{id, name, input}` with `name` exactly as given in `tools`. A reply with no calls ends the step and its `text` is the result; `max` model calls without one fails.
+
+The official `starter:claude`, `starter:codex` and `starter:agy` plugins provide standalone `ask`, `extract` and `edit` nodes that run locally installed command-line agents with their own tool loops and existing logins. Use an absolute, `~/` or project-relative path for `dir` (excluding `/`, `$HOME`, the project folder and its parents, paths through `..` or `.inode`, and folders containing `.inode`) — `ask` and `extract` run in an empty temporary folder if `dir` is empty, and `edit` requires `dir` and creates the folder if missing.
 
 ## Program node
 
@@ -133,11 +135,11 @@ An input is required, has a default (`{type: number, default: 0}`) or is optiona
 | `{flag: --name, value: =inputs.x}` inside `args` | True sends the flag, false omits it; a scalar or list repeats flag and value. |
 | `stdin: =inputs.x` | File bytes or text unchanged; otherwise JSON. |
 | `stdout: count` | That one output: file bytes, text unchanged, otherwise one JSON value. |
-| `env: {TOKEN: =inputs.token}` | Scalars; a secret can only go here or to stdin. |
+| `env: {TOKEN: =inputs.token}` | Binds scalars. Secrets can only go here or to stdin. Every program starts with `INODE_PROJECT_DIR` set to the absolute project folder path unless `run.env` overrides it. |
 | `files: {in.md: =inputs.source, out.html: =outputs.html}` | Stages input files and collects output files under these names, used in `args`, in a fresh private folder. Without a `stdout` binding, stdout then carries a JSON object of the other outputs only, and is ignored when there are none. |
 
 - A binding of an unset optional input is omitted. A nonzero exit fails the run with the program's stderr.
-- Without `files`, the program runs in `nodes/`, so a script beside the `.node` is found by its name, and a relative path in an input is not relative to the project: use `file` inputs or absolute paths. With `files`, bare literal helper filenames beside the `.node` resolve automatically (and `./name` explicitly requires a helper file; rename any colliding key in `run.files`).
+- Without `files`, the program runs in `nodes/` and finds scripts beside the `.node` by name. Use `file` inputs or absolute paths, or resolve relative paths against `INODE_PROJECT_DIR`. With `files`, bare literal helper filenames beside the `.node` resolve automatically. `./name` explicitly requires a helper file. Rename any colliding key in `run.files`.
 - Set `no_outside_effect: true` only when the program publishes nothing and changes no user or service data; it may read, compute and cost money.
 - Types: `text`, `number`, `bool`, `any`, `list of T`, `object{name: T}`, `file`, `secret`. A `file` input accepts a path; `file.save` copies a returned file to disk.
 
@@ -149,7 +151,7 @@ A **plugin** is a set of nodes named `<plugin>.<node>`. It is trusted code runni
 |---|---|
 | An OpenAPI 3 document, file or URL | One node per API operation, returning `{status, body, files}` (`body` typed when 2xx JSON schemas agree); an HTTP error fails the run. |
 | An MCP server command, such as `npx -y @modelcontextprotocol/server-filesystem ~/notes` | One node per tool, returning `{text, response, files}`. |
-| A plugin folder, git URL or built-in starter (`starter:openai`) | Its `*.flow` workflows and `nodes/*.node` nodes. |
+| A plugin folder, git URL or built-in starter (`starter:openai`, `starter:claude`, `starter:codex`, `starter:agy`) | Its `*.flow` workflows and `nodes/*.node` nodes. |
 
 `inode add <source>` requires terminal confirmation. For automation, pass one single-quoted JSON object. For adapters, fill the `preparation.editable` fields in `preparation.input`. Run `inode plugins inspect` on the final answers and show the user. Copy the returned `revision` into the `inode add` object to pin the approved source.
 
@@ -158,7 +160,8 @@ inode plugins inspect api.json
 inode plugins inspect '{"kind": "openapi", "source": "api.json", "name": "pets", "base": "https://api.example.com/v1", "env": {"key": "pets_key"}}'
 inode add '{"kind": "openapi", "source": "api.json", "name": "pets", "base": "https://api.example.com/v1", "env": {"key": "pets_key"}, "revision": "<inspected revision>"}'
 inode add '{"kind": "command", "source": "npx -y some-mcp-server", "name": "notes", "revision": "<inspected revision>"}'
-inode search           # list local plugins and offline starters such as starter:openai
+inode search           # list local plugins and offline starters
+inode search agent     # find the command-line agent starters
 inode plugins inspect starter:openai
 inode add '{"source": "starter:openai", "kind": "plugin", "revision": "<inspected revision>"}'
 inode plugins          # name, version, state, source, and the reason when not running
@@ -168,7 +171,9 @@ inode plugins          # name, version, state, source, and the reason when not r
 - An OpenAPI or MCP source is written to a portable folder `<name>/`, which is then its source. Installing copies the source into `.inode/` and lists it in `plugins`.
 - To reinstall after edits or fix `unavailable` or `missing`, repeat inspection and installation with the source shown by `inode plugins`. Use `inode remove <name>` to remove it.
 
-To keep several program nodes together, write the folder yourself:
+For another command-line agent, copy any agent starter folder into the project under a new name, set `name` and `accesses` in `plugin`, adapt `nodes/agent.py`, and update the `use:` prefix for `extract` in `review_folder.flow` while keeping the same `ask`, `extract` and `edit` ports.
+
+You can also group several program nodes in a local plugin folder.
 
 ```yaml
 # tools/plugin; nodes/shout.node beside it becomes tools.shout

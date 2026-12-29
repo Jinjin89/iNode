@@ -1,0 +1,9 @@
+doc: Let Codex edit or create files in a folder and return a session for follow-up edits. A missing folder is created.
+inputs:
+  prompt: text
+  dir: text
+  session: {type: text, optional: true}
+  model: {type: text, optional: true}
+  effort: {type: text, optional: true}
+outputs: {text: text, dir: text, session: text}
+run: [python3, -I, -B, agent.py, edit]

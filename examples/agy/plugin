@@ -1,0 +1,8 @@
+name: agy
+version: "1"
+doc: Ask the Antigravity command-line agent a question, extract structured data, or edit a folder (agy.ask, agy.extract, agy.edit, agy.review_folder).
+accesses:
+  - Runs Python 3 and the locally installed agy CLI from PATH with your environment and login.
+  - Antigravity loads user and folder settings. Configured hooks, MCP servers or plugins may run programs or use the network.
+  - Sends prompts and files the CLI reads to your configured provider under your login.
+  - agy.edit creates or modifies files in dir without prompting.

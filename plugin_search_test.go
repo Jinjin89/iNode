@@ -40,7 +40,7 @@ func TestPluginSearch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Deterministic order: local (alpha, openai, outside) before starter (starter:openai).
+	// Local folders come first, with each group sorted by name.
 	gotSources := make([]string, len(all))
 	for i, e := range all {
 		gotSources[i] = e.Origin + ":" + e.Source
@@ -48,7 +48,10 @@ func TestPluginSearch(t *testing.T) {
 			t.Fatalf("expected nothing installed yet: %+v", e)
 		}
 	}
-	wantSources := []string{"local:alpha", "local:openai", "local:outside", "starter:starter:openai"}
+	wantSources := []string{
+		"local:alpha", "local:openai", "local:outside",
+		"starter:starter:agy", "starter:starter:claude", "starter:starter:codex", "starter:starter:openai",
+	}
 	if !reflect.DeepEqual(gotSources, wantSources) {
 		t.Fatalf("search(''): got %v, want %v", gotSources, wantSources)
 	}

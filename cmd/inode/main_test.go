@@ -1059,12 +1059,18 @@ func TestSearchStarterAndWatchCommands(t *testing.T) {
 		t.Fatalf("search: %s, %v", &diagnostic, err)
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) < 2 || lines[0] != `alpha	local		alpha	Local\talpha\ntool.` || !strings.HasPrefix(lines[1], "openai\tstarter\t\tstarter:openai\t") {
+	starters := []string{"agy", "claude", "codex", "openai"}
+	if len(lines) != 1+len(starters) || lines[0] != `alpha	local		alpha	Local\talpha\ntool.` {
 		t.Fatalf("search rows (local before starter, sanitized): %q", out.String())
+	}
+	for i, name := range starters {
+		if !strings.HasPrefix(lines[i+1], name+"\tstarter\t\tstarter:"+name+"\t") {
+			t.Fatalf("search row for %s: %q", name, lines[i+1])
+		}
 	}
 	out.Reset()
 	diagnostic.Reset()
-	if err := invokeCLI(t.Context(), []string{"search", "alpha"}, &out, &diagnostic); err != nil || !strings.Contains(out.String(), "alpha\tlocal\t") || strings.Contains(out.String(), "starter:openai") {
+	if err := invokeCLI(t.Context(), []string{"search", "alpha"}, &out, &diagnostic); err != nil || !strings.Contains(out.String(), "alpha\tlocal\t") || strings.Contains(out.String(), "starter:") {
 		t.Fatalf("filtered search: %q, %v", out.String(), err)
 	}
 	out.Reset()

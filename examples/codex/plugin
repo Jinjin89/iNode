@@ -1,0 +1,9 @@
+name: codex
+version: "1"
+doc: Ask the Codex command-line agent a question, extract structured data, or edit a folder (codex.ask, codex.extract, codex.edit, codex.review_folder).
+accesses:
+  - Runs Python 3 and the locally installed codex CLI from PATH with your environment and login.
+  - Loads user and folder Codex settings with hooks and subagents disabled; configured MCP servers or plugins may still run programs or use the network outside the sandbox.
+  - codex.ask and codex.extract run in Codex's read-only sandbox (never writing files; omitting dir also disables shell_tool and view_image).
+  - Sends prompts and files the CLI reads to your configured provider under your login.
+  - codex.edit creates or modifies files in dir without prompting. It may also run commands inside the workspace-write sandbox.

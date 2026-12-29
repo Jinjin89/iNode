@@ -436,7 +436,11 @@ func (p program) run(ctx context.Context, project *Project, dir string, inputs V
 			writer = io.Discard
 		}
 	}
-	env := []string{}
+	projectDir, err := filepath.Abs(project.dir)
+	if err != nil {
+		return nil, err
+	}
+	env := []string{"INODE_PROJECT_DIR=" + projectDir}
 	for _, name := range keys(p.Env) {
 		value, err := programValue(p.Env[name], inputs, "run.env."+name)
 		if errors.Is(err, unsetInput) {

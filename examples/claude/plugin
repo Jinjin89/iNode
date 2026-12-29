@@ -1,0 +1,8 @@
+name: claude
+version: "1"
+doc: Ask the Claude Code command-line agent a question, extract structured data, or edit a folder (claude.ask, claude.extract, claude.edit, claude.review_folder).
+accesses:
+  - Runs Python 3 and the locally installed claude CLI from PATH with your environment and login.
+  - Runs Claude Code with --safe-mode and --strict-mcp-config (disabling CLAUDE.md, skills, plugins, user hooks, MCP servers, and custom commands); admin-managed policy settings and managed-plugin hooks may still apply.
+  - Sends prompts and files the CLI reads to your configured provider under your login.
+  - claude.edit creates or modifies files in dir without prompting.
