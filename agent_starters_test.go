@@ -412,7 +412,10 @@ func (a agentTrace) checkCommand(t *testing.T, mode string, in Values) string {
 			effort = "model_reasoning_effort=" + strconv.Quote(effort)
 		}
 		sandbox := "read-only"
-		want = []string{"--no-daemon", "-a", "never", "exec", "--disable", "hooks", "--no-subagents"}
+		want = []string{"--no-daemon", "-a", "never", "exec", "--disable", "hooks"}
+		if session == "" {
+			want = append(want, "--no-subagents")
+		}
 		if edit {
 			sandbox = "workspace-write"
 			want = append(want, "-c", "sandbox_workspace_write.writable_roots=[]",
@@ -586,18 +589,18 @@ func agentRun(t *testing.T, p *Project, name string, in, want Values) (agentTrac
 	return a, run.Outputs
 }
 
-func agentFailure(t *testing.T, p *Project, name string, in Values, reason string, launched bool) string {
+func agentFailure(t *testing.T, p *Project, name string, in Values, reason string, launched bool, forbidden ...string) string {
 	t.Helper()
 	trace := newAgentTrace(t)
 	run, err := p.Start(t.Context(), name, in)
-	checkAgentFailure(t, p, name, run, err, reason)
+	checkAgentFailure(t, p, name, run, err, reason, forbidden...)
 	if _, err := os.Stat(trace); launched && err != nil || !launched && !os.IsNotExist(err) {
 		t.Fatalf("%s %v: expected CLI launch=%v, stat trace: %v", name, in, launched, err)
 	}
 	return trace
 }
 
-func checkAgentFailure(t *testing.T, p *Project, name string, run *Record, runErr error, reason string) {
+func checkAgentFailure(t *testing.T, p *Project, name string, run *Record, runErr error, reason string, forbidden ...string) {
 	t.Helper()
 	if runErr == nil || run == nil || run.State != "failed" || len(run.Outputs) != 0 {
 		t.Fatalf("%s: expected failure containing %q, got %v", name, reason, runErr)
@@ -611,11 +614,12 @@ func checkAgentFailure(t *testing.T, p *Project, name string, run *Record, runEr
 		t.Fatal(err)
 	}
 	// Check the entire persisted record, including fields other than Error.
+	forbidden = append(forbidden, "Traceback", "supersecret", "alice:", "s3cr3t", "private-stdout-marker",
+		"private-stderr-marker", "secret123", "dXNlcjpwYXNz", "field x must be number", "mock/missing", "bogus")
 	for _, text := range []string{runErr.Error(), run.Error, string(data)} {
-		for _, private := range []string{"Traceback", "supersecret", "alice:", "s3cr3t", "private-stdout-marker",
-			"private-stderr-marker", "secret123", "dXNlcjpwYXNz", "field x must be number", "mock/missing", "bogus"} {
-			if strings.Contains(text, private) {
-				t.Fatalf("%s: private content in failure or run history", name)
+		for _, fragment := range forbidden {
+			if strings.Contains(text, fragment) {
+				t.Fatalf("%s: unexpected content in failure or run history", name)
 			}
 		}
 	}
@@ -730,6 +734,14 @@ func TestAgentStarterCLI(t *testing.T) {
 			t.Setenv("ENABLE_AUTH", "1")
 			t.Setenv("TEST_AGENT_MODE", "login")
 			agentFailure(t, p, ask, in, "authentication failed (exit status 1); run '"+vendor+"' in a terminal to sign in", true)
+			t.Run("quota", func(t *testing.T) {
+				t.Setenv("TEST_AGENT_MODE", "cli-error")
+				for _, detail := range []string{"429 quota exceeded", "Daily allowance exhausted"} {
+					t.Setenv("TEST_AGENT_STDERR", detail+"\nuse a Gemini API key (GEMINI_API_KEY) private-stderr-marker")
+					agentFailure(t, p, ask, in, "hit a rate or quota limit (exit status 1)", true,
+						"authentication failed", detail, "Gemini API key", "GEMINI_API_KEY")
+				}
+			})
 
 			// The same private error envelope must be classified on exit 0 and
 			// on exit 1 with empty stderr. Only the status label changes.
@@ -746,6 +758,7 @@ func TestAgentStarterCLI(t *testing.T) {
 			agentFailure(t, p, ask, in, failure.cause+" (exit status 1)", true)
 			if vendor == "agy" {
 				t.Setenv("TEST_AGENT_MODE", "WAITING")
+				t.Setenv("TEST_AGENT_TEXT", "")
 				agentFailure(t, p, ask, in, "make the prompt self-contained", true)
 			}
 			t.Setenv("PATH", tools)

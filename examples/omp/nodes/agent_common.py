@@ -153,6 +153,9 @@ def classify_failure(binary, status_label, private_text):
                                  "unknown option", "unknown flag", "unknown provider"))
             or re.search(r"\bmodel\b[^\n]{0,120}\bnot found\b", lower)):
         return f"{binary} rejected the model, effort, or CLI option ({status_label}); check inputs and CLI version"
+    if any(s in lower for s in ("rate limit", "quota", "too many requests", "429", "billing", "credit",
+                                "allowance", "cost cap", "max-cost")):
+        return f"{binary} hit a rate or quota limit ({status_label}); try again later"
     if any(s in lower for s in ("not logged in", "sign in", "login", "unauthorized", "authentication",
                                 "not authenticated", "invalid credentials", "invalid api key", "api key")):
         return f"{binary} authentication failed ({status_label}); run '{binary}' in a terminal to sign in"
@@ -161,9 +164,6 @@ def classify_failure(binary, status_label, private_text):
     if any(s in lower for s in ("auto-denied", "auto denied", "denied by", "permission_denied",
                                 "tool denied", "write denied", "action denied", "approval denied")):
         return f"{binary} denied a requested tool or approval ({status_label}); adjust the prompt or folder"
-    if any(s in lower for s in ("rate limit", "quota", "too many requests", "429", "billing", "credit",
-                                "cost cap", "max-cost")):
-        return f"{binary} hit a rate or quota limit ({status_label}); try again later"
     if (any(s in lower for s in ("session not found", "conversation not found", "no conversation",
                                  "thread not found", "no sessions found", "expired"))
             or re.search(r"\bsession\b[^\n]{0,120}\bnot found\b", lower)):

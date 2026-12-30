@@ -8,7 +8,9 @@ from pathlib import Path
 def build_cmd(mode, binary, prompt, has_dir, scratch_dir, schema, resume_id, model, effort, **_):
     out_path = os.path.join(scratch_dir, "last_message.txt")
     sandbox = "workspace-write" if mode == "edit" else "read-only"
-    argv = [binary, "--no-daemon", "-a", "never", "exec", "--disable", "hooks", "--no-subagents"]
+    argv = [binary, "--no-daemon", "-a", "never", "exec", "--disable", "hooks"]
+    if not resume_id:
+        argv.append("--no-subagents")
     if mode == "edit":
         argv += [
             "-c", "sandbox_workspace_write.writable_roots=[]",
