@@ -259,8 +259,12 @@ function BoxPicker({ use, fits, catalog, ownerName, onChange, required, placehol
   </div>;
 }
 
-function FieldLabel({ label, port, actions }) {
-  return <div className="field-label nodrag" tabIndex={actions ? 0 : undefined}><span title={String(label)}>{label}</span><small>{type(port)}{port.optional && ' · optional'}</small>{actions}</div>;
+function FieldLabel({ label, port, actions, hideType }) {
+  const shape = !hideType && (kind(port) || (typeof port === 'string' && /^[a-z]+/.exec(port)?.[0]));
+  return <div className="field-label nodrag" tabIndex={actions ? 0 : undefined}>
+    <span title={String(label)}>{shape && <span className="type-dot" style={{ background: 'var(--type-' + shape + ', var(--type-any))' }} />}{label}</span>
+    {(!hideType || port?.optional) && <small>{!hideType && type(port)}{port?.optional && (hideType ? 'optional' : ' · optional')}</small>}{actions}
+  </div>;
 }
 
 function linkedValue(value, workflow, onJumpReference) {
@@ -281,7 +285,7 @@ function convertField(value, kind) {
   return fieldKinds[kind][1];
 }
 
-export function Field({ label, port = {}, value, onChange, catalog = [], path = [], socket, descriptions = {}, issues = [], references = true, onOpen, onSave, onManageSecrets, onOpenPlugins, onCatalogChanged, onRemoveWorkflow, removingWorkflows, revision = '', drafts, onDraftChange, draftPrefix = '', propose, trail, children, item = false, placeholder, required = false, closed = false, linkedSummary, kvKind, refreshSockets, connectHere,
+export function Field({ label, hideType, port = {}, value, onChange, catalog = [], path = [], socket, descriptions = {}, issues = [], references = true, onOpen, onSave, onManageSecrets, onOpenPlugins, onCatalogChanged, onRemoveWorkflow, removingWorkflows, revision = '', drafts, onDraftChange, draftPrefix = '', propose, trail, children, item = false, placeholder, required = false, closed = false, linkedSummary, kvKind, refreshSockets, connectHere,
   workflow, onJumpReference, workflowDefinition, workflowName = '', fitsPath = path, ownerName = '', availablePlugins = [], onAddPlugin, onExpose, lockItem = false, canRemove }) {
   const shape = kind(port);
   const json = !['text', 'secret', 'number', 'bool', 'node', 'file'].includes(shape);
@@ -426,7 +430,7 @@ export function Field({ label, port = {}, value, onChange, catalog = [], path = 
     {clear}
   </div>;
   const tools = label === undefined && actions;
-  const frame = field => label === undefined ? field : <div className="field-entry"><FieldLabel label={label} port={port} actions={actions} />{field}</div>;
+  const frame = field => label === undefined ? field : <div className="field-entry"><FieldLabel label={label} port={port} hideType={hideType} actions={actions} />{field}</div>;
   const socketHandle = socket?.(path, port, closed || !onChange || !fieldsMode && !structured && !box(port), { value, onChange });
   if (closed) return <div className={'field summary' + (linkedSummary || references && reference(shownValue) ? ' linked' : box(port) && value !== undefined ? ' is-box' : '')} {...drop}>
     {socketHandle}{linkedSummary || <Value value={onChange ? shown : value} port={port} compact references={references} />}
@@ -704,36 +708,31 @@ function OutputPicker({ value, unwired, onChange, sources, path, socket, fieldPr
       <option value="" disabled>Connect step output…</option>
       {sources.map(source => <option key={source.value} value={source.value}>{source.label} · {source.type}</option>)}
     </select>
-    <small>or drag a line to the dot</small>
+    {socket && <small>or drag a line to the dot</small>}
     <button type="button" className="quiet" onClick={() => onChange('')}>Write value</button>
   </div>;
-  return <Field {...fieldProps} label="Value" port="any" path={path} socket={socket} value={value} onChange={onChange} />;
+  return <Field {...fieldProps} label="Value" hideType port="any" path={path} socket={socket} value={value} onChange={onChange} />;
 }
 
 function sourceTag(from, allSources) {
   return <span className="source-tag" title={'=' + from.join('.')}>← {shortSource(from, allSources)}</span>;
 }
 
-function BoundaryPorts({ id, data, open, inspector, fieldProps, click, target, source, at, connectHere, addPort, cards }) {
-  const { kind, cardId, primary, ports, workflow, workflowDefinition, workflowName, catalog, report, record, edit, fresh, choose, onManageSecrets, onOpenPlugins } = data;
+function BoundaryPorts({ id, data, open, inspector, fieldProps, click, target, source, at, connectHere, addPort, cards, entries }) {
+  const { kind, cardId, primary, workflow, workflowDefinition, workflowName, catalog, report, record, edit, fresh, choose, onManageSecrets, onOpenPlugins } = data;
   const input = kind === 'inputs', title = input ? 'Inputs' : 'Outputs';
   const sources = open && !input ? workflowOutputSources(workflow, catalog, report) : [];
   const outRefs = !open && !input ? report.references.filter(ref => ref.path[0] === 'outputs' && ref.path.length === 2) : [];
   const allOutSources = outRefs.map(ref => ref.from);
   const outDirectByKey = new Map(outRefs.map(ref => [String(ref.path[1]), ref]));
   const resolved = record ? record[kind] : !open && (input ? data.liveInputs : data.liveOutputs);
-  const create = (names = []) => {
-    const { card } = addBoundaryCard(workflow, kind, undefined, names);
-    if (choose({ ids: [card.nodeId], field: 'title' })) edit(current => addBoundaryCard(current, kind, undefined, names).workflow);
+  const create = () => {
+    const { card } = addBoundaryCard(workflow, kind);
+    if (choose({ ids: [card.nodeId], field: 'title' })) edit(current => addBoundaryCard(current, kind).workflow);
   };
-  return <div className={inspector ? 'inspector-section' : input ? undefined : 'outputs'}>
-    {open && <div className="card-controls nodrag">
-      <button type="button" onClick={() => create()}>+ New {title} card</button>
-      {!primary && <button type="button" onClick={event => { event.stopPropagation(); data.remove(); }}>
-        {Object.keys(ports).length ? 'Move to ' + (cards[0]?.title || title) : 'Remove card'}
-      </button>}
-    </div>}
-    {Object.entries(ports).flatMap(([key, port]) => {
+  const add = open && <button type="button" className="add-port nodrag" onClick={addPort}>+ Add {input ? 'input' : 'output'}</button>;
+  return <div className={inspector ? 'inspector-section boundary-ports' : input ? undefined : 'outputs'}>
+    {entries.flatMap(([key, port]) => {
       const path = input ? ['inputs', key, 'default'] : ['outputs', key];
       const change = (next, group) => edit(current => set(current, [kind, key], next), group);
       const hasResolved = resolved && Object.hasOwn(resolved, key);
@@ -750,22 +749,14 @@ function BoundaryPorts({ id, data, open, inspector, fieldProps, click, target, s
               if (!input && data.unwiredOutputs.has(key)) data.markUnwired(next, true);
               edit(current => rename(current, kind, { [key]: next }, report));
             })} />
-            <button type="button" className="nodrag" aria-label={'Delete ' + (input ? 'input ' : 'output ') + key} title="Delete port"
-              onClick={() => edit(current => deleteBoundaryPort(current, kind, key))}><Icon name="delete" /></button></div>
-            {cards.length > 1 && <label>Card<select className="nodrag" aria-label="Card group" value={cardId} onChange={event => {
-              const to = event.target.value;
-              if (event.target.selectedIndex === cards.length) create([key]);
-              else edit(current => movePortToCard(current, kind, key, to));
-            }}>
-              {cards.map(card => <option key={card.nodeId} value={card.cardId}>{card.title}{cards.some(other => other !== card && other.title === card.title) && !card.primary ? ' · ' + card.cardId : ''}</option>)}
-              <option>+ New {title} card</option>
-            </select></label>}
+            <button type="button" className="quiet nodrag danger-text" aria-label={'Delete ' + (input ? 'input ' : 'output ') + key} title="Delete port"
+              onClick={event => { event.stopPropagation(); edit(current => deleteBoundaryPort(current, kind, key)); }}><Icon name="delete" /></button></div>
             {input && <TypePicker value={type(port)} onChange={next => change(declaration =>
               typeof declaration === 'object' ? { ...declaration, type: next } : next)} />}
           </> : <span>{key}</span>}
           {input && source?.(['inputs', key], port)}
           <div className="field-slot" data-port={handle(path)}>
-            {input ? <Field {...fieldProps} label="Default" closed={!open} port={port} value={value} path={path} references={false}
+            {input ? <Field {...fieldProps} label="Default" hideType closed={!open} port={port} value={value} path={path} references={false}
               workflowDefinition={workflowDefinition} workflowName={workflowName} fitsPath={['in', key]}
               onChange={edit && ((next, group) => change(declaration => next === undefined ? { type: type(declaration) }
                 : { type: type(declaration), default: set(declaration?.default, [], next) }, group))} />
@@ -777,19 +768,32 @@ function BoundaryPorts({ id, data, open, inspector, fieldProps, click, target, s
               </div> : edit && port === '' && data.unwiredOutputs.has(key) ? !data.active && requiredOutput
                 : <Value value={value} port={outPort} compact references={!hasResolved && !record} />}</>}
           </div>
+          {open && cards.length > 1 && <label>Card<select className="nodrag" aria-label="Card group" value={cardId} onChange={event => {
+            const to = event.target.value;
+            edit(current => movePortToCard(current, kind, key, to));
+          }}>
+            {cards.map(card => <option key={card.nodeId} value={card.cardId}>{card.title}{cards.some(other => other !== card && other.title === card.title) && !card.primary ? ' · ' + card.cardId : ''}</option>)}
+          </select></label>}
           {open && !input && connectHere(path)}
           {open && <Messages items={at(input ? key : 'outputs.' + key)} onSecrets={onManageSecrets} onPlugins={onOpenPlugins} />}
         </div>,
-        ...(input ? objectFields(port).map(([sub, subPort]) => <div className="port output sub-port" key={key + '.' + sub} title={type(subPort)} onClickCapture={click(path)}>
+        ...(!inspector && input ? objectFields(port).map(([sub, subPort]) => <div className="port output sub-port" key={key + '.' + sub} title={type(subPort)} onClickCapture={click(path)}>
           {open ? <FieldLabel label={sub} port={subPort} /> : <span>{sub}</span>}{source?.(['inputs', key, sub], subPort)}
         </div>) : []),
       ];
     })}
-    {open && <button type="button" className="add-port nodrag" onClick={addPort}>+ Add {input ? 'input' : 'output'}</button>}
+    {inspector && !entries.length ? <div className="empty-state">
+      <p>{input ? 'Add an input to ask for a value when this workflow runs.' : 'Add an output to give back a value when this workflow finishes.'}</p>
+      {add}
+    </div> : add}
+    {open && entries.length > 0 && <div className="card-controls nodrag">
+      <button type="button" className="quiet" onClick={event => { event.stopPropagation(); create(); }}>+ New {title} card</button>
+      {!primary && <button type="button" className="quiet" onClick={event => { event.stopPropagation(); data.remove(); }}>Move to {cards[0]?.title || title}</button>}
+    </div>}
   </div>;
 }
 
-function Step({ id, data, width, height, inspector = false, children }) {
+function Step({ id, data, width, height, inspector = false, closeInspector, children }) {
   const { kind, name, step, info, ports, inputs, outputs, record, stepResult, workflow, catalog, edit, report, scope, onOpen, onSave, onManageSecrets, onOpenPlugins, onCatalogChanged, onRemoveWorkflow, removingWorkflows, revision, drafts, onDraftChange, draftPrefix, onRunPart, runningPart, trail, notice, propose, pendingSource, wire, active, focus, focusKey, choose, remove, ensureVisible, fresh, availablePlugins, onAddPlugin, workflowDefinition, toggle, exposePort, dragSocket } = data;
   const open = inspector || data.open;
   const noteVisit = useRef({});
@@ -854,17 +858,18 @@ function Step({ id, data, width, height, inspector = false, children }) {
   const connectHere = path => pendingSource && <button type="button" className="quiet connect-pending" disabled={notice?.checking || invalidTarget(path)}
     title={'Connect =' + pendingSource.join('.')} onClick={() => wire(pendingSource, path)}>Connect here</button>;
   const fieldProps = { workflow, onJumpReference: data.onJumpReference, catalog, descriptions: report.nodes, onOpen, onSave, onManageSecrets, onOpenPlugins, onCatalogChanged, onRemoveWorkflow, removingWorkflows, revision, drafts, onDraftChange, draftPrefix, propose, trail, availablePlugins, onAddPlugin, workflowName: data.workflowName, refreshSockets: () => update(id), connectHere: inspector && pendingSource ? connectHere : undefined };
-  const issues = step ? at() : Object.keys(ports).flatMap(key => at(kind === 'inputs' ? key : 'outputs.' + key));
+  const entries = step ? [] : Object.entries(ports);
+  const issues = step ? at() : entries.flatMap(([key]) => at(kind === 'inputs' ? key : 'outputs.' + key));
   const ordered = step?.after?.length || Object.values(workflow.steps || {}).some(other => Array.isArray(other?.after) && other.after.includes(name));
   const title = step ? name : data.title;
   const cards = open && !step ? boundaryCards(workflow, kind) : [];
-  const count = step ? 0 : Object.keys(ports).length;
-  const emptyBoundary = !step && !open && !count;
-  const canRemoveCard = open && !step && (!data.primary || !count && cards.length > 1);
-  const removeTitle = !canRemoveCard ? '' : data.primary ? 'Promote ' + cards[1].title
-    : count ? 'Move ' + count + (count === 1 ? ' port' : ' ports') + ' to ' + cards[0].title : 'Remove empty card';
+  const emptyBoundary = !step && !open && !entries.length;
+  const canRemoveCard = open && !step && !entries.length && cards.length > 1;
+  const removeTitle = canRemoveCard && data.primary ? 'Promote ' + cards[1].title : 'Remove empty card';
+  const boundaryKind = kind === 'inputs' ? 'Inputs' : 'Outputs';
   const addLabel = kind === 'inputs' ? 'Add input' : 'Add output';
-  const addPort = () => {
+  const addPort = event => {
+    event?.stopPropagation();
     const key = unique(workflow[kind], 'value');
     if (!choose({ ids: [id], field: ['port-name', key] })) return;
     if (kind === 'outputs') data.markUnwired(key, true);
@@ -878,6 +883,16 @@ function Step({ id, data, width, height, inspector = false, children }) {
   const toggleLabel = data.open ? 'Collapse on canvas' : 'Expand on canvas';
   const ask = (path, port, value) => <button type="button" className="quiet expose" disabled={notice?.checking}
     onClick={() => exposePort({ type: 'target', path, port, value })}>Ask for this when run</button>;
+  const runPart = open && step && onRunPart && <button type="button" className={(inspector ? 'primary' : 'quiet') + ' nodrag run-part'} disabled={runningPart} title={data.runPartTitle || 'Run workflow up to this step'}
+    onMouseEnter={() => data.onRunHover(name)} onMouseLeave={() => data.onRunHover('')} onFocus={() => data.onRunHover(name)} onBlur={() => data.onRunHover('')}
+    onClick={event => { event.stopPropagation(); data.onRunHover(''); const invoker = event.currentTarget; press(() => invoker ? onRunPart(name, invoker) : onRunPart(name)); }}>Run to here</button>;
+  const actions = <>
+    {edit && (active || data.open) && <button type="button" className="quiet nodrag expand-card" title={toggleLabel} aria-label={toggleLabel} aria-pressed={data.open}
+      onClick={event => { event.stopPropagation(); toggle(); }}><Icon name={data.open ? 'collapse' : 'expand'} /></button>}
+    {open && (step || canRemoveCard) && <button type="button" className="quiet nodrag danger-text" aria-label={step ? 'Delete step' : 'Remove ' + title + ' card'}
+      title={step ? tip('delete', 'Delete step') : removeTitle} onClick={event => { event.stopPropagation(); remove(); }}><Icon name="delete" /></button>}
+    {inspector && closeInspector}
+  </>;
   const Container = inspector ? 'aside' : 'article';
   const Section = inspector ? 'section' : 'div';
   return <Container ref={card} inert={inspector && data.runInputsOpen || undefined} tabIndex={-1} title={problem || undefined} data-id={inspector ? id : undefined} data-after={!!ordered} data-state={shownRecord?.state}
@@ -890,26 +905,22 @@ function Step({ id, data, width, height, inspector = false, children }) {
         })} /> : open && !step ?
         <Named label="Card title" name={title} onChange={next => { if (next !== title) edit(current => renameBoundaryCard(current, kind, data.cardId, next)); }} />
         : <strong title={problem || (edit && step ? tip('rename', name + ' · double-click to rename') : title)} onDoubleClick={() => edit && step && choose({ ids: [id], field: 'name' })}>{title}</strong>}
-      {emptyBoundary && edit && <button type="button" className="quiet nodrag add-boundary-port" aria-label={addLabel} title={addLabel}
-        onClick={event => { event.stopPropagation(); addPort(); }}>+</button>}
-      {open && step && onRunPart && <button type="button" className={(inspector ? 'primary' : 'quiet') + ' nodrag run-part'} disabled={runningPart} title={data.runPartTitle || 'Run workflow up to this step'}
-        onMouseEnter={() => data.onRunHover(name)} onMouseLeave={() => data.onRunHover('')} onFocus={() => data.onRunHover(name)} onBlur={() => data.onRunHover('')}
-        onClick={event => { event.stopPropagation(); data.onRunHover(''); const invoker = event.currentTarget; press(() => invoker ? onRunPart(name, invoker) : onRunPart(name)); }}>Run to here</button>}
-      {edit && (active || data.open) && <button type="button" className="quiet nodrag expand-card" title={toggleLabel} aria-label={toggleLabel} aria-pressed={data.open}
-        onClick={event => { event.stopPropagation(); toggle(); }}>{inspector ? toggleLabel : data.open ? '↙' : '↗'}</button>}
-      {open && (step || canRemoveCard) && <button type="button" className="quiet nodrag" aria-label={step ? 'Delete step' : 'Remove ' + title + ' card'}
-        title={step ? tip('delete', 'Delete step') : removeTitle} onClick={event => { event.stopPropagation(); remove(); }}><Icon name="delete" /></button>}
-      {inspector && <button type="button" className="quiet close" aria-label="Close" title={tip('close', 'Close')} onClick={() => choose({})}><Icon name="close" /></button>}
+      {emptyBoundary && edit && <button type="button" className="quiet nodrag add-boundary-port" aria-label={addLabel} title={addLabel} onClick={addPort}>+</button>}
+      {!inspector && runPart}
+      {inspector ? <div className="inspector-actions">{actions}</div> : actions}
+      {inspector && step && <div className="inspector-sub"><small title={nodeName(step.use)}>{nodeName(step.use)}</small>{runPart}</div>}
+      {inspector && !step && title !== boundaryKind && <small className="inspector-kind">{boundaryKind} card</small>}
       {step && shownRecord && !inspector && <span className="step-status"><span className={'state ' + shownRecord.state}>{shownRecord.state}</span>{record && <Duration record={shownRecord} />}</span>}
       {inspector && data.scopePreview && <small className="run-scope-hint">{data.scopePreview.steps.size} {data.scopePreview.steps.size === 1 ? 'step' : 'steps'}
         {data.scopePreview.inputs.length ? ' · ' + data.scopePreview.inputs.length + (data.scopePreview.inputs.length === 1 ? ' input' : ' inputs') : ''}</small>}
     </header>
     <div className={inspector ? undefined : 'step-body'}>
     {step ? <>
-      <div className={inspector ? 'inspector-node' : 'node-name'} title={nodeDoc || nodeName(step.use)}><span>{nodeName(step.use)}</span>
-        {!inspector && !stepDoc && nodeDoc && <span className="node-name-doc">· {nodeDoc}</span>}
-        {!inspector && <><span className="after-source" title={edit ? 'Connect to after' : undefined}>{source([name])}</span>
-        <span className="after-target" title={edit ? 'Run after another step' : undefined}>{target(['steps', name, 'after'])}</span></>}</div>
+      {!inspector && <div className="node-name" title={nodeDoc || nodeName(step.use)}><span>{nodeName(step.use)}</span>
+        {!open && !stepDoc && nodeDoc && <span className="node-name-doc">· {nodeDoc}</span>}
+        <span className="after-source" title={edit ? 'Connect to after' : undefined}>{source([name])}</span>
+        <span className="after-target" title={edit ? 'Run after another step' : undefined}>{target(['steps', name, 'after'])}</span></div>}
+      {open && <>{nodeDoc && <p className="node-doc">{nodeDoc}</p>}<Messages items={at('use')} onSecrets={onManageSecrets} onPlugins={onOpenPlugins} /></>}
       {open && edit && <input className="step-note-input nodrag" aria-label="Step note" placeholder="Add a note…" value={docText(step)}
         onFocus={() => { noteVisit.current = {}; }} onChange={event => {
           const doc = event.target.value;
@@ -920,7 +931,6 @@ function Step({ id, data, width, height, inspector = false, children }) {
         }} />}
       {!open && stepDoc && <div className="step-note" title={stepDoc}>{stepDoc}</div>}
       {inspector && children}
-      {open && <><p className="node-doc">{nodeDoc}</p><Messages items={at('use')} onSecrets={onManageSecrets} onPlugins={onOpenPlugins} /></>}
       {open && typeof step.use === 'object' && <InlineEditor {...fieldProps} workflow={step.use} onEdit={(next, group) => edit(current => set(current, ['steps', name, 'use'], next), group)} draftPrefix={(draftPrefix ? draftPrefix + '/' : '') + handle(['steps', name])} onUse={next => propose(current => ({ workflow: set(current, ['steps', name, 'use'], next) }))} label={name} />}
       <Section className={inspector ? 'inspector-section' : undefined}>
         {inspector && <h4>Inputs</h4>}
@@ -983,7 +993,7 @@ function Step({ id, data, width, height, inspector = false, children }) {
           </div>;
         }))}
       </Section>
-    </> : <>{inspector && children}<BoundaryPorts {...{ id, data, open, inspector, fieldProps, click, target, source, at, connectHere, addPort, cards }} /></>}
+    </> : <>{inspector && children}<BoundaryPorts {...{ id, data, open, inspector, fieldProps, click, target, source, at, connectHere, addPort, cards, entries }} /></>}
     </div>
   </Container>;
 }
@@ -1670,7 +1680,25 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, runI
   });
   const selectedNode = nodes.find(node => node.id === selectedId);
   const selectedCard = boundary && selectedNode?.data;
-  const closeInspector = <button type="button" className="quiet close" title={tip('close', 'Close')} onClick={() => choose({})}><Icon name="close" />Close</button>;
+  const stepTarget = selection[0] === 'steps';
+  const after = stepTarget && selection[2] === 'after';
+  const matchedRef = edge && !after && dataEdge(selectedId);
+  const wireRef = edge && !after && (matchedRef?.step ? matchedRef : {
+    step: stepTarget ? scope + '/' + selection[1] : scope,
+    input: stepTarget ? selection.slice(3).join('.') : selection.slice(0, 2).join('.'),
+  });
+  const coversWire = problem => !!wireRef?.step && (problem.step === wireRef.step
+    ? problem.input === wireRef.input || wireRef.input.startsWith(problem.input + '.')
+    : wireRef.step === problem.step + '/' + problem.input || wireRef.step.startsWith(problem.step + '/' + problem.input + '/'));
+  const edgeProblems = !edge || record ? [] : after ? problems(report, scope + '/' + selection[1], 'after') : report.problems.filter(coversWire);
+  const edgeUnchecked = edge && !record && !after && !edgeProblems.length ? (report.unchecked || []).filter(coversWire) : [];
+  const closeInspector = <button type="button" className="quiet close" aria-label="Close" title={tip('close', 'Close')} onClick={() => choose({})}><Icon name="close" /></button>;
+  const cardKind = selectedCard && (boundary.kind === 'inputs' ? 'Inputs' : 'Outputs');
+  const selectedHeader = (step || selectedCard) && <header className="inspector-head">
+    <h3>{step ? name : selectedCard.title}</h3>{closeInspector}
+    {!step && selectedCard.title !== cardKind && <small className="inspector-kind">{cardKind} card</small>}
+  </header>;
+  const pluginDoc = step && (docText(selectedNode?.data.info) || docText(step.use));
   const resultState = stepRun?.removed ? 'removed' : inspected?.state || live?.state || (stepRun?.error ? 'failed' : 'running');
   const resultError = !stepRun?.removed && (stepRun?.error || inspected?.error || live?.error);
   const resultNode = inspected && derived.nodes.find(node => node.id === handle(['steps', inspectedName]))?.data;
@@ -1678,7 +1706,7 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, runI
   const result = stepRunOpen && <Result inert={Result === 'aside' && runInputsOpen || undefined} className={selectedNode || edge ? 'inspector-section step-result' : 'inspector step-result'}>
     <header className="inspector-head step-result-head">
       <h3 tabIndex={-1}>{showOutputs ? 'Run outputs' : <>{selectedNode && 'Step Result · '}{inspectedName || stepRun.step || 'Step Result'}</>}</h3>
-      {onDismissStepRun && <button type="button" className="quiet close" title="Dismiss" onClick={onDismissStepRun}><Icon name="close" />Dismiss</button>}
+      {onDismissStepRun && <button type="button" className="quiet close" title="Dismiss" onClick={onDismissStepRun}>Dismiss</button>}
     </header>
     <div className="step-result-meta">
       <span className={'state ' + resultState}>{resultState}</span>
@@ -1784,32 +1812,37 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, runI
       {onEdit && popup && <QuickAdd {...popup} catalog={catalog} definition={definition} workflowName={workflowName} revision={revision} busy={!!notice?.checking} active={active}
         availablePlugins={availablePlugins} onAddPlugin={onAddPlugin} onChoose={pick} onClose={dismissPopup}
         onExpose={at => { if (exists(popup.from)) exposePort(popup.from, at); closePopup(); }} />}
-      {onEdit && !record && selectedNode && <Step key={selectedId} id={selectedId} data={selectedNode.data} inspector>{result}</Step>}
+      {onEdit && !record && selectedNode && <Step key={selectedId} id={selectedId} data={selectedNode.data} inspector closeInspector={closeInspector}>{result}</Step>}
       {edge && <aside inert={runInputsOpen || undefined} className={onEdit ? 'inspector editor-inspector' : 'inspector'} data-id={selectedId}>
         <header className="inspector-head"><h3>Connection</h3>{closeInspector}</header>
         <section className="inspector-section">
-          <p><code>{(edge.data.from || parseHandle(edge.sourceHandle)).join('.')}</code> → <code>{selection.slice(selection[0] === 'steps' ? 1 : 0).join('.')}</code></p>
+          {after ? <p>{selection[1]} runs after {parseHandle(edge.sourceHandle)[0]}</p>
+            : <p><code>{(edge.data.from || parseHandle(edge.sourceHandle)).join('.')}</code> → <code>{selection.slice(stepTarget ? 1 : 0).join('.')}</code></p>}
+          <Messages items={edgeProblems} onSecrets={onManageSecrets} onPlugins={onOpenPlugins} />
+          {edgeUnchecked.map((item, i) => <p className="unchecked" key={i}>{item.message}</p>)}
           {onEdit && <button type="button" title={tip('delete', 'Delete connection')} onClick={() => remove()}>Delete connection</button>}
         </section>{result}
       </aside>}
       {!selectedNode && !edge && result}
       {readOnlyMode === 'plugin' && !onEdit && !record && selectedNode && <aside inert={runInputsOpen || undefined} className="inspector editor-inspector" data-id={selectedId}>
-        <header className="inspector-head"><h3>{step ? name : selectedCard.title}</h3>{closeInspector}</header>
-        {step && <><strong>{nodeName(step.use)}</strong>{stepDoc && <p className="node-doc">{stepDoc}</p>}<p>{docText(selectedNode.data.info) || docText(step.use)}</p></>}
+        {selectedHeader}
+        {step && <><p className="inspector-node">{nodeName(step.use)}</p>{stepDoc && <p>{stepDoc}</p>}{pluginDoc && <p className="node-doc">{pluginDoc}</p>}</>}
         {(step ? ['inputs', 'outputs'] : [boundary.kind]).map(kind => <section key={kind} className="inspector-section">
-          <h4>{kind === 'inputs' ? 'Inputs' : 'Outputs'}</h4>
+          {step && <h4>{kind === 'inputs' ? 'Inputs' : 'Outputs'}</h4>}
+          {!step && !Object.keys(selectedCard.ports).length && <small className="empty-outputs">No {kind}</small>}
           {Object.entries(step ? selectedNode.data[kind] : selectedCard.ports).map(([key, port]) => {
             const description = !step && kind === 'outputs' ? workflowDescription(report)?.outputs?.[key] : port;
             const value = step ? step.in?.[key] : kind === 'inputs' ? port?.default : port;
             return <div className="inspector-port" key={key}>
               <FieldLabel label={key} port={description || 'any'} />
-              {(!step || kind === 'inputs') && (value === undefined ? <small>{step ? 'Not filled' : 'No default'}</small> : <Value value={value} port={description} />)}
+              {(!step || kind === 'inputs') && (value === undefined ? <small>{step ? 'Not filled' : 'No default'}</small>
+                : reference(value) ? linkedValue(value, workflow, onJumpReference) : <Value value={value} port={description} />)}
             </div>;
           })}
         </section>)}
       </aside>}
-      {record && selectedNode && (step || selectedCard) && <aside className="inspector">
-        <header className="inspector-head"><h3>{step ? name : selectedCard.title}</h3>{closeInspector}</header>
+      {record && selectedNode && (step || selectedCard) && <aside inert={runInputsOpen || undefined} className="inspector">
+        {selectedHeader}
         {step ? <>
           <div className="step-result-meta">
             {child && <><span className={'state ' + child.state}>{child.state}</span><Duration record={child} /></>}
@@ -1817,12 +1850,12 @@ function CanvasView({ workflow, workflowName = '', catalog, onEdit, record, runI
           </div>
           <p className="inspector-node">{nodeName(step.use)}</p>
           {stepDoc && <p className="node-doc">{stepDoc}</p>}
-          {child?.error && <p className="problem">{child.error}</p>}
+          {child?.error && <p className="problem">{child.error}<DiagnosticAction message={child.error} onSecrets={onManageSecrets} onPlugins={onOpenPlugins} /></p>}
           {child && stepValues(child, selectedNode.data, name, runId, runPath, onUse, onCall && (key => onCall([...(record.workflow ? [name] : []), key])))}
-        </> : <>
+        </> : <section className="inspector-section">
           <Value runId={runId} scope={[runPath, boundary.kind, selectedId]} value={boundaryCards(workflow, boundary.kind).length === 1 ? record[boundary.kind] : Object.fromEntries(
             Object.keys(selectedCard.ports).filter(key => Object.hasOwn(record[boundary.kind] || {}, key)).map(key => [key, record[boundary.kind][key]]))}
-            port={{ fields: workflowDescription(report)?.[boundary.kind] }} /></>}
+            port={{ fields: workflowDescription(report)?.[boundary.kind] }} /></section>}
       </aside>}
       {extracting && <Dialog className="run-inputs extract-dialog" label="Make a node" onClose={() => { if (!extracting.busy) setExtracting(null); }}>
         <form onSubmit={submitExtract}>

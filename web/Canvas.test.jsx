@@ -5,6 +5,7 @@ import { createPortal } from 'react-dom';
 import { afterEach, expect, it, vi } from 'vitest';
 import { getNodesBounds, getViewportForBounds, ReactFlow } from '@xyflow/react';
 import { Canvas, Field, hasUnwiredOutputs, useProposal } from './Canvas';
+import { Icon } from './Icon';
 import { NodeList } from './NodeList';
 import { DiagnosticAction, Dialog, useReply, addSecretName, removeSecretName, invalidateSecrets } from './ui';
 import { NewSecretDialog, Secrets } from './Secrets';
@@ -569,6 +570,19 @@ function stepCard(tree, name) {
   return mount({ type: flow.nodeTypes.step, props: flow.nodes.find(node => node.data.name === name) })();
 }
 
+function cardMarkup(tree, id) {
+  const { nodes, nodeTypes: { step: Card } } = drawing(tree);
+  return renderToStaticMarkup(<Card {...nodes.find(node => node.id === id)} />);
+}
+
+function closeInspector(tree) {
+  const close = byClass(tree, 'close');
+  expect(close.props).toMatchObject({ 'aria-label': 'Close', children: { type: Icon, props: { name: 'close' } } });
+  expect(close.props.title).toContain('Close');
+  expect(renderToStaticMarkup(close)).not.toContain('<title');
+  close.props.onClick();
+}
+
 it('keeps malformed inline boxes inspectable and replaceable without mounting their canvas', () => {
   const nullPort = { inputs: { x: null } };
   for (const use of [{ steps: { bad: null } }, { doc: 123 }, { steps: { bad: { use: 'read', doc: 123 } } },
@@ -597,6 +611,7 @@ it('ignores non-string notes and inline descriptions on cards and in inspectors'
   const render = select(id, { workflow: flow, onEdit: edit });
   const panel = mount(inspector(render()))(), note = byClass(panel, 'step-note-input');
   expect(note.props.value).toBe('');
+  expect(byClass(panel, 'node-doc')).toBeUndefined();
   note.props.onBlur();
   expect(edit).not.toHaveBeenCalled();
   inspector(render()).props.data.choose({});
@@ -1170,6 +1185,10 @@ it('groups note edits by focus and restores the node hint when the note is clear
   const line = byClass(stepCard(render({ workflow: cleared }), 'read'), 'node-name');
   expect(line.props.title).toBe('Read a page');
   expect(renderToStaticMarkup(byClass(line, 'node-name-doc'))).toContain('· Read a page');
+  step.props.data.toggle();
+  const expanded = stepCard(render({ workflow: cleared }), 'read');
+  expect(byClass(expanded, 'node-name-doc')).toBeUndefined();
+  expect(byClass(expanded, 'node-doc').props.children).toBe('Read a page');
 });
 
 it('trims notes on blur in the same undo group and ignores whitespace-only notes', () => {
@@ -1445,9 +1464,79 @@ it('routes long wires around intervening cards and spotlights hovered and select
   const panel = byClass(render(), 'inspector');
   expect(renderToStaticMarkup(panel)).toContain('inputs.page</code> → <code>print.in.url');
   expect(button(panel, 'Delete connection')).toBeUndefined();
-  byClass(panel, 'close').props.onClick();
+  closeInspector(byClass(panel, 'inspector-head'));
   expect(byClass(render(), 'inspector')).toBeUndefined();
   expect(drawing(render()).edges.every(edge => !/highlighted|dimmed/.test(edge.className))).toBe(true);
+});
+
+function connectionMarkup(render, path, props) {
+  drawing(render(props)).onEdgeClick(null, { id: handle(path) });
+  const html = renderToStaticMarkup(byClass(render(props), 'inspector'));
+  expect(html).toContain('<h3>Connection</h3>');
+  return html;
+}
+
+it('describes ordering wires and limits diagnostics to the selected connection target', async () => {
+  const flow = { ...workflow, steps: { ...workflow.steps, send: { use: 'send', after: ['read'], in: { text: '=read.body' } } } };
+  const render = select(handle(['steps', 'send']), { workflow: flow, onEdit: vi.fn() });
+  const after = ['steps', 'send', 'after', 0], input = ['steps', 'send', 'in', 'text'], output = ['outputs', 'wired'];
+  await check(render, { ...emptyReport, references: [input, output].map(path => ({ path, from: ['read', 'body'], bad: true })),
+    problems: [
+      { step: '(inline)/send', input: 'after', message: 'Invalid ordering' },
+      { step: '(inline)/send', input: 'text', message: 'Invalid message' },
+      { step: '(inline)', input: 'outputs.wired', message: 'Invalid return' },
+    ] });
+  const connection = path => {
+    const html = connectionMarkup(render, path);
+    expect(html.match(/class="problem"/g)).toHaveLength(1);
+    return html;
+  };
+  expect(connection(after)).toMatch(/send runs after read.*Invalid ordering/);
+  expect(connection(input)).toMatch(/read\.body.*send\.in\.text.*Invalid message/);
+  expect(connection(output)).toMatch(/read\.body.*outputs\.wired.*Invalid return/);
+  expect(connectionMarkup(render, after, { record: { workflow: flow } })).not.toContain('Invalid ordering');
+});
+
+it.each(['headers', 'do'])('isolates sibling wires under %s and includes problems on their parent', async key => {
+  const fields = { good: '=read.body', bad: '=read.body' }, boxed = key === 'do';
+  const value = boxed ? { use: 'deliver', in: fields } : fields;
+  const flow = { steps: { ...workflow.steps, send: { use: 'send', in: { [key]: value } } } };
+  const step = '(inline)/send', path = ['steps', 'send', 'in', key];
+  const [good, bad] = Object.keys(fields).map(name => ({
+    step: boxed ? step + '/do' : step, input: boxed ? name : 'headers.' + name,
+    path: boxed ? [...path, 'in', name] : [...path, name], from: ['read', 'body'],
+  }));
+  for (const parent of [false, true]) {
+    const render = select(handle(['steps', 'send']), { workflow: flow, onEdit: vi.fn() });
+    const problems = [{ step: bad.step, input: bad.input, message: 'Bad sibling' }];
+    if (parent) problems.push({ step, input: key, message: 'Bad parent' });
+    await check(render, { ...emptyReport, references: [{ ...good, bad: parent }, { ...bad, bad: true }], problems });
+    const html = connectionMarkup(render, good.path);
+    expect(html).not.toContain('Bad sibling');
+    expect(html.includes('Bad parent')).toBe(parent);
+    expect(connectionMarkup(render, bad.path)).toContain('Bad sibling');
+  }
+});
+
+it('shows unchecked notices only for wires without errors and hides both in history', async () => {
+  const flow = { ...workflow, steps: { read: { use: 'read', in: { headers: { name: '=inputs.page', id: '=inputs.page' } } } } };
+  const render = select(handle(['steps', 'read']), { workflow: flow, onEdit: vi.fn() });
+  const [dashed, bad] = ['name', 'id'].map(key => ({
+    path: ['steps', 'read', 'in', 'headers', key], from: ['inputs', 'page'], unchecked: true, bad: key === 'id',
+  }));
+  const step = '(inline)/read', record = { id: 'saved', workflow: flow };
+  await check(render, { ...emptyReport, references: [dashed, bad],
+    unchecked: [{ step, input: 'headers.name', message: 'Check name at runtime' }, { step, input: 'headers.id', message: 'Check id at runtime' }],
+    problems: [{ step, input: 'headers.id', message: 'Invalid id' }] });
+  expect(drawing(render()).edges.find(edge => edge.id === handle(dashed.path)).className).toContain('unchecked');
+  const notice = connectionMarkup(render, dashed.path), error = connectionMarkup(render, bad.path);
+  expect(notice).toContain('<p class="unchecked">Check name at runtime</p>');
+  expect(notice).not.toMatch(/Check id at runtime|Invalid id/);
+  expect(error).toContain('Invalid id');
+  expect(error).not.toContain('unchecked');
+  for (const { path } of [dashed, bad]) {
+    expect(connectionMarkup(render, path, { record })).not.toMatch(/unchecked|problem|at runtime|Invalid id/);
+  }
 });
 
 it('fits the routed lane margins for included connections only', () => {
@@ -1806,6 +1895,97 @@ it('cancels card checks on Escape with Inputs open or closed and on either drawe
   }
 });
 
+it('groups icon-only expand and close actions with the editable step or card title', () => {
+  for (const path of [['steps', 'read'], ['inputs'], ['outputs']]) {
+    const id = handle(path), render = select(id, { onEdit: vi.fn() });
+    for (const open of [false, true]) {
+      const tree = render(), head = byClass(mount(inspector(tree))(), 'inspector-head');
+      expect(renderToStaticMarkup(head)).toContain(path[0] === 'steps' ? 'aria-label="Step name"' : 'aria-label="Card title"');
+      const actions = byClass(head, 'inspector-actions'), toggle = byClass(actions, 'expand-card');
+      const label = open ? 'Collapse on canvas' : 'Expand on canvas';
+      expect(toggle.props).toMatchObject({ title: label, 'aria-label': label, 'aria-pressed': open,
+        children: { type: Icon, props: { name: open ? 'collapse' : 'expand' } } });
+      const iconButton = renderToStaticMarkup(toggle);
+      expect(iconButton).toContain('<path d="');
+      expect(cardMarkup(tree, id)).toContain(iconButton);
+      if (open) closeInspector(actions);
+      else toggle.props.onClick({ stopPropagation() {} });
+    }
+    expect(inspector(render())).toBeUndefined();
+  }
+});
+
+it.each(['inputs', 'outputs'])('explains empty %s only in the inspector and offers a single add action', kind => {
+  const id = handle([kind]), render = select(id, { workflow: { steps: workflow.steps }, onEdit: vi.fn() });
+  const panel = inspector(render()), html = renderToStaticMarkup(panel);
+  const add = kind === 'inputs' ? '+ Add input' : '+ Add output';
+  expect(html).not.toContain('inspector-kind');
+  expect(html).toContain(kind === 'inputs' ? 'Add an input to ask for a value' : 'Add an output to give back a value');
+  expect(html).toMatch(/class="empty-state".*class="add-port/);
+  expect(html.match(/\+ Add (?:input|output)/g)).toEqual([add]);
+  expect(html).not.toContain('+ New');
+  panel.props.data.toggle();
+  const card = cardMarkup(render(), id);
+  expect(card).toContain(add);
+  expect(card).not.toMatch(/empty-state|\+ New/);
+});
+
+it.each(['inputs', 'outputs'])('identifies a renamed %s card and removes it from the header when empty', kind => {
+  const flow = { ...workflow, view: { cards: { [kind]: [{ id: 'extra', title: 'Settings', ports: [] }] } } };
+  const edit = vi.fn(), render = select(boundaryCardNodeId(kind, 'extra'), { workflow: flow, onEdit: edit });
+  const header = byClass(mount(inspector(render()))(), 'inspector-head');
+  expect(renderToStaticMarkup(header)).toMatch(/value="Settings".*inspector-kind/);
+  expect(renderToStaticMarkup(byClass(header, 'inspector-kind'))).toContain(kind === 'inputs' ? 'Inputs card' : 'Outputs card');
+  const remove = find(header, el => el.props?.['aria-label'] === 'Remove Settings card');
+  expect(remove.props.title).toBe('Remove empty card');
+  remove.props.onClick({ stopPropagation() {} });
+  expect(boundaryCards(edit.mock.calls[0][0](flow), kind)).toHaveLength(1);
+});
+
+it('keeps object subports and output socket hints on the expanded canvas only', () => {
+  const flow = { inputs: { options: { kind: 'object', type: 'object', fields: { count: { kind: 'number', type: 'number' } } } },
+    steps: workflow.steps, outputs: { result: '' } };
+  for (const kind of ['inputs', 'outputs']) {
+    const id = handle([kind]), render = select(id, { workflow: flow, onEdit: vi.fn() });
+    const { data } = inspector(render()).props;
+    if (kind === 'outputs') data.markUnwired('result', true);
+    data.toggle();
+    const tree = render(), panel = renderToStaticMarkup(inspector(tree)), card = cardMarkup(tree, id);
+    if (kind === 'inputs') {
+      expect(panel).not.toContain('sub-port');
+      expect(card).toMatch(/sub-port.*type-dot.*count/);
+    } else {
+      expect(panel).toContain('Connect step output');
+      expect(panel).not.toContain('or drag a line to the dot');
+      expect(card).toMatch(/Connect step output.*or drag a line to the dot/);
+    }
+  }
+});
+
+it('keeps the optional marker on a default without repeating the input type', () => {
+  const flow = { inputs: { page: { type: 'text', optional: true } } };
+  const tree = select(handle(['inputs']), { workflow: flow, onEdit: vi.fn() })();
+  const port = renderToStaticMarkup(byClass(boundary(tree), 'inspector-port'));
+  expect(port).toContain('<span title="Default">Default</span><small>optional</small>');
+  expect(port).not.toContain('type-dot');
+});
+
+it.each(['inputs', 'outputs'])('lists only existing %s groups and creates a card from the footer', kind => {
+  const edit = vi.fn(), render = select(handle([kind]), { onEdit: edit });
+  const ports = boundary(render()), cards = boundaryCards(workflow, kind);
+  const group = find(ports, el => el.type === 'select' && el.props['aria-label'] === 'Card group');
+  expect(group.props.children).toMatchObject(cards.map(card => ({ type: 'option', props: { value: card.cardId } })));
+  expect(renderToStaticMarkup(group)).not.toContain('+ New');
+  const footer = byClass(ports, 'card-controls'), create = find(footer, el => el.type === 'button');
+  expect(renderToStaticMarkup(footer).match(/\+ New \w+ card/g)).toEqual(['+ New ' + cards[0].title + ' card']);
+  const stopPropagation = vi.fn();
+  create.props.onClick({ stopPropagation });
+  expect(stopPropagation).toHaveBeenCalledOnce();
+  const next = edit.mock.calls[0][0](workflow), added = boundaryCards(next, kind);
+  expect(added).toMatchObject([...cards, { ports: [] }]);
+  expect(inspector(render({ workflow: next })).props).toMatchObject({ id: added.at(-1).nodeId, data: { focus: 'title' } });
+});
+
 it('edits each boundary in the inspector with compact cards, moves, type and output pickers', () => {
   for (const kind of ['inputs', 'outputs']) {
     const input = kind === 'inputs', title = input ? 'Inputs' : 'Outputs';
@@ -1816,7 +1996,12 @@ it('edits each boundary in the inspector with compact cards, moves, type and out
     const html = renderToStaticMarkup(inspector);
     expect(html).toContain('inspector editor-inspector');
     expect(html).toContain('aria-label="Card title"');
-    expect(html).toContain('aria-label="Card group"');
+    const port = renderToStaticMarkup(byClass(boundary(tree), 'inspector-port'));
+    expect(port).toMatch(input ? /aria-label="Name".*aria-label="Input type".*>Default<.*aria-label="Card group"/
+      : /aria-label="Name".*>Value<.*aria-label="Card group"/);
+    expect(port).not.toMatch(/type-dot|(?:Default|Value)<\/span><small/);
+    expect(html).toMatch(/class="add-port.*class="card-controls/);
+    expect(html).not.toContain('aria-label="Remove ');
     expect(html).toContain('+ New ' + title + ' card');
     expect(html).toContain('Move to ' + title);
     expect(html).toContain(input ? 'aria-label="Input type"' : 'aria-label="JSON value"');
@@ -1842,7 +2027,7 @@ it('protects populated primary boundaries and promotes a pinned secondary when t
   const flow = drawing(render({ workflow: empty }));
   const secondary = flow.nodes.find(node => node.data.title === 'Settings');
   secondary.data.toggle();
-  const header = mount(inspector(render({ workflow: empty })))();
+  const header = byClass(mount(inspector(render({ workflow: empty })))(), 'inspector-head');
   const remove = find(header, el => el.props?.['aria-label'] === 'Remove Inputs card');
   expect(remove.props.title).toContain('Promote Settings');
   remove.props.onClick({ stopPropagation() {} });
@@ -1976,11 +2161,13 @@ it('keeps the fits path through list indices and object fields', () => {
   expect(find(row, el => el.type === Field).props.fitsPath).toEqual(['in', 'fn', '0', 'g']);
 });
 
-it('keeps step results in a single editor and filters recorded values to the selected input card', () => {
+it('keeps step results in a single editor and filters recorded values to the selected input card', async () => {
   const id = handle(['steps', 'read']), values = { page: 'home', key: 'private' };
   const record = { workflow, inputs: values, steps: { read: { state: 'done', inputs: {}, outputs: { body: 'hello' } } } };
-  const editor = select(id, { workflow: { ...workflow, outputs: {} }, onEdit: vi.fn(), onRunPart: vi.fn(), stepRun: { step: 'read', record } })();
-  const result = renderToStaticMarkup(find(editor, el => el.props?.inspector));
+  const render = select(id, { workflow: { ...workflow, outputs: {} }, onEdit: vi.fn(), onRunPart: vi.fn(), stepRun: { step: 'read', record } });
+  await check(render, { ...emptyReport, problems: [{ step: '(inline)/read', input: 'use', message: 'Check this node' }] });
+  const editor = render(), result = renderToStaticMarkup(inspector(editor));
+  expect(result).toMatch(/node-doc">Read a page.*class="problem".*Check this node.*step-note-input.*Step Result/);
   expect(result).toMatch(/Run to here.*Returned.*hello.*Received.*Give this back/);
   expect(result).toMatch(/<h3 tabindex="-1">Step Result.*value-kv.*value-scalar.*hello.*<details class="step-result-received"><summary>Received<\/summary>.*<h4>Inputs/);
   expect(find(editor, el => el.props?.className === 'inspector step-result')).toBeUndefined();
@@ -1988,10 +2175,76 @@ it('keeps step results in a single editor and filters recorded values to the sel
   const html = renderToStaticMarkup(find(run, el => el.type === 'aside'));
   expect(html).toMatch(/Settings.*home/);
   expect(html).not.toContain('private');
-  const plugin = select(id, { readOnlyMode: 'plugin' })();
-  const details = renderToStaticMarkup(find(plugin, el => el.type === 'aside'));
-  expect(details).toMatch(/Read a page.*Outputs.*body/);
+});
+
+it('uses text-only Dismiss buttons for embedded and standalone step results', () => {
+  const dismiss = vi.fn(), stepRun = { step: 'read', id: 'preview' };
+  const render = select(handle(['steps', 'read']), { onEdit: vi.fn(), stepRun, onDismissStepRun: dismiss });
+  for (const type of ['section', 'aside']) {
+    const tree = render(), result = byClass(tree, 'step-result');
+    expect(result.type).toBe(type);
+    const header = byClass(result, 'step-result-head');
+    expect(renderToStaticMarkup(header)).not.toContain('<svg');
+    button(header, 'Dismiss').props.onClick();
+    if (type === 'section') drawing(tree).onPaneClick();
+  }
+  expect(dismiss).toHaveBeenCalledTimes(2);
+});
+
+it('labels the plugin node and shows empty boundaries without duplicate headings', () => {
+  const props = { workflow: { steps: workflow.steps }, readOnlyMode: 'plugin' };
+  const render = select(handle(['steps', 'read']), props);
+  const panel = byClass(render(), 'inspector'), details = renderToStaticMarkup(panel);
+  expect(details).toMatch(/inspector-node">read<.*Read a page.*Inputs.*Outputs.*body/);
+  expect(details).toMatch(/type-dot.*type-text.*body/);
   expect(details).not.toContain('Delete step');
+  closeInspector(byClass(panel, 'inspector-head'));
+  expect(byClass(render(), 'inspector')).toBeUndefined();
+  for (const kind of ['inputs', 'outputs']) {
+    const card = byClass(select(handle([kind]), props)(), 'inspector');
+    expect(renderToStaticMarkup(card)).toContain('No ' + kind);
+    expect(find(card, el => el.type === 'h4')).toBeUndefined();
+  }
+});
+
+it.each(['inputs', 'outputs'])('identifies only renamed %s cards in plugin and history headers', kind => {
+  const title = kind === 'inputs' ? 'Inputs' : 'Outputs';
+  const flow = set(workflow, ['view', 'cards', kind, 0, 'title'], 'Settings');
+  const record = { workflow: flow, inputs: { page: 'home' }, outputs: { answer: 'hello' } };
+  for (const mode of [{ readOnlyMode: 'plugin' }, { record }]) {
+    const header = id => byClass(select(id, { workflow: flow, ...mode })(), 'inspector-head');
+    const [primary, renamed] = boundaryCards(flow, kind);
+    expect(byClass(header(primary.nodeId), 'inspector-kind')).toBeUndefined();
+    const details = header(renamed.nodeId);
+    expect(find(details, el => el.type === 'h3').props.children).toBe('Settings');
+    expect(renderToStaticMarkup(byClass(details, 'inspector-kind'))).toContain(title + ' card');
+  }
+});
+
+it('omits blank plugin descriptions and jumps from linked inputs to their producer', () => {
+  const flow = { steps: { ...workflow.steps, show: { use: 'display', in: { text: '=read.body' } } } };
+  const render = select(handle(['steps', 'show']), { workflow: flow, readOnlyMode: 'plugin' });
+  const panel = byClass(render(), 'inspector'), link = byClass(panel, 'ref-link');
+  expect(renderToStaticMarkup(panel)).not.toMatch(/<p><\/p>|node-doc/);
+  expect(renderToStaticMarkup(link)).toContain('=read.body');
+  link.props.onClick();
+  expect(byClass(render(), 'inspector').props['data-id']).toBe(handle(['steps', 'read']));
+  expect(renderToStaticMarkup(byClass(render(), 'node-doc'))).toContain('Read a page');
+});
+
+it('disables the history inspector under run inputs and offers a repair beside the step error', () => {
+  const onManageSecrets = vi.fn(), error = 'Secret "token" is not stored';
+  const record = { workflow, steps: { read: { state: 'failed', error } } };
+  const render = select(handle(['steps', 'read']), { record, onManageSecrets });
+  expect(byClass(render({ runInputsOpen: true }), 'inspector').props.inert).toBe(true);
+  const panel = byClass(render(), 'inspector'), problem = byClass(panel, 'problem');
+  expect(panel.props.inert).toBeFalsy();
+  expect(renderToStaticMarkup(problem)).toMatch(/is not stored.*Open Secrets/);
+  const action = find(problem, el => el.type === DiagnosticAction);
+  DiagnosticAction(action.props).props.onClick();
+  expect(onManageSecrets).toHaveBeenCalledExactlyOnceWith('token');
+  closeInspector(byClass(panel, 'inspector-head'));
+  expect(byClass(render(), 'inspector')).toBeUndefined();
 });
 
 it.each(['failed', 'interrupted'])('jumps to the first %s call without moving calls out of order', state => {
@@ -2137,13 +2390,15 @@ it('restores a manual live pick after a child Call remount and filters out delet
 });
 
 it('previews the upstream steps, consumed Inputs card and data edges on Run to here hover', async () => {
-  const flow = { ...workflow, steps: { read: { use: 'read', in: { page: '=inputs.page' } }, send: { use: 'send', in: { text: '=read.body' } } } };
+  const flow = { ...workflow, steps: { read: { use: 'read', in: { page: '=inputs.page' } }, send: { use: 'mail.send', in: { text: '=read.body' } } } };
   const render = select(handle(['steps', 'send']), { workflow: flow, onEdit: vi.fn(), onRunPart: vi.fn() });
   await check(render, { ...emptyReport, references: [
     { path: ['steps', 'read', 'in', 'page'], from: ['inputs', 'page'] },
     { path: ['steps', 'send', 'in', 'text'], from: ['read', 'body'] },
   ] });
-  const run = button(mount(inspector(render()))(), 'Run to here');
+  const head = byClass(mount(inspector(render()))(), 'inspector-head'), sub = byClass(head, 'inspector-sub');
+  expect(renderToStaticMarkup(sub)).toContain('>mail.send</small>');
+  const run = button(sub, 'Run to here');
   run.props.onMouseEnter();
   const preview = drawing(render());
   expect(preview.nodes.filter(node => node.data.inRunScope).map(node => node.id)).toEqual([

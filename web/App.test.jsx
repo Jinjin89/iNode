@@ -90,7 +90,6 @@ vi.mock('./When', async original => ({ ...await original(), When: props => { har
 vi.mock('./Secrets', () => ({ NewSecretDialog: () => null, Secrets: props => { harness.secretsProps = props; return null; } }));
 vi.mock('./Runs', () => ({ Runs: () => null }));
 vi.mock('./Value', () => ({ Duration: () => null, Value: () => null }));
-vi.mock('./Guide', () => ({ Guide: () => null }));
 vi.mock('./Plugins', async original => {
   const plugins = await original();
   return { ...plugins, inspectSourceWith: vi.fn(plugins.inspectSourceWith) };
@@ -100,6 +99,8 @@ vi.mock('./Icon', () => ({ Icon: () => null }));
 import { Plugins, PluginInspection, inspectSourceWith } from './Plugins';
 import { App } from './App';
 import { Canvas, hasUnwiredOutputs } from './Canvas';
+import { Guide } from './Guide';
+import { Icon } from './Icon';
 import { DiagnosticAction } from './ui';
 import { When } from './When';
 import { Runs } from './Runs';
@@ -2676,6 +2677,20 @@ it('covers the narrow canvas only while inputs are open and reveals the report f
 const button = label => findProps(harness.rendered, el => el.type === 'button' && el.props.children === label);
 const screenProps = type => findProps(harness.rendered, el => el.type === type);
 const runField = name => findProps(runForm()?.children, el => el.props?.label === name);
+
+it('dismisses the Guide from its icon-only close button and resets the toolbar toggle', () => {
+  renderApp();
+  button('Guide').onClick();
+  renderApp();
+  expect(button('Guide')['aria-expanded']).toBe(true);
+  const guide = Guide(screenProps(Guide));
+  const close = findProps(guide, el => el.type === 'button' && el.props['aria-label'] === 'Close guide');
+  expect(close.children).toMatchObject({ type: Icon, props: { name: 'close' } });
+  close.onClick();
+  renderApp();
+  expect(screenProps(Guide)).toBeNull();
+  expect(button('Guide')['aria-expanded']).toBe(false);
+});
 
 async function openSaved(workflow, report = emptyReport) {
   renderApp();
