@@ -1,0 +1,9 @@
+doc: Ask Oh My Pi for a JSON object matching a schema, optionally giving it read-only access to a folder.
+inputs:
+  prompt: text
+  schema: object
+  dir: {type: text, optional: true}
+  model: {type: text, optional: true}
+  effort: {type: text, optional: true}
+outputs: {data: object}
+run: [python3, -I, -B, agent.py, extract]

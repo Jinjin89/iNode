@@ -112,7 +112,7 @@ answer:
 - It receives `{messages, tools}`. A message is `{role, text}` with role `user`, `assistant`, `tool` or `system`; an assistant message carries its `calls`, a tool message the `id` of the call it answers. A tool is `{name, description, parameters}`, `parameters` being a JSON Schema of its input.
 - It returns `{text, calls}`, each call `{id, name, input}` with `name` exactly as given in `tools`. A reply with no calls ends the step and its `text` is the result; `max` model calls without one fails.
 
-The official `starter:claude`, `starter:codex` and `starter:agy` plugins provide standalone `ask`, `extract` and `edit` nodes that run locally installed command-line agents with their own tool loops and existing logins. Use an absolute, `~/` or project-relative path for `dir` (excluding `/`, `$HOME`, the project folder and its parents, paths through `..` or `.inode`, and folders containing `.inode`) — `ask` and `extract` run in an empty temporary folder if `dir` is empty, and `edit` requires `dir` and creates the folder if missing.
+The official `starter:claude`, `starter:codex`, `starter:agy` and `starter:omp` plugins provide standalone `ask`, `extract` and `edit` nodes that run locally installed command-line agents with their own tool loops and existing logins. Use an absolute, `~/` or project-relative path for `dir` (excluding `/`, `$HOME`, the project folder and its parents, paths through `..` or `.inode`, and folders containing `.inode`) — `ask` and `extract` run in an empty temporary folder if `dir` is empty, and `edit` requires `dir` and creates the folder if missing.
 
 ## Program node
 
@@ -151,7 +151,7 @@ A **plugin** is a set of nodes named `<plugin>.<node>`. It is trusted code runni
 |---|---|
 | An OpenAPI 3 document, file or URL | One node per API operation, returning `{status, body, files}` (`body` typed when 2xx JSON schemas agree); an HTTP error fails the run. |
 | An MCP server command, such as `npx -y @modelcontextprotocol/server-filesystem ~/notes` | One node per tool, returning `{text, response, files}`. |
-| A plugin folder, git URL or built-in starter (`starter:openai`, `starter:claude`, `starter:codex`, `starter:agy`) | Its `*.flow` workflows and `nodes/*.node` nodes. |
+| A plugin folder, git URL or built-in starter (`starter:openai`, `starter:claude`, `starter:codex`, `starter:agy`, `starter:omp`) | Its `*.flow` workflows and `nodes/*.node` nodes. |
 
 `inode add <source>` requires terminal confirmation. For automation, pass one single-quoted JSON object. For adapters, fill the `preparation.editable` fields in `preparation.input`. Run `inode plugins inspect` on the final answers and show the user. Copy the returned `revision` into the `inode add` object to pin the approved source.
 

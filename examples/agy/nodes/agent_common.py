@@ -145,9 +145,14 @@ def resume_session(token, vendor, dir_hash):
 def classify_failure(binary, status_label, private_text):
     # Only local labels and recognized status codes may appear in the run history.
     if not re.fullmatch(r"exit status -?\d{1,3}|provider error|turn\.failed|incomplete turn|"
-                        r"status (?:WAITING|ERROR|FAILED|CANCELED)", status_label):
+                        r"status (?:WAITING|ERROR|FAILED|CANCELED|ABORTED)", status_label):
         status_label = "provider error"
     lower = private_text.lower()
+    if (any(s in lower for s in ("unknown model", "invalid model", "model not found", "unsupported model",
+                                 "invalid effort", "invalid --thinking", "unexpected argument",
+                                 "unknown option", "unknown flag", "unknown provider"))
+            or re.search(r"\bmodel\b[^\n]{0,120}\bnot found\b", lower)):
+        return f"{binary} rejected the model, effort, or CLI option ({status_label}); check inputs and CLI version"
     if any(s in lower for s in ("not logged in", "sign in", "login", "unauthorized", "authentication",
                                 "not authenticated", "invalid credentials", "invalid api key", "api key")):
         return f"{binary} authentication failed ({status_label}); run '{binary}' in a terminal to sign in"
@@ -156,16 +161,16 @@ def classify_failure(binary, status_label, private_text):
     if any(s in lower for s in ("auto-denied", "auto denied", "denied by", "permission_denied",
                                 "tool denied", "write denied", "action denied", "approval denied")):
         return f"{binary} denied a requested tool or approval ({status_label}); adjust the prompt or folder"
-    if any(s in lower for s in ("rate limit", "quota", "too many requests", "429", "billing", "credit")):
+    if any(s in lower for s in ("rate limit", "quota", "too many requests", "429", "billing", "credit",
+                                "cost cap", "max-cost")):
         return f"{binary} hit a rate or quota limit ({status_label}); try again later"
-    if any(s in lower for s in ("unknown model", "invalid model", "model not found", "unsupported model",
-                                "invalid effort", "unexpected argument", "unknown option")):
-        return f"{binary} rejected the model, effort, or CLI option ({status_label}); check inputs and CLI version"
-    if any(s in lower for s in ("session not found", "conversation not found", "no conversation",
-                                "thread not found", "expired")):
+    if (any(s in lower for s in ("session not found", "conversation not found", "no conversation",
+                                 "thread not found", "no sessions found", "expired"))
+            or re.search(r"\bsession\b[^\n]{0,120}\bnot found\b", lower)):
         return f"{binary} could not resume that session ({status_label}); start a fresh edit without session"
     if any(s in lower for s in ("schema", "structured_output", "structured output",
-                                "max_structured_output")):
+                                "max_structured_output",
+                                "schema_violation", "output-schema", "without a yield", "invalid yield")):
         return f"{binary} could not produce valid structured output ({status_label}); simplify the schema or prompt"
     if any(s in lower for s in ("connection refused", "network", "dns", "timed out", "timeout",
                                 "econnreset", "unreachable", "proxy")):
@@ -291,7 +296,7 @@ def extract_data(text, structured=None):
     return structured
 
 
-def run_agent(vendor, binary, build_cmd, parse_result):
+def run_agent(vendor, binary, build_cmd, parse_result, exit_hints=None):
     try:
         mode = sys.argv[1] if len(sys.argv) == 2 else ""
         if mode not in ("ask", "extract", "edit"):
@@ -320,7 +325,11 @@ def run_agent(vendor, binary, build_cmd, parse_result):
 
         env = os.environ.copy()
         for name in ("INODE_PROJECT_DIR", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT",
-                     "CODEX_THREAD_ID", "CODEX_CI", "AGY_CONVERSATION_ID", "ANTIGRAVITY_CONVERSATION_ID"):
+                     "CODEX_THREAD_ID", "CODEX_CI", "AGY_CONVERSATION_ID", "ANTIGRAVITY_CONVERSATION_ID",
+                     "PI_SESSION_FILE", "PI_TOOL_CALL_ID", "PI_SESSION_ID", "OMP_BASH_SESSION",
+                     "PI_TOOL_BRIDGE_URL", "PI_TOOL_BRIDGE_TOKEN", "PI_TOOL_BRIDGE_SESSION",
+                     "PI_ARTIFACTS_DIR", "PI_EVAL_LOCAL_ROOTS", "PI_TOUCH_SOCK",
+                     "PI_TOUCH_ID", "PI_TOUCH_SYNC"):
             env.pop(name, None)
         env["PATH"] = os.pathsep.join(p for p in env.get("PATH", "").split(os.pathsep) if os.path.isabs(p))
         exe = shutil.which(binary, path=env["PATH"])
@@ -348,7 +357,9 @@ def run_agent(vendor, binary, build_cmd, parse_result):
             proc = run_cli(binary, argv, stdin_bytes, env)
             check_dir(cwd, dir_fd)
             if proc.returncode:
-                detail = private_output(proc.stderr) + "\n" + private_output(proc.stdout)
+                detail = exit_hints.get(proc.returncode) if exit_hints else None
+                if detail is None:
+                    detail = private_output(proc.stderr) + "\n" + private_output(proc.stdout)
                 sys.exit(classify_failure(binary, f"exit status {proc.returncode}", detail))
             parsed = parse_result(mode=mode, stdout_bytes=proc.stdout, stderr_bytes=proc.stderr,
                                   scratch_dir=scratch_dir)

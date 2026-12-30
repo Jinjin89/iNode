@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,11 +22,13 @@ import (
 	"time"
 )
 
-var agentVendors = []string{"claude", "codex", "agy"}
+var agentVendors = []string{"claude", "codex", "agy", "omp"}
+var ompSessionID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
 const (
-	agentFocus     = "bugs, risky edge cases, and unclear code"
-	agentSessionID = "11111111-1111-4111-8111-111111111111"
+	agentFocus      = "bugs, risky edge cases, and unclear code"
+	agentSessionID  = "11111111-1111-4111-8111-111111111111"
+	agentConfigVars = "ANTHROPIC_BASE_URL CODEX_HOME HTTPS_PROXY OMP_PROFILE PI_CODING_AGENT_DIR"
 )
 
 func TestAgentStarterFiles(t *testing.T) {
@@ -71,15 +74,17 @@ func TestAgentStarterLifecycle(t *testing.T) {
 	b := &backend{dir: p.dir}
 	checkSearch := func(installed bool) {
 		t.Helper()
-		entries, err := b.search("agent")
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, vendor := range agentVendors {
-			if !slices.ContainsFunc(entries, func(e PluginEntry) bool {
-				return e.Name == vendor && e.Origin == "starter" && e.Source == "starter:"+vendor && e.Installed == installed
-			}) {
-				t.Fatalf("search agent: expected %s installed=%v, got %+v", vendor, installed, entries)
+		for query, vendors := range map[string][]string{"agent": agentVendors, "pi": {"omp"}, "omp": {"omp"}} {
+			entries, err := b.search(query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, vendor := range vendors {
+				if !slices.ContainsFunc(entries, func(e PluginEntry) bool {
+					return e.Name == vendor && e.Origin == "starter" && e.Source == "starter:"+vendor && e.Installed == installed
+				}) {
+					t.Fatalf("search %s: expected %s installed=%v, got %+v", query, vendor, installed, entries)
+				}
 			}
 		}
 	}
@@ -178,6 +183,16 @@ if "--output-schema" in args:
 if "--json-schema" in args:
     schema = option("--json-schema")
     record["schema"] = json.loads(Path(schema).read_text() if vendor == "agy" else schema)
+if vendor == "omp":
+    flags = ("--mode", "--session-id", "--resume", "--output-schema", "--output-schema-mode",
+             "--tools", "--approval-mode", "--model", "--thinking", "--config", "--trusted-extension")
+    opts = {flag: option(flag) for flag in flags if flag in args}
+    if "--config" in opts:
+        record["settings"] = json.loads(Path(opts["--config"]).read_text())
+    if "--trusted-extension" in opts:
+        record["guard"] = Path(opts["--trusted-extension"]).read_text()
+    if opts["--mode"] == "text" and ("--output-schema" not in opts or opts.get("--output-schema-mode") != "strict"):
+        sys.exit("missing strict output schema")
 with trace.open("a") as out:
     print(json.dumps(record), file=out)
 
@@ -202,18 +217,24 @@ if mode == "raw":
     sys.exit(0)
 if env["TEST_AGENT_STDERR"]:
     print(env["TEST_AGENT_STDERR"], file=sys.stderr)
+if mode == "cli-error":
+    sys.exit(1)
+if mode == "malformed":
+    print("{bad json")
+if mode == "warning":
+    print("WARNING: harmless message")
 
 prompt = json.loads(stdin)["message"]["content"] if vendor == "agy" else stdin
 text = "answer " + prompt if mode == "echo" else env["TEST_AGENT_TEXT"]
 if mode == "map":
     text = json.dumps({"prompt": prompt})
-failed = mode in ("ERROR", "exit-error", "WAITING")
+failed = mode in ("ERROR", "exit-error", "WAITING", "aborted")
 if failed:
     text += ' private-stdout-marker {"token":"secret123"} Authorization: Basic dXNlcjpwYXNz'
-id_key = {"claude": "session_id", "codex": "thread_id", "agy": "conversation_id"}[vendor]
+id_key = {"claude": "session_id", "codex": "thread_id", "agy": "conversation_id", "omp": "id"}[vendor]
 session = {id_key: env["TEST_AGENT_ID"]} if env["TEST_AGENT_ID"] else {}
 structured = {}
-if mode == "structured" and vendor != "codex":
+if mode == "structured" and vendor in ("claude", "agy"):
     structured = {"structured_output": json.loads(text)}
     text = "see structured output"
 
@@ -225,10 +246,6 @@ elif vendor == "codex":
     print(json.dumps(dict(type="turn.started")))
     if mode == "reconnect":
         print(json.dumps(dict(type="error", message="Reconnecting... 1/5")))
-    if mode == "malformed":
-        print("{bad json")
-    if mode == "warning":
-        print("WARNING: harmless message")
     if mode != "no-file":
         Path(option("-o")).write_text(text, encoding="utf-8")
     if mode == "unfinished":
@@ -241,15 +258,39 @@ elif vendor == "codex":
 elif vendor == "agy":
     status = "WAITING" if mode == "WAITING" else "ERROR" if failed else "SUCCESS"
     print(json.dumps(dict(event="result", result=dict(status=status, response=text, **session, **structured))))
+elif vendor == "omp":
+    if opts["--mode"] == "text":
+        if text:
+            print(text)
+        sys.exit(4 if mode == "schema-violation" else 0)
+    if opts["--mode"] != "json":
+        sys.exit("unexpected output mode")
+    if mode == "cost-cap":
+        sys.exit(3)
+    if mode != "override-id":
+        session["id"] = opts.get("--session-id") or opts.get("--resume") or session["id"]
+    print(json.dumps(dict(type="session", **session)))
+    if mode == "tool-error":
+        result = dict(content=[dict(type="text", text=text)])
+        print(json.dumps(dict(type="tool_execution_end", toolName="write", isError=True, result=result)))
+        text = "done"
+    reason = "aborted" if mode == "aborted" else "error" if failed else "stop"
+    message = dict(role="assistant", stopReason=reason, content=[dict(type="text", text="partial" if failed else text)])
+    if failed:
+        message["errorMessage"] = text
+    if mode == "unfinished":
+        print(json.dumps(dict(type="message_end", message=message)))
+    else:
+        print(json.dumps(dict(type="agent_end", messages=[message])))
 if mode == "exit-error":
     sys.exit(1)
 `
 
 type agentTrace struct {
-	Vendor, Cwd, Stdin, Path string
-	Argv, Files              []string
-	Env                      map[string]string
-	Settings, Schema         Values
+	Vendor, Cwd, Stdin, Path, Guard string
+	Argv, Files                     []string
+	Env                             map[string]string
+	Settings, Schema                Values
 }
 
 // Keep real agents off PATH, even for the missing-binary case.
@@ -278,13 +319,18 @@ func fakeAgentPath(t *testing.T) string {
 	t.Setenv("TEST_AGENT_STDERR", "")
 	t.Setenv("TEST_AGENT_ID", agentSessionID)
 	t.Setenv("TEST_SECRET_MARKER", "supersecret")
-	markers := "INODE_PROJECT_DIR CLAUDECODE CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SSE_PORT CODEX_THREAD_ID CODEX_CI AGY_CONVERSATION_ID ANTIGRAVITY_CONVERSATION_ID"
+	markers := "INODE_PROJECT_DIR CLAUDECODE CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SSE_PORT CODEX_THREAD_ID CODEX_CI " +
+		"AGY_CONVERSATION_ID ANTIGRAVITY_CONVERSATION_ID PI_SESSION_FILE PI_TOOL_CALL_ID PI_SESSION_ID OMP_BASH_SESSION " +
+		"PI_TOOL_BRIDGE_URL PI_TOOL_BRIDGE_TOKEN PI_TOOL_BRIDGE_SESSION PI_ARTIFACTS_DIR PI_EVAL_LOCAL_ROOTS " +
+		"PI_TOUCH_SOCK PI_TOUCH_ID PI_TOUCH_SYNC"
 	for _, key := range strings.Fields(markers) {
 		t.Setenv(key, "stale")
 	}
-	t.Setenv("TEST_AGENT_VARS", markers+" PWD ANTHROPIC_BASE_URL CODEX_HOME HTTPS_PROXY")
+	t.Setenv("TEST_AGENT_VARS", markers+" PWD "+agentConfigVars)
 	t.Setenv("ANTHROPIC_BASE_URL", "https://provider.invalid")
 	t.Setenv("CODEX_HOME", filepath.Join(tools, "codex-home"))
+	t.Setenv("OMP_PROFILE", "test-profile")
+	t.Setenv("PI_CODING_AGENT_DIR", filepath.Join(tools, "pi-home"))
 	t.Setenv("HTTPS_PROXY", "https://proxy.invalid")
 	return tools
 }
@@ -315,7 +361,8 @@ func readAgentTrace(t *testing.T, path, vendor string, count int) []agentTrace {
 	return calls
 }
 
-func (a agentTrace) checkCommand(t *testing.T, mode string, in Values) {
+// Return the session ID the adapter should wrap for an edit.
+func (a agentTrace) checkCommand(t *testing.T, mode string, in Values) string {
 	t.Helper()
 	dir, _ := in["dir"].(string)
 	session, _ := in["session"].(string)
@@ -328,8 +375,7 @@ func (a agentTrace) checkCommand(t *testing.T, mode string, in Values) {
 		t.Fatalf("%s: unexpected schema %v", mode, a.Schema)
 	}
 
-	// Only the scratch filenames and inline schema are dynamic. Check the full
-	// argument list so unexpected permissions and prompts on argv cannot slip in.
+	// Check the full argument list so unexpected permissions and prompts on argv cannot slip in.
 	value := func(flag string) string {
 		t.Helper()
 		i := slices.Index(a.Argv, flag)
@@ -339,6 +385,7 @@ func (a agentTrace) checkCommand(t *testing.T, mode string, in Values) {
 		return a.Argv[i+1]
 	}
 	modelFlag, effortFlag := "--model", "--effort"
+	id := agentSessionID
 	var want []string
 	switch a.Vendor {
 	case "claude":
@@ -414,6 +461,50 @@ func (a agentTrace) checkCommand(t *testing.T, mode string, in Values) {
 		if session != "" {
 			want = append(want, "--conversation", agentSessionID)
 		}
+	case "omp":
+		effortFlag = "--thinking"
+		want = []string{"-p"}
+		if !edit {
+			want = append(want, "--no-tools")
+		}
+		want = append(want, "--no-extensions", "--no-skills", "--no-rules",
+			"--no-context-files", "--no-lsp", "--no-pty", "--no-title")
+		if edit {
+			config := value("--config")
+			settings := Values{"edit": Values{"mode": "replace"},
+				"mcp": Values{"enableProjectConfig": false, "allowedServers": []any{"__inode_none__"}}}
+			if !reflect.DeepEqual(a.Settings, settings) {
+				t.Fatalf("omp config: got %v, want %v", a.Settings, settings)
+			}
+			if a.Guard == "" || !filepath.IsAbs(config) || filepath.Dir(config) == a.Cwd {
+				t.Fatalf("expected an edit guard and separate scratch config, got %q", a.Argv)
+			}
+			want = append(want, "--only-mcp", "__inode_none__", "--config", config,
+				"--mode", "json", "--approval-mode", "write", "--tools", "read,grep,glob,edit,write",
+				"--trusted-extension", filepath.Join(filepath.Dir(config), "guard.js"))
+			if session == "" {
+				id = value("--session-id")
+				if !ompSessionID.MatchString(id) {
+					t.Fatalf("expected a fresh lowercase UUID, got %q", id)
+				}
+				want = append(want, "--session-id", id)
+			} else {
+				id = session[strings.LastIndexByte(session, ':')+1:]
+				want = append(want, "--resume", id)
+			}
+		} else {
+			format := "json"
+			if extract {
+				format = "text"
+			}
+			want = append(want, "--mode", format, "--no-session", "--approval-mode", "always-ask")
+			if dir != "" {
+				want = append(want, "--tools", "read,grep,glob")
+			}
+			if extract {
+				want = append(want, "--output-schema", value("--output-schema"), "--output-schema-mode", "strict")
+			}
+		}
 	}
 	if model != "" {
 		want = append(want, modelFlag, model)
@@ -430,19 +521,30 @@ func (a agentTrace) checkCommand(t *testing.T, mode string, in Values) {
 	if !slices.Equal(a.Argv, want) {
 		t.Fatalf("%s argv: got %q, want %q", mode, a.Argv, want)
 	}
+	return id
 }
 
 func agentRun(t *testing.T, p *Project, name string, in, want Values) (agentTrace, Values) {
 	t.Helper()
 	trace := newAgentTrace(t)
 	run, err := p.Start(t.Context(), name, in)
-	if err != nil || run.State != "done" || !reflect.DeepEqual(run.Outputs, want) {
+	if err != nil || run.State != "done" {
 		t.Fatalf("%s: got %+v, %v, want %v", name, run, err, want)
 	}
 	vendor, mode, _ := strings.Cut(name, ".")
 	a := readAgentTrace(t, trace, vendor, 1)[0]
-	wantEnv := map[string]string{"PWD": a.Cwd, "ANTHROPIC_BASE_URL": os.Getenv("ANTHROPIC_BASE_URL"),
-		"CODEX_HOME": os.Getenv("CODEX_HOME"), "HTTPS_PROXY": os.Getenv("HTTPS_PROXY")}
+	id := a.checkCommand(t, mode, in)
+	if mode == "edit" {
+		hash := sha256.Sum256([]byte(a.Cwd))
+		want["session"] = fmt.Sprintf("inode-session:v1:%s:%x:%s", vendor, hash[:8], id)
+	}
+	if !reflect.DeepEqual(run.Outputs, want) {
+		t.Fatalf("%s outputs: got %v, want %v", name, run.Outputs, want)
+	}
+	wantEnv := map[string]string{"PWD": a.Cwd}
+	for _, key := range strings.Fields(agentConfigVars) {
+		wantEnv[key] = os.Getenv(key)
+	}
 	if !reflect.DeepEqual(a.Env, wantEnv) {
 		t.Fatalf("%s child env: got %v, want %v", name, a.Env, wantEnv)
 	}
@@ -481,7 +583,6 @@ func agentRun(t *testing.T, p *Project, name string, in, want Values) (agentTrac
 	} else if prompt != in["prompt"] {
 		t.Fatalf("%s stdin: got %q, want %q", name, prompt, in["prompt"])
 	}
-	a.checkCommand(t, mode, in)
 	return a, run.Outputs
 }
 
@@ -512,7 +613,7 @@ func checkAgentFailure(t *testing.T, p *Project, name string, run *Record, runEr
 	// Check the entire persisted record, including fields other than Error.
 	for _, text := range []string{runErr.Error(), run.Error, string(data)} {
 		for _, private := range []string{"Traceback", "supersecret", "alice:", "s3cr3t", "private-stdout-marker",
-			"private-stderr-marker", "secret123", "dXNlcjpwYXNz"} {
+			"private-stderr-marker", "secret123", "dXNlcjpwYXNz", "field x must be number", "mock/missing", "bogus"} {
 			if strings.Contains(text, private) {
 				t.Fatalf("%s: private content in failure or run history", name)
 			}
@@ -563,7 +664,11 @@ func TestAgentStarterCLI(t *testing.T) {
 				t.Fatalf("reused temporary folder %q", first.Cwd)
 			}
 			t.Setenv("TEST_AGENT_TEXT", "done")
-			agentRun(t, p, ask, Values{"prompt": "ask", "model": "  "}, Values{"text": "done"})
+			prompt := "@file"
+			if vendor == "omp" {
+				prompt = "--help /quit user@example.com"
+			}
+			agentRun(t, p, ask, Values{"prompt": prompt, "model": "  "}, Values{"text": "done"})
 			agentRun(t, p, ask, Values{"prompt": "ask", "model": " model-1 ", "effort": " high "}, Values{"text": "done"})
 			agentRun(t, p, ask, Values{"prompt": "read", "dir": "workspace", "model": "model one", "effort": "high"}, Values{"text": "done"})
 			agentFailure(t, p, ask, Values{"prompt": "read", "dir": "missing"}, "existing directory", false)
@@ -632,6 +737,7 @@ func TestAgentStarterCLI(t *testing.T) {
 				"claude": {"invalid schema", "could not produce valid structured output", "provider error"},
 				"codex":  {"invalid credentials", "authentication failed", "turn.failed"},
 				"agy":    {"rate limit", "hit a rate or quota limit", "status ERROR"},
+				"omp":    {"invalid yield", "could not produce valid structured output", "status ERROR"},
 			}[vendor]
 			t.Setenv("TEST_AGENT_TEXT", failure.detail)
 			t.Setenv("TEST_AGENT_MODE", "ERROR")
@@ -687,6 +793,14 @@ func TestAgentStarterCLI(t *testing.T) {
 			testAgentProcessGroup(t, p, ask, "wait")
 		})
 	}
+	t.Run("omp/mentions", func(t *testing.T) {
+		const reason = "omp expands @file mentions"
+		for _, prompt := range []string{"@/etc/passwd", `@"/tmp/secret.txt"`, "@'rel/file'", "see @../secret", "(@file)"} {
+			agentFailure(t, p, "omp.ask", Values{"prompt": prompt}, reason, false)
+			agentFailure(t, p, "omp.extract", Values{"prompt": prompt, "schema": Values{"type": "object"}}, reason, false)
+			agentFailure(t, p, "omp.edit", Values{"prompt": prompt, "dir": "workspace"}, reason, false)
+		}
+	})
 	testAgentReplies(t, p)
 }
 
@@ -711,12 +825,26 @@ func testAgentExtract(t *testing.T, p *Project, vendor string) {
 		t.Setenv("TEST_AGENT_TEXT", reply)
 		agentFailure(t, p, name, in, "JSON object", true)
 	}
+	if vendor == "omp" {
+		t.Setenv("TEST_AGENT_MODE", "schema-violation")
+		for _, test := range []struct{ stdout, stderr string }{
+			{"schema_violation private-stdout-marker", ""},
+			{"", "schema_violation private-stderr-marker"},
+			{"", "field x must be number"},
+			{"", "invalid credentials private-stderr-marker"},
+		} {
+			t.Setenv("TEST_AGENT_TEXT", test.stdout)
+			t.Setenv("TEST_AGENT_STDERR", test.stderr)
+			agentFailure(t, p, name, in, "could not produce valid structured output (exit status 4)", true)
+		}
+		t.Setenv("TEST_AGENT_STDERR", "")
+	}
 
 	// Supply neither required nor additionalProperties at any level.
 	fields := Values{"label": Values{"type": "string"}, "value": Values{"type": "string"}}
 	row := Values{"type": "object", "properties": fields}
 	schema := Values{"type": "object", "properties": Values{"head": row, "rows": Values{"type": "array", "items": row}}}
-	in = Values{"prompt": "extract", "schema": schema, "dir": "workspace"}
+	in = Values{"prompt": "extract", "schema": schema, "dir": "workspace", "model": "mini", "effort": "medium"}
 	item := Values{"label": "name", "value": "Ada"}
 	data := Values{"head": item, "rows": []any{item}}
 	reply, err := json.Marshal(data)
@@ -742,16 +870,31 @@ func testAgentEdit(t *testing.T, p *Project, vendor, other string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := func(dir, text string) Values {
-		hash := sha256.Sum256([]byte(dir))
-		session := fmt.Sprintf("inode-session:v1:%s:%x:%s", vendor, hash[:8], agentSessionID)
-		return Values{"text": text, "dir": dir, "session": session}
-	}
-
 	// Start through a symlink, then resume using exactly the two returned values.
 	canonical := filepath.Join(root, "source folder")
 	in := Values{"prompt": "leave it alone", "dir": "workspace"}
-	_, outputs := agentRun(t, p, name, in, want(canonical, ""))
+	_, outputs := agentRun(t, p, name, in, Values{"dir": canonical, "text": ""})
+	if vendor == "omp" {
+		for _, test := range []struct {
+			label, message string
+			denied         bool
+		}{
+			{"policy", "Tool \"write\" is blocked by user policy.\nTo allow: remove \"tools.approval.write: deny\" from config.", true},
+			{"approval", `Tool "write" requires approval but no interactive UI available.`, true},
+			{"guard", "Tool \"write\" is blocked by tool policy.\nReason: writes are confined to dir", true},
+			{"recoverable", "File not found: missing.txt", false},
+		} {
+			t.Run(test.label, func(t *testing.T) {
+				t.Setenv("TEST_AGENT_MODE", "tool-error")
+				t.Setenv("TEST_AGENT_TEXT", test.message)
+				if test.denied {
+					agentFailure(t, p, name, in, "denied a requested tool or approval", true)
+				} else {
+					agentRun(t, p, name, in, Values{"dir": canonical, "text": "done"})
+				}
+			})
+		}
+	}
 	if vendor == "agy" {
 		// Hold the empty SUCCESS reply and UUID fixed while varying only stderr.
 		for _, test := range []struct {
@@ -771,14 +914,15 @@ func testAgentEdit(t *testing.T, p *Project, vendor, other string) {
 				if test.denied {
 					agentFailure(t, p, name, in, "denied a requested tool or approval", true)
 				} else {
-					agentRun(t, p, name, in, want(canonical, ""))
+					agentRun(t, p, name, in, Values{"dir": canonical, "text": ""})
 				}
 			})
 		}
 	}
 	session := outputs["session"].(string)
 	t.Setenv("TEST_AGENT_TEXT", "resumed")
-	agentRun(t, p, name, Values{"dir": outputs["dir"], "session": session, "prompt": "continue", "model": "mini", "effort": "low"}, want(canonical, "resumed"))
+	resume := Values{"dir": outputs["dir"], "session": session, "prompt": "continue", "model": "mini", "effort": "low"}
+	agentRun(t, p, name, resume, Values{"dir": canonical, "text": "resumed"})
 	if data, err := os.ReadFile(filepath.Join(canonical, "readme")); err != nil || string(data) != "unchanged" {
 		t.Fatalf("existing file changed: %q, %v", data, err)
 	}
@@ -789,23 +933,93 @@ func testAgentEdit(t *testing.T, p *Project, vendor, other string) {
 		t.Fatalf("expected missing folder: %v", err)
 	}
 	t.Setenv("TEST_AGENT_TEXT", "")
-	agentRun(t, p, name, Values{"prompt": "leave it alone", "dir": dir, "session": ""}, want(created, ""))
+	_, fresh := agentRun(t, p, name, Values{"prompt": "leave it alone", "dir": dir, "session": ""}, Values{"dir": created, "text": ""})
 	if entries, err := os.ReadDir(created); err != nil || len(entries) != 0 {
 		t.Fatalf("expected an empty new folder: %v, %v", entries, err)
 	}
 
 	agentFailure(t, p, name, Values{"prompt": "hi", "dir": dir, "session": session}, "different dir", false)
 	agentFailure(t, p, other+".edit", Values{"prompt": "hi", "dir": "workspace", "session": session}, "different agent", false)
-	prefix := strings.TrimSuffix(session, agentSessionID)
-	for _, bad := range []string{agentSessionID, prefix, prefix + "refactor", prefix + "-option",
+	prefix := session[:strings.LastIndexByte(session, ':')+1]
+	id := session[len(prefix):]
+	if vendor == "omp" && strings.HasSuffix(fresh["session"].(string), ":"+id) {
+		t.Fatalf("fresh edit reused session ID %s", id)
+	}
+	for _, bad := range []string{id, prefix, prefix + "refactor", prefix + "-option",
 		prefix + "bad id", prefix + "a\x00b", prefix + "a:b", prefix + "a/b", prefix + "a\\b"} {
 		agentFailure(t, p, name, Values{"prompt": "hi", "dir": "workspace", "session": bad}, "invalid session", false)
 	}
-	resume := Values{"prompt": "continue", "dir": canonical, "session": session}
+	t.Setenv("TEST_AGENT_MODE", "override-id")
 	t.Setenv("TEST_AGENT_ID", "")
 	agentFailure(t, p, name, resume, "did not return a valid session ID", true)
 	t.Setenv("TEST_AGENT_ID", "22222222-2222-4222-8222-222222222222")
 	agentFailure(t, p, name, resume, "different session ID on resume", true)
+	if vendor == "omp" {
+		agentFailure(t, p, name, in, "did not open the requested fresh session", true)
+		t.Setenv("TEST_AGENT_MODE", "cli-error")
+		t.Setenv("TEST_AGENT_STDERR", fmt.Sprintf("Session %q not found.", agentSessionID))
+		agentFailure(t, p, name, Values{"prompt": "continue", "dir": canonical, "session": prefix + agentSessionID},
+			"could not resume that session (exit status 1)", true)
+	}
+}
+
+func TestAgentStarterOMPGuard(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if errors.Is(err, exec.ErrNotFound) {
+		t.Skip("Node is needed to run the generated OMP extension")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeAgentPath(t)
+	p := fileProject(t, nil)
+	if err := p.Add(t.Context(), "starter:omp", io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "dir")
+	call, _ := agentRun(t, p, "omp.edit", Values{"prompt": "guard", "dir": dir}, Values{"dir": dir, "text": "answer guard"})
+	// Run the actual extension captured before scratch cleanup as an ES module.
+	writeFiles(t, root, map[string]string{
+		"guard.mjs": call.Guard, "dir/file": "inside", "dir/nested/.inode/state": "private", "sibling/file": "outside",
+	})
+	cmd := exec.CommandContext(t.Context(), node, "--input-type=module")
+	cmd.Dir = dir
+	cmd.Stdin = strings.NewReader(`import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import guard from "../guard.mjs";
+
+fs.symlinkSync("../sibling", "outside");
+fs.symlinkSync("missing", "dangling");
+fs.symlinkSync("nested/.inode", "private");
+let call;
+guard({ on(name, fn) { if (name === "tool_call") call = fn; } });
+function check(toolName, input, blocked) {
+    const result = call({toolName, input});
+    assert.equal(result?.block ?? false, blocked, JSON.stringify({toolName, input}));
+}
+check("write", {path: "new/folder/file"}, false);
+check("edit", {file_path: "file", rename: "other"}, false);
+check("write", {path: path.resolve("file")}, false);
+for (const target of ["../sibling/file", path.resolve("../sibling/file"), "outside/new/file",
+                      "dangling", ".inode/state", "nested/.inode/state", "private/new", ".INODE/x",
+                      ":/outside/x", ":../outside/x", " ok.txt", "ok.txt ", " ~/x", "sub\\x"]) {
+    check("write", {path: target}, true);
+    check("edit", {file_path: target}, true);
+    check("edit", {path: "file", rename: target}, true);
+}
+for (const input of [{}, {path: "file", diff: "patch"}, {path: "file", edits: []}, {input: "patch"}]) {
+    check("edit", input, true);
+}
+check("bash", {path: "file"}, true);
+`)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("OMP guard: %v\n%s", err, out)
+	}
 }
 
 func testAgentDirSwap(t *testing.T, p *Project, vendor string) {
@@ -926,6 +1140,67 @@ func testAgentReplies(t *testing.T, p *Project) {
 		agentRun(t, p, "agy.ask", ask, Values{"text": "ok"})
 		t.Setenv("TEST_AGENT_TEXT", `{"event":"result","result":{"status":"SUCCESS","response":false}}`)
 		agentFailure(t, p, "agy.ask", ask, "invalid text", true)
+	})
+	t.Run("omp/diagnostic-wording", func(t *testing.T) {
+		t.Setenv("TEST_AGENT_MODE", "cli-error")
+		for _, message := range []string{
+			`Invalid --thinking value: "bogus".`,
+			"unknown flag: --bogus",
+			"Model \"mock/missing\" not found\nSet an API key environment variable: ANTHROPIC_API_KEY",
+		} {
+			t.Setenv("TEST_AGENT_STDERR", message)
+			agentFailure(t, p, "omp.ask", ask, "rejected the model, effort, or CLI option (exit status 1)", true)
+		}
+		t.Setenv("TEST_AGENT_STDERR", "No models available.\nSet an API key environment variable: ANTHROPIC_API_KEY")
+		agentFailure(t, p, "omp.ask", ask, "authentication failed (exit status 1)", true)
+
+		t.Setenv("TEST_AGENT_MODE", "cost-cap")
+		for _, message := range []string{"cost cap exceeded private-stderr-marker", "private-stderr-marker", "unknown flag: --bogus"} {
+			t.Setenv("TEST_AGENT_STDERR", message)
+			agentFailure(t, p, "omp.ask", ask, "hit a rate or quota limit (exit status 3)", true)
+		}
+	})
+	t.Run("omp/turns", func(t *testing.T) {
+		t.Setenv("TEST_AGENT_MODE", "raw")
+		stream := func(events ...string) { t.Setenv("TEST_AGENT_TEXT", strings.Join(events, "\n")) }
+		const start = `{"type":"agent_start"}`
+		const pause = `{"type":"agent_end","isTerminal":false,"messages":[{"role":"assistant","content":"intermediate"}]}`
+		const final = `{"type":"agent_end","isTerminal":true,"messages":[{"role":"assistant","content":"final"}]}`
+		stream(pause)
+		agentFailure(t, p, "omp.ask", ask, "incomplete turn", true)
+		stream(pause, start, final)
+		agentRun(t, p, "omp.ask", ask, Values{"text": "final"})
+		stream(final, start)
+		agentFailure(t, p, "omp.ask", ask, "incomplete turn", true)
+		stream(`{"type":"agent_end","messages":[{"role":"assistant","content":"complete"}]}`)
+		agentRun(t, p, "omp.ask", ask, Values{"text": "complete"})
+		stream(`{"type":"message_end","message":{"role":"assistant","content":"old"}}`, final, start, `{"type":"agent_end"}`)
+		agentRun(t, p, "omp.ask", ask, Values{"text": ""})
+		stream(`{"type":"tool_execution_end","result":{"isError":true,"content":"Tool \"write\" is blocked by tool policy."}}`,
+			pause, start, final)
+		agentFailure(t, p, "omp.ask", ask, "denied a requested tool or approval", true)
+	})
+	t.Run("omp/events", func(t *testing.T) {
+		t.Setenv("TEST_AGENT_MODE", "warning")
+		t.Setenv("TEST_AGENT_TEXT", "complete")
+		agentRun(t, p, "omp.ask", ask, Values{"text": "complete"})
+		t.Setenv("TEST_AGENT_MODE", "malformed")
+		agentFailure(t, p, "omp.ask", ask, "malformed JSON event", true)
+		t.Setenv("TEST_AGENT_MODE", "unfinished")
+		t.Setenv("TEST_AGENT_TEXT", "private-stdout-marker")
+		agentFailure(t, p, "omp.edit", Values{"prompt": "fix", "dir": "workspace"}, "incomplete turn", true)
+		t.Setenv("TEST_AGENT_MODE", "aborted")
+		t.Setenv("TEST_AGENT_TEXT", "max-cost exceeded")
+		agentFailure(t, p, "omp.ask", ask, "hit a rate or quota limit (status ABORTED)", true)
+
+		t.Setenv("TEST_AGENT_MODE", "raw")
+		t.Setenv("TEST_AGENT_TEXT", `{"type":"message_end","message":{"role":"assistant","content":"fallback"}}
+{"type":"agent_end","messages":[]}`)
+		agentRun(t, p, "omp.ask", ask, Values{"text": "fallback"})
+		t.Setenv("TEST_AGENT_TEXT", `{"type":"agent_end","messages":[{"role":"assistant","content":"earlier"},{"role":"assistant","content":[{"type":"text","text":"a"},{"type":"thinking","text":"private"},{"type":"text","text":"b"}]},{"role":"tool","content":"ignored"}]}`)
+		agentRun(t, p, "omp.ask", ask, Values{"text": "ab"})
+		t.Setenv("TEST_AGENT_TEXT", `{"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":false}]}]}`)
+		agentFailure(t, p, "omp.ask", ask, "invalid text", true)
 	})
 }
 

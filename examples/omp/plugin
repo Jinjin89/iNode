@@ -1,0 +1,8 @@
+name: omp
+version: "1"
+doc: Ask the Oh My Pi (omp) command-line agent a question, extract structured data, or edit a folder (omp.ask, omp.extract, omp.edit, omp.review_folder).
+accesses:
+  - Runs Python 3 and the locally installed omp CLI from PATH with your environment and login.
+  - Sends prompts and files the CLI reads to your configured provider under your login.
+  - Disables extensions, skills, rules, context files, LSP, MCP, and interactive PTY; your configured provider settings and per-tool approval policies still apply.
+  - omp.ask and omp.extract enable read,grep,glob only when dir is set (read may read readable files and URLs); omitting dir disables all workspace tools (omp.extract also enables omp's yield tool for --output-schema). omp.edit enables read,grep,glob,edit,write with --approval-mode write and a session guard hook confining edit/write paths to dir.

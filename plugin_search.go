@@ -16,6 +16,8 @@ import (
 //go:embed examples/claude/nodes/ask.node examples/claude/nodes/extract.node examples/claude/nodes/edit.node examples/claude/nodes/agent.py examples/claude/nodes/agent_common.py
 //go:embed examples/codex/plugin examples/codex/review_folder.flow
 //go:embed examples/codex/nodes/ask.node examples/codex/nodes/extract.node examples/codex/nodes/edit.node examples/codex/nodes/agent.py examples/codex/nodes/agent_common.py
+//go:embed examples/omp/plugin examples/omp/review_folder.flow
+//go:embed examples/omp/nodes/ask.node examples/omp/nodes/extract.node examples/omp/nodes/edit.node examples/omp/nodes/agent.py examples/omp/nodes/agent_common.py
 //go:embed examples/openai/plugin examples/openai/summarize_page.flow
 //go:embed examples/openai/nodes/ask.node examples/openai/nodes/chat.node examples/openai/nodes/chat.py
 var starterFS embed.FS
@@ -24,6 +26,7 @@ var starterPlugins = map[string]string{
 	"starter:agy":    "examples/agy",
 	"starter:claude": "examples/claude",
 	"starter:codex":  "examples/codex",
+	"starter:omp":    "examples/omp",
 	"starter:openai": "examples/openai",
 }
 

@@ -1059,7 +1059,7 @@ func TestSearchStarterAndWatchCommands(t *testing.T) {
 		t.Fatalf("search: %s, %v", &diagnostic, err)
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	starters := []string{"agy", "claude", "codex", "openai"}
+	starters := []string{"agy", "claude", "codex", "omp", "openai"}
 	if len(lines) != 1+len(starters) || lines[0] != `alpha	local		alpha	Local\talpha\ntool.` {
 		t.Fatalf("search rows (local before starter, sanitized): %q", out.String())
 	}

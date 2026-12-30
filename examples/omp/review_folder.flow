@@ -1,0 +1,35 @@
+doc: Review a folder with Oh My Pi and return a summary and suggested fixes.
+inputs:
+  dir: text
+  focus: {type: text, default: "bugs, risky edge cases, and unclear code"}
+steps:
+  prompt:
+    use: text.template
+    in:
+      template: "Review this folder without changing files. Focus on {{focus}}. Summarize the review and report each issue with its severity, affected area, and a suggested fix. Return an empty findings list if you find no issues."
+      values: {focus: =inputs.focus}
+  review:
+    use: omp.extract
+    in:
+      prompt: =prompt.text
+      dir: =inputs.dir
+      schema:
+        type: object
+        additionalProperties: false
+        required: [summary, findings]
+        properties:
+          summary: {type: string}
+          findings:
+            type: array
+            items:
+              type: object
+              additionalProperties: false
+              required: [severity, area, issue, suggestion]
+              properties:
+                severity: {type: string}
+                area: {type: string}
+                issue: {type: string}
+                suggestion: {type: string}
+outputs:
+  summary: =review.data.summary
+  findings: =review.data.findings

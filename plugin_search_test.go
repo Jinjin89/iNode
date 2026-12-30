@@ -50,7 +50,7 @@ func TestPluginSearch(t *testing.T) {
 	}
 	wantSources := []string{
 		"local:alpha", "local:openai", "local:outside",
-		"starter:starter:agy", "starter:starter:claude", "starter:starter:codex", "starter:starter:openai",
+		"starter:starter:agy", "starter:starter:claude", "starter:starter:codex", "starter:starter:omp", "starter:starter:openai",
 	}
 	if !reflect.DeepEqual(gotSources, wantSources) {
 		t.Fatalf("search(''): got %v, want %v", gotSources, wantSources)
